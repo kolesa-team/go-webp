@@ -246,10 +246,12 @@ err = webp.EncodeContext(ctx, w, img, options)
 pools for later encoders; afterwards `Encode` and `EncodeContext` return
 `encoder.ErrReleased`. `Release` waits for encodes running on other
 goroutines, may be called more than once and is safe on a nil `*Encoder`.
-Calling it is optional: otherwise the copy goes back to the pools once the
-`Encoder` is unreachable. `webp.Encode` and `webp.EncodeContext` release
-automatically. (`Encoder` now holds a `sync.RWMutex`: use it through a
-pointer, as `NewEncoder` returns it; `go vet` reports copies.)
+Calling it is optional: otherwise the garbage collector reclaims the copy
+like any other memory once the `Encoder` is unreachable, as with v1; only
+`Release` lets later encoders reuse it. `webp.Encode` and
+`webp.EncodeContext` release automatically. (`Encoder` now holds a
+`sync.RWMutex`: use it through a pointer, as `NewEncoder` returns it;
+`go vet` reports copies.)
 
 ## Threads
 
@@ -384,17 +386,16 @@ or encodes untrusted pictures:
   measurements of 15 concurrent decodes `GOMEMLIMIT` alone cost 7-33%
   more CPU; together with `DecodeInto` it cost nothing measurable.
 - Between calls the encoders keep reusable buffers (the lossy and lossless
-  working sets, `Encoder` snapshots, alpha planes) under one process-wide
-  budget: 256 MiB (64 MiB on 32-bit platforms), or an eighth of the Go
-  memory limit (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is lower,
-  re-read at most once a second. Buffers unused for 15 s are dropped at
-  the next garbage collection, which the runtime forces at least every two
-  minutes. A single large encode may keep its whole working set for that
+  working sets, snapshots of released `Encoder`s, alpha planes) under one
+  process-wide budget: 256 MiB (64 MiB on 32-bit platforms), or an eighth of
+  the Go memory limit (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is
+  lower, re-read at most once a second. Buffers unused for 15 s are dropped
+  at the next garbage collection, which the runtime forces at least every
+  two minutes. A single large encode may keep its whole working set for that
   long (about 200 MB after a 12 MP lossless encode): that is what makes
-  back-to-back large encodes cheap. Under a tight `GOMEMLIMIT` the eighth
-  is too small to keep such a working set, and back-to-back large
-  lossless encodes peak higher, though below the limit (see the memory
-  table).
+  back-to-back large encodes cheap. Under a tight `GOMEMLIMIT` the eighth is
+  too small to keep such a working set, and back-to-back large lossless
+  encodes peak higher, though below the limit (see the memory table).
 - The decoder keeps O(width) state besides the output. The alpha plane of
   a lossy picture is decoded through a ring of rows (about 256 KB, or
   about 2.5 MB at 3000 pixels wide when the `UseThreads` alpha helper
