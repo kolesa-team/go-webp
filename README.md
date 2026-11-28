@@ -523,8 +523,9 @@ Other differences worth knowing:
   [Threads](#threads)); outputs do not depend on them. `UseThreads` also
   speeds up lossless pictures, which libwebp decodes on one thread.
 - Allocations are limited like libwebp's `WEBP_MAX_ALLOCABLE_MEMORY`
-  (16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones): a `Scale` or
-  crop whose output would exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`.
+  (16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and on wasm,
+  whose heap is at most 4 GiB): a `Scale` or crop whose output would
+  exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`.
 - Raw VP8/VP8L bitstreams without a RIFF header are accepted by
   `decoder.NewDecoder`, `webp.Decode`, `webp.DecodeConfig` and
   `webp.GetFeatures`, as in libwebp; `image.Decode` / `image.DecodeConfig`

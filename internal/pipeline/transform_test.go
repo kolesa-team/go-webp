@@ -273,12 +273,14 @@ func TestInvalidParams(t *testing.T) {
 // of being allocated (on 32-bit targets image.NewNRGBA would panic), using
 // a lowered limit.
 func TestAllocationLimit(t *testing.T) {
-	if strconv.IntSize == 64 {
-		if want := uint64(1) << 34; want != maxAllocableMemory {
-			t.Errorf("maxAllocableMemory = %d, want %d", maxAllocableMemory, want)
-		}
-	} else if want := uint64(1)<<31 - 1<<16; want != maxAllocableMemory {
-		t.Errorf("maxAllocableMemory = %d, want %d", maxAllocableMemory, want)
+	// 32-bit targets and wasm (64-bit int, at most 4 GB of heap) get
+	// libwebp's 32-bit limit.
+	want := uint64(1)<<31 - 1<<16
+	if strconv.IntSize == 64 && runtime.GOARCH != "wasm" {
+		want = 1 << 34
+	}
+	if want != maxAllocableMemory {
+		t.Errorf("maxAllocableMemory = %d on %s, want %d", maxAllocableMemory, runtime.GOARCH, want)
 	}
 	defer func(old uint64) { maxOutputBytes = old }(maxOutputBytes)
 	maxOutputBytes = 40 * 30 * 4
@@ -314,6 +316,16 @@ func TestAllocationLimit(t *testing.T) {
 		if result == nil {
 			t.Fatalf("NewSink(%+v) returned a nil image function", p)
 		}
+	}
+
+	// Both limits are inclusive: a rescaler state of exactly the limit
+	// (36 bytes per output column) is accepted, one more column is not.
+	maxOutputBytes = 3600
+	if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 100, ScaleH: 1}); err != nil {
+		t.Errorf("rescaler of exactly the limit: %v", err)
+	}
+	if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 101, ScaleH: 1}); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+		t.Errorf("rescaler one column above the limit: %v, want %v", err, utils.Vp8StatusOutOfMemory)
 	}
 }
 
