@@ -371,6 +371,13 @@ goroutine) and at method 4 in 47.5 ms (about 49 ms).
 The library sets no process-wide limits itself. For a service that decodes
 or encodes untrusted pictures:
 
+- Bound the size of every input: `decoder.NewDecoder` (and with it
+  `webp.Decode` and `image.Decode`) reads the whole input into memory
+  first. `webp.DecodeConfig`, `image.DecodeConfig` and `webp.GetFeatures`
+  stop at the frame header, but in an extended file they still read every
+  chunk before it (ICC profile, alpha data, unknown chunks), up to the RIFF
+  size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`, other
+  readers in `io.LimitReader`.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.
