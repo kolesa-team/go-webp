@@ -27,6 +27,7 @@ import (
 	"image/color"
 	"math/bits"
 	"runtime"
+	"slices"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
 )
@@ -70,10 +71,11 @@ func putPix(pix []byte) {
 // bounds, origin at 0,0) with src converted to non-premultiplied RGBA. The
 // common standard library image types are converted with dedicated loops
 // (the results equal draw.Draw(dst, r, src, r.Min, draw.Src), i.e.
-// color.NRGBAModel conversion, but without its per-pixel interface calls);
-// the opaque runs of an *image.RGBA, whose bytes are the same
-// premultiplied or not (png.Decode returns opaque ones for RGB files), are
-// copied (see unpremultiplyRow).
+// color.NRGBAModel conversion, but without its per-pixel interface calls;
+// an *image.NYCbCrA is the exception, see convertYCbCr); the opaque runs
+// of an *image.RGBA, whose bytes are the same premultiplied or not
+// (png.Decode returns opaque ones for RGB files), are copied (see
+// unpremultiplyRow).
 func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -99,31 +101,9 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 			}
 		}
 	case *image.YCbCr:
-		for y := 0; y < h; y++ {
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			yi := v.YOffset(b.Min.X, b.Min.Y+y)
-			ys := v.Y[yi : yi+w]
-			for x := range ys {
-				ci := v.COffset(b.Min.X+x, b.Min.Y+y)
-				r, g, bb := color.YCbCrToRGB(ys[x], v.Cb[ci], v.Cr[ci])
-				p := d[4*x : 4*x+4 : 4*x+4]
-				p[0], p[1], p[2], p[3] = r, g, bb, 0xff
-			}
-		}
+		convertYCbCr(dst, v, nil)
 	case *image.NYCbCrA:
-		for y := 0; y < h; y++ {
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			yi := v.YOffset(b.Min.X, b.Min.Y+y)
-			ai := v.AOffset(b.Min.X, b.Min.Y+y)
-			ys := v.Y[yi : yi+w]
-			as := v.A[ai : ai+w]
-			for x := range ys {
-				ci := v.COffset(b.Min.X+x, b.Min.Y+y)
-				r, g, bb := color.YCbCrToRGB(ys[x], v.Cb[ci], v.Cr[ci])
-				p := d[4*x : 4*x+4 : 4*x+4]
-				p[0], p[1], p[2], p[3] = r, g, bb, as[x]
-			}
-		}
+		convertYCbCr(dst, &v.YCbCr, v)
 	case *image.Paletted:
 		var lut [256][4]byte
 		for i, c := range v.Palette {
@@ -149,6 +129,287 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 				p[0], p[1], p[2], p[3] = n.R, n.G, n.B, n.A
 			}
 		}
+	}
+}
+
+// convertYCbCr is convertNRGBA for an *image.YCbCr src (alpha nil: alpha
+// 0xff) or for the *image.NYCbCrA alpha, whose Y'CbCr part is src. The
+// colors are color.YCbCrToRGB of each pixel's samples: for an
+// *image.YCbCr that is also color.NRGBAModel's result (YCbCr.RGBA is the
+// same formula at 16 bits); the colors of an *image.NYCbCrA are not
+// premultiplied, so its alpha is copied, where color.NRGBAModel would
+// multiply the color by alpha and divide it back.
+//
+// Neither COffset, which finds a pixel's chroma samples, nor
+// color.YCbCrToRGB is inlined (their costs are above the inliner's
+// budget), and the clamping of the latter compiles to branches, which
+// noisy pictures mispredict. Here each row finds its chroma samples once
+// and ycbcrRow converts it, with color.YCbCrToRGB's sums and branch-free
+// table lookups (see yccTables).
+func convertYCbCr(dst *image.NRGBA, src *image.YCbCr, alpha *image.NYCbCrA) {
+	b := src.Rect
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	// A chroma sample spans 1<<hs pixels of a row: COffset divides x by 2
+	// for 4:2:2 and 4:2:0, by 4 for 4:1:1 and 4:1:0 (and y by 2 for 4:2:0,
+	// 4:4:0 and 4:1:0, which COffset of each row's first pixel takes care
+	// of). For x >= 0 that is x>>hs, so the chroma column of the row's
+	// pixel x is (b.Min.X+x)>>hs - c0. Left of x = 0 the division rounds
+	// toward zero and the shift down: a picture that starts there (decoders
+	// return pictures at the origin) takes COffset and color.YCbCrToRGB for
+	// each pixel.
+	var hs uint
+	switch src.SubsampleRatio {
+	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+		hs = 1
+	case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+		hs = 2
+	}
+	c0 := b.Min.X >> hs
+	nc := (b.Max.X-1)>>hs - c0 + 1 // chroma samples per row, for b.Min.X >= 0
+	phase := b.Min.X & (1<<hs - 1) // of the row's first pixel in its sample
+	// A malformed picture (a plane shorter than its bounds need, or an
+	// *image.NYCbCrA without alpha samples) panics exactly when it did in
+	// earlier versions, whatever the planes' capacity: the rows of Y and
+	// alpha samples are sliced as those versions sliced them, and the
+	// chroma planes, which they indexed for each pixel, are clipped.
+	for y := range h {
+		d := dst.Pix[y*dst.Stride:][:4*w]
+		yi := y * src.YStride
+		ys := src.Y[yi : yi+w]
+		var as []byte // the row's alpha samples, nil for 0xff
+		if alpha != nil {
+			ai := y * alpha.AStride
+			as = alpha.A[ai : ai+w]
+		}
+		if b.Min.X < 0 {
+			for x, yv := range ys {
+				ci := src.COffset(b.Min.X+x, b.Min.Y+y)
+				p := d[4*x : 4*x+4 : 4*x+4]
+				p[0], p[1], p[2] = color.YCbCrToRGB(yv, src.Cb[ci], src.Cr[ci])
+				p[3] = 0xff
+				if as != nil {
+					p[3] = as[x]
+				}
+			}
+			continue
+		}
+		ci := src.COffset(b.Min.X, b.Min.Y+y)
+		cb := slices.Clip(src.Cb)[ci:][:nc]
+		cr := slices.Clip(src.Cr)[ci:][:nc]
+		if w < yccBlock {
+			// no block fits: skip ycbcrRow's calls and setup, which
+			// made pictures a few pixels wide up to twice as slow
+			ycbcrPixels(&yccTab, d, ys, cb, cr, as, hs, phase)
+		} else {
+			ycbcrRow(d, ys, cb, cr, as, hs, phase)
+		}
+	}
+}
+
+// yccBlock is the number of pixels the ycbcrBlock functions convert: 32
+// converts 1920x1080 7% faster than 16 on Apple M5, and no slower than 64,
+// and leaves ycbcrPixels fewer than 35 pixels of a row.
+const yccBlock = 32
+
+// ycbcrRow writes to d the pixels of the luma samples ys, with alpha
+// samples as (nil for 0xff), whose chroma samples cb and cr span 1<<hs
+// pixels each, the first one starting phase pixels before ys. From the
+// first pixel that starts a chroma sample on, the pixels are converted in
+// blocks of yccBlock by the ycbcrBlock functions, whose loops need no
+// bounds checks and no more registers than amd64 has; the pixels before
+// (at most 3) and after the blocks by ycbcrPixels.
+func ycbcrRow(d, ys, cb, cr, as []byte, hs uint, phase int) {
+	t := &yccTab
+	x := min(-phase&(1<<hs-1), len(ys))
+	if x > 0 {
+		ycbcrPixels(t, d[:4*x], ys[:x], cb, cr, as, hs, phase)
+	}
+	j := (phase + x) >> hs
+	for ; x+yccBlock <= len(ys); x, j = x+yccBlock, j+yccBlock>>hs {
+		pd, py := (*[4 * yccBlock]byte)(d[4*x:]), (*[yccBlock]byte)(ys[x:])
+		switch {
+		case hs == 0 && as == nil:
+			ycbcrBlock1(t, pd, py, (*[yccBlock]byte)(cb[j:]), (*[yccBlock]byte)(cr[j:]))
+		case hs == 0:
+			ycbcrBlock1A(t, pd, py, (*[yccBlock]byte)(as[x:]), (*[yccBlock]byte)(cb[j:]), (*[yccBlock]byte)(cr[j:]))
+		case hs == 1 && as == nil:
+			ycbcrBlock2(t, pd, py, (*[yccBlock / 2]byte)(cb[j:]), (*[yccBlock / 2]byte)(cr[j:]))
+		case hs == 1:
+			ycbcrBlock2A(t, pd, py, (*[yccBlock]byte)(as[x:]), (*[yccBlock / 2]byte)(cb[j:]), (*[yccBlock / 2]byte)(cr[j:]))
+		case as == nil:
+			ycbcrBlock4(t, pd, py, (*[yccBlock / 4]byte)(cb[j:]), (*[yccBlock / 4]byte)(cr[j:]))
+		default:
+			ycbcrBlock4A(t, pd, py, (*[yccBlock]byte)(as[x:]), (*[yccBlock / 4]byte)(cb[j:]), (*[yccBlock / 4]byte)(cr[j:]))
+		}
+	}
+	if as != nil {
+		as = as[x:]
+	}
+	ycbcrPixels(t, d[4*x:], ys[x:], cb[j:], cr[j:], as, hs, 0)
+}
+
+// ycbcrPixels is ycbcrRow without the blocks, for a few pixels of a row.
+func ycbcrPixels(t *yccTables, d, ys, cb, cr, as []byte, hs uint, phase int) {
+	tr, tg, ty := &t.r, &t.g, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	hs &= 3 // lets the compiler drop the check for shifts of 64 bits and more
+	if as == nil {
+		tb := &t.ba
+		for x, yv := range ys {
+			j := (phase + x) >> hs
+			c, e := cb[j], cr[j]
+			binary.LittleEndian.PutUint32(d[4*x:4*x+4:4*x+4], yccWord(tr, tg, tb, ty[yv], crR[e], cbG[c]+crG[e], cbB[c]))
+		}
+		return
+	}
+	tb := &t.b
+	as = as[:len(ys)]
+	for x, yv := range ys {
+		j := (phase + x) >> hs
+		c, e := cb[j], cr[j]
+		binary.LittleEndian.PutUint32(d[4*x:4*x+4:4*x+4], yccWord(tr, tg, tb, ty[yv], crR[e], cbG[c]+crG[e], cbB[c])|uint32(as[x])<<24)
+	}
+}
+
+// yccTables holds the terms of color.YCbCrToRGB's sums, whose comments
+// explain the constants, and their clamped results. A pixel's sum for
+// red is y[Y] + crR[Cr], for green y[Y] + cbG[Cb] + crG[Cr], for blue
+// y[Y] + cbB[Cb]; that is color.YCbCrToRGB's sum plus 1<<24, a bias that
+// keeps every sum positive (they range from 1<<24 - 128*116130 to 1<<24
+// + 255*0x10101 + 127*116130). Entry yccIndex(sum) of r, g and b holds
+// color.YCbCrToRGB's result, the byte it clamps the unbiased sum to, at
+// its place in a little-endian NRGBA word, which ba also sets the alpha
+// of to 0xff.
+type yccTables struct {
+	r, g, b, ba        [1024]uint32
+	y                  [256]int32
+	crR, cbG, crG, cbB [256]int32
+}
+
+var yccTab yccTables
+
+func init() {
+	t := &yccTab
+	for i := range 1024 {
+		// color.YCbCrToRGB's clamping of the unbiased sum s, for every s
+		// with s>>16 = i - 256.
+		c := uint32(min(max(i-256, 0), 255))
+		t.r[i], t.g[i], t.b[i], t.ba[i] = c, c<<8, c<<16, c<<16|0xff<<24
+	}
+	for i := range int32(256) {
+		t.y[i] = i*0x10101 + 1<<24
+		t.crR[i] = 91881 * (i - 128)
+		t.cbG[i] = -22554 * (i - 128)
+		t.crG[i] = -46802 * (i - 128)
+		t.cbB[i] = 116130 * (i - 128)
+	}
+}
+
+// yccIndex returns the index of the yccTables entries of biased sum s.
+// The mask changes no index (s>>16 is below 1024), but lets the compiler
+// drop the bounds checks.
+func yccIndex(s int32) uint32 {
+	return uint32(s) >> 16 & 1023
+}
+
+// yccWord returns the little-endian NRGBA word, its alpha byte from tb,
+// of the biased luma term yy and chroma terms r, g and b (see yccTables).
+func yccWord(tr, tg, tb *[1024]uint32, yy, r, g, b int32) uint32 {
+	return tr[yccIndex(yy+r)] | tg[yccIndex(yy+g)] | tb[yccIndex(yy+b)]
+}
+
+// The ycbcrBlock functions write to d the yccBlock pixels of luma samples
+// ys and chroma samples cb and cr, which span 1, 2 or 4 pixels, the first
+// one starting at the first pixel; the ycbcrBlock*A functions take alpha
+// samples a, the others write alpha 0xff. Array arguments leave their
+// loops without bounds checks, and the loops are written so that their
+// values fit amd64's 14 registers (the Go compiler neither weighs register
+// pressure when it orders instructions nor hoists loop-invariant ones):
+//   - the tables are addressed from t, which amd64 does with one register
+//     for all of them and arm64 with one each, set up before the loop (the
+//     address of a global would be recomputed at every use);
+//   - the loop index is the pixel's, so that luma and alpha bytes load
+//     from base+index+offset, with no address registers;
+//   - a pixel's samples are loaded after the previous pixel is stored,
+//     which keeps the sums of all pixels of a chroma sample from being
+//     computed first;
+//   - the word is stored at once (an alpha constant in the word, instead of
+//     in tb, would split the store into bytes).
+
+func ycbcrBlock1(t *yccTables, d *[4 * yccBlock]byte, ys, cb, cr *[yccBlock]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.ba, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _ = d[0], ys[0], cb[0], cr[0] // the nil checks, out of the loop
+	for i := range yccBlock {
+		c, e := cb[i], cr[i]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b))
+	}
+}
+
+func ycbcrBlock1A(t *yccTables, d *[4 * yccBlock]byte, ys, a, cb, cr *[yccBlock]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.b, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _, _ = d[0], ys[0], a[0], cb[0], cr[0]
+	for i := range yccBlock {
+		c, e := cb[i], cr[i]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b)|uint32(a[i])<<24)
+	}
+}
+
+func ycbcrBlock2(t *yccTables, d *[4 * yccBlock]byte, ys *[yccBlock]byte, cb, cr *[yccBlock / 2]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.ba, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _ = d[0], ys[0], cb[0], cr[0]
+	for i := 0; i < yccBlock; i += 2 {
+		c, e := cb[i/2], cr[i/2]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b))
+		binary.LittleEndian.PutUint32(d[4*i+4:], yccWord(tr, tg, tb, ty[ys[i+1]], r, g, b))
+	}
+}
+
+func ycbcrBlock2A(t *yccTables, d *[4 * yccBlock]byte, ys, a *[yccBlock]byte, cb, cr *[yccBlock / 2]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.b, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _, _ = d[0], ys[0], a[0], cb[0], cr[0]
+	for i := 0; i < yccBlock; i += 2 {
+		c, e := cb[i/2], cr[i/2]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b)|uint32(a[i])<<24)
+		binary.LittleEndian.PutUint32(d[4*i+4:], yccWord(tr, tg, tb, ty[ys[i+1]], r, g, b)|uint32(a[i+1])<<24)
+	}
+}
+
+func ycbcrBlock4(t *yccTables, d *[4 * yccBlock]byte, ys *[yccBlock]byte, cb, cr *[yccBlock / 4]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.ba, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _ = d[0], ys[0], cb[0], cr[0]
+	for i := 0; i < yccBlock; i += 4 {
+		c, e := cb[i/4], cr[i/4]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b))
+		binary.LittleEndian.PutUint32(d[4*i+4:], yccWord(tr, tg, tb, ty[ys[i+1]], r, g, b))
+		binary.LittleEndian.PutUint32(d[4*i+8:], yccWord(tr, tg, tb, ty[ys[i+2]], r, g, b))
+		binary.LittleEndian.PutUint32(d[4*i+12:], yccWord(tr, tg, tb, ty[ys[i+3]], r, g, b))
+	}
+}
+
+func ycbcrBlock4A(t *yccTables, d *[4 * yccBlock]byte, ys, a *[yccBlock]byte, cb, cr *[yccBlock / 4]byte) {
+	tr, tg, tb, ty := &t.r, &t.g, &t.b, &t.y
+	crR, cbG, crG, cbB := &t.crR, &t.cbG, &t.crG, &t.cbB
+	_, _, _, _, _ = d[0], ys[0], a[0], cb[0], cr[0]
+	for i := 0; i < yccBlock; i += 4 {
+		c, e := cb[i/4], cr[i/4]
+		r, g, b := crR[e], cbG[c]+crG[e], cbB[c]
+		binary.LittleEndian.PutUint32(d[4*i:], yccWord(tr, tg, tb, ty[ys[i]], r, g, b)|uint32(a[i])<<24)
+		binary.LittleEndian.PutUint32(d[4*i+4:], yccWord(tr, tg, tb, ty[ys[i+1]], r, g, b)|uint32(a[i+1])<<24)
+		binary.LittleEndian.PutUint32(d[4*i+8:], yccWord(tr, tg, tb, ty[ys[i+2]], r, g, b)|uint32(a[i+2])<<24)
+		binary.LittleEndian.PutUint32(d[4*i+12:], yccWord(tr, tg, tb, ty[ys[i+3]], r, g, b)|uint32(a[i+3])<<24)
 	}
 }
 
