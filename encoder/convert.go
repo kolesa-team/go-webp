@@ -105,20 +105,11 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	case *image.NYCbCrA:
 		convertYCbCr(dst, &v.YCbCr, v)
 	case *image.Paletted:
-		var lut [256][4]byte
-		for i, c := range v.Palette {
-			if i >= len(lut) {
-				break
-			}
-			n := color.NRGBAModel.Convert(c).(color.NRGBA)
-			lut[i] = [4]byte{n.R, n.G, n.B, n.A}
-		}
+		var lut [256]uint32
+		paletteLUT(&lut, v.Palette)
 		for y := 0; y < h; y++ {
 			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w]
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			for x, ix := range s {
-				copy(d[4*x:4*x+4], lut[ix][:])
-			}
+			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &lut)
 		}
 	default:
 		for y := 0; y < h; y++ {
@@ -129,6 +120,83 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 				p[0], p[1], p[2], p[3] = n.R, n.G, n.B, n.A
 			}
 		}
+	}
+}
+
+// paletteLUT sets lut[i] to palette entry i converted to non-premultiplied
+// RGBA, as a little-endian uint32 (R in the low byte, see nrgbaWord), for
+// every index a uint8 can hold: the entries of p beyond the 256th are never
+// reached, and an index beyond p gives transparent black (Paletted.At
+// would panic on it). The results are those of color.NRGBAModel on each
+// entry; draw.Draw gives other ones for some color.NRGBA entries, which it
+// converts through Paletted.RGBA64At, premultiplied (translucent colors
+// lose precision, transparent ones their RGB).
+func paletteLUT(lut *[256]uint32, p color.Palette) {
+	for i := range lut {
+		var c color.Color // nil beyond p
+		if i < len(p) {
+			c = p[i]
+		}
+		lut[i] = nrgbaWord(c)
+	}
+}
+
+// nrgbaWord returns color.NRGBAModel.Convert(c) as a little-endian uint32,
+// with the model's arithmetic repeated here (nrgbaModel in image/color):
+// Convert boxes its result in a color.Color, which allocates for nearly
+// every palette entry. color.NRGBA, which the model returns as is, and
+// color.RGBA, the entries of image/color/palette's palettes and of the
+// palettes image/gif and image/png decode (color.NRGBA for a PNG with
+// transparency), are converted without an interface call. A nil c, on
+// which the model panics, gives transparent black, like an index beyond
+// the palette.
+func nrgbaWord(c color.Color) uint32 {
+	var r, g, b, a uint32
+	switch c := c.(type) {
+	case nil:
+		return 0
+	case color.NRGBA:
+		return uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | uint32(c.A)<<24
+	case color.RGBA:
+		r, g, b, a = c.RGBA()
+	default:
+		r, g, b, a = c.RGBA()
+	}
+	switch a {
+	case 0xffff:
+		return uint32(uint8(r>>8)) | uint32(uint8(g>>8))<<8 | uint32(uint8(b>>8))<<16 | 0xff<<24
+	case 0:
+		return 0
+	}
+	// A color above alpha (invalid premultiplied input) wraps around in
+	// the uint8 conversions, as in the model.
+	r = (r * 0xffff) / a
+	g = (g * 0xffff) / a
+	b = (b * 0xffff) / a
+	return uint32(uint8(r>>8)) | uint32(uint8(g>>8))<<8 | uint32(uint8(b>>8))<<16 | uint32(uint8(a>>8))<<24
+}
+
+// paletteRow sets the 4 bytes of d at 4*i to lut[s[i]] (see paletteLUT) for
+// every index in s; d holds 4*len(s) bytes. Eight pixels go per iteration:
+// one 8-byte load of their indices and four 8-byte stores of two pixels
+// each, about three times faster than a 4-byte copy per pixel, whose bounds
+// and overlap checks took most of the time. On 32-bit targets (see wide64)
+// a pixel goes per iteration: there the 8-byte loads and stores are pairs
+// of 4-byte ones, and that loop was slower than the copy. The full slice
+// expression leaves one bounds check per pixel, where d[4*i:] and
+// PutUint32 left two (on 386, 2.11 ms for 1920x1080 against 2.52 ms, and
+// 2.35 ms for v2.0.2's copy).
+func paletteRow(d []byte, s []uint8, lut *[256]uint32) {
+	for wide64 && len(s) >= 8 && len(d) >= 32 {
+		ix := binary.LittleEndian.Uint64(s)
+		binary.LittleEndian.PutUint64(d[0:], uint64(lut[uint8(ix)])|uint64(lut[uint8(ix>>8)])<<32)
+		binary.LittleEndian.PutUint64(d[8:], uint64(lut[uint8(ix>>16)])|uint64(lut[uint8(ix>>24)])<<32)
+		binary.LittleEndian.PutUint64(d[16:], uint64(lut[uint8(ix>>32)])|uint64(lut[uint8(ix>>40)])<<32)
+		binary.LittleEndian.PutUint64(d[24:], uint64(lut[uint8(ix>>48)])|uint64(lut[uint8(ix>>56)])<<32)
+		d, s = d[32:], s[8:]
+	}
+	for i, ix := range s {
+		binary.LittleEndian.PutUint32(d[4*i:4*i+4:4*i+4], lut[ix])
 	}
 }
 
