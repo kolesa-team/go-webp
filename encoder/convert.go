@@ -22,8 +22,11 @@
 package encoder
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
+	"math/bits"
+	"runtime"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
 )
@@ -68,23 +71,23 @@ func putPix(pix []byte) {
 // common standard library image types are converted with dedicated loops
 // (the results equal draw.Draw(dst, r, src, r.Min, draw.Src), i.e.
 // color.NRGBAModel conversion, but without its per-pixel interface calls);
-// an opaque *image.RGBA, whose bytes are the same premultiplied or not
-// (png.Decode returns those for RGB files), is copied row by row.
+// the opaque runs of an *image.RGBA, whose bytes are the same
+// premultiplied or not (png.Decode returns opaque ones for RGB files), are
+// copied (see unpremultiplyRow).
 func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 
 	switch v := src.(type) {
 	case *image.RGBA:
-		opaque := v.Opaque()
+		// No v.Opaque() first: that scan, a byte at a time, took longer
+		// than the copy of an opaque picture after it (0.57 vs 0.21 ms at
+		// 1920x1080 on Apple M5), and unpremultiplyRow copies opaque runs
+		// about as fast in the same pass.
 		for y := 0; y < h; y++ {
 			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:4*w]
 			d := dst.Pix[y*dst.Stride:][:4*w]
-			if opaque {
-				copy(d, s)
-			} else {
-				unpremultiplyRow(d, s)
-			}
+			unpremultiplyRow(d, s)
 		}
 	case *image.Gray:
 		for y := 0; y < h; y++ {
@@ -149,25 +152,279 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	}
 }
 
-// unpremultiplyRow converts alpha-premultiplied RGBA samples to
-// non-premultiplied ones exactly like color.NRGBAModel.
-func unpremultiplyRow(d, s []byte) {
-	_ = d[len(s)-1]
-	for i := 0; i+3 < len(s); i += 4 {
-		a := s[i+3]
-		switch a {
-		case 0xff:
-			d[i], d[i+1], d[i+2], d[i+3] = s[i], s[i+1], s[i+2], 0xff
-		case 0:
-			d[i], d[i+1], d[i+2], d[i+3] = 0, 0, 0, 0
-		default:
-			a32 := uint32(a)
-			d[i] = uint8((uint32(s[i]) * 0xffff / a32) >> 8)
-			d[i+1] = uint8((uint32(s[i+1]) * 0xffff / a32) >> 8)
-			d[i+2] = uint8((uint32(s[i+2]) * 0xffff / a32) >> 8)
-			d[i+3] = a
-		}
+// unpremulRecip[a] = ceil(0xffff<<8 / a), and 0 for a = 0, unpremultiplies
+// a color sample c of alpha a exactly like color.NRGBAModel, without its
+// division: uint8(c*unpremulRecip[a]>>16), in uint32 arithmetic, is
+// NRGBAModel's uint8((c*0xffff/a)>>8) for every c and a.
+//
+// NRGBAModel divides the 16-bit samples of color.RGBA's RGBA method,
+// 0x101*c and 0x101*a; the factors 0x101 cancel, so its result is q mod 256
+// with q = floor(c*0xffff / (256*a)). Write m = unpremulRecip[a] =
+// (256*0xffff + k) / a with 0 <= k < a, and c*0xffff = 256*a*q + r with
+// 0 <= r < 256*a. Then c*m / 2^16 = q + r/(256*a) + c*k/(2^16*a), whose
+// floor is q if and only if 256*r + c*k < 2^16*a. Modulo 256*a, c*0xffff =
+// 2^16*c - c is 256*u - c with u = 256*c mod a. If u > 0, r = 256*u - c
+// and 256*r + c*k = 2^16*u - c*(256-k) <= 2^16*(a-1); if u = 0 and c > 0,
+// r = 256*a - c and 256*r + c*k = 2^16*a - c*(256-k); both are below
+// 2^16*a since k < a <= 255, and c = 0 gives 0. So floor(c*m / 2^16) = q.
+// c*m <= 255*0xffff*256 < 2^32 does not wrap, and byte 2 of it is q mod
+// 256, also for c > a (not a valid premultiplied color), where
+// NRGBAModel's uint8 conversion wraps the same way. Alpha 255 gives c (m =
+// 0x101<<8) and alpha 0 gives 0, NRGBAModel's two special cases, so no
+// pixel needs a branch. As c*m < 2^32, two samples multiplied in the two
+// 32-bit halves of one uint64 do not carry into each other (see
+// unpremultiplyPixel). TestUnpremulRecip checks all 65536 (c, a) pairs and
+// the bound; TestUnpremultiplyLanes every (R, B, alpha).
+//
+// internal/resample's unpremulScale, (255<<24)/a with rounding, follows
+// libwebp (the nearest integer to c*255/a) and cannot serve here: it
+// differs by 1 from NRGBAModel's truncation of c*0xffff/a / 256 for 7757 of
+// the 32895 valid pairs (c <= a, a > 0); 1 at alpha 2 becomes 128, not 127.
+var unpremulRecip = func() (t [256]uint32) {
+	for a := uint64(1); a < 256; a++ {
+		t[a] = uint32((0xffff<<8 + a - 1) / a)
 	}
+	return t
+}()
+
+// alphaBytes masks the alpha bytes of two RGBA pixels read as a
+// little-endian uint64.
+const alphaBytes = 0xff000000ff000000
+
+// unpremultiplyRow converts alpha-premultiplied RGBA samples (s) to
+// non-premultiplied ones (d, as long as s) exactly like color.NRGBAModel,
+// 8 pixels at a time: 8 opaque pixels are copied and 8 transparent ones
+// zeroed, which is what NRGBAModel makes of them, and any other 8 are
+// multiplied by unpremulRecip, a pixel at a time. Opaque and transparent
+// areas, the bulk of most pictures with alpha (and all of an opaque one),
+// run at about the speed of copy; the other pixels cost two
+// multiplications each, where NRGBAModel divides three times. 32-bit
+// targets go a pixel at a time (see unpremultiplyPixels).
+//
+// A group of 8 opaque or 8 transparent pixels starts a run: if the group
+// after it is opaque or transparent too, the 64-byte blocks after both
+// are copied or zeroed by a loop of their own for as long as they are all
+// opaque or all transparent, with less than half the instructions per
+// pixel of the loop over groups. The group after the first one is tested
+// alone: most runs of a picture with binary alpha end there, and when a
+// failed test of the 64 bytes after the first group was all they got,
+// such pictures took longer than with the loop over groups alone (on
+// Apple M5, 6% for runs of 1 to 32 pixels, 43% for stripes of 8). When a
+// block ends the run, its first half is copied or zeroed if it can be, so
+// that the run does not end with a group tested twice.
+//
+// The groups are indexed, not resliced: s, d = s[32:], d[32:] made the
+// compiler clamp both advanced pointers (a pointer past the end of an
+// empty slice must not be formed), 16 instructions of loop control per
+// group on amd64 against 8 now. With cap(d) = len(s), the prove pass
+// drops every bounds check of the loops, once the loop conditions say
+// i >= 0: the run loops advance i too, so it is no induction variable,
+// and prove does not know its sign.
+func unpremultiplyRow(d, s []byte) {
+	if !wide64 {
+		unpremultiplyPixels(d, s)
+		return
+	}
+	// With equal lengths and capacities, s and d share their slice
+	// arithmetic, and the checks of d[i:...] go with those of s[i:...].
+	n := len(s)
+	s, d = s[:n:n], d[:n:n]
+	i := 0
+	for i >= 0 && i < len(s)-31 {
+		// Capacity i+32, not len(s)-i: the compiler would share that
+		// difference with the opaque run's slices and compute it for
+		// every group (4 instructions on amd64).
+		ps, pd := (*[32]byte)(s[i:i+32:i+32]), (*[32]byte)(d[i:i+32:i+32])
+		// The compiler marks each inlined call with a NOP unless another
+		// instruction is on its line: here the ANDs and the ORs below.
+		and := binary.LittleEndian.Uint64(ps[0:]) & binary.LittleEndian.Uint64(ps[8:]) &
+			binary.LittleEndian.Uint64(ps[16:]) & binary.LittleEndian.Uint64(ps[24:])
+		switch {
+		case and&alphaBytes == alphaBytes:
+			copy32(pd, ps)
+			// A run of one group ends with a test of 32 bytes, not 64.
+			if i >= len(s)-63 {
+				break
+			}
+			// The next group is tested through a 64-byte view at i: on
+			// 64-bit targets the prove pass drops its checks, not those
+			// of s[i+32:i+64].
+			q, p := (*[64]byte)(s[i:i+64:i+64]), (*[64]byte)(d[i:i+64:i+64])
+			if binary.LittleEndian.Uint64(q[32:])&binary.LittleEndian.Uint64(q[40:])&
+				binary.LittleEndian.Uint64(q[48:])&binary.LittleEndian.Uint64(q[56:])&alphaBytes != alphaBytes {
+				break
+			}
+			copy32((*[32]byte)(p[32:]), (*[32]byte)(q[32:]))
+			// This run loop advances slices, not i: Go's amd64 backend has
+			// no indexed 16-byte move, and with i each move took up to two
+			// LEAQs for its addresses (39 instructions per block, against
+			// 27). With len(rs) > 64, rs[64:] is not empty, so its pointer
+			// is not masked; a block that ends the row is left to the loop
+			// over groups. len(rd) is tested too: prove does not know that
+			// it equals len(rs), and without it the two conversions of rd
+			// below kept their bounds checks.
+			rs, rd := s[i+64:], d[i+64:]
+			for len(rs) > 64 && len(rd) > 64 {
+				q := (*[64]byte)(rs)
+				lo := binary.LittleEndian.Uint64(q[0:]) & binary.LittleEndian.Uint64(q[8:]) &
+					binary.LittleEndian.Uint64(q[16:]) & binary.LittleEndian.Uint64(q[24:])
+				if lo&binary.LittleEndian.Uint64(q[32:])&binary.LittleEndian.Uint64(q[40:])&
+					binary.LittleEndian.Uint64(q[48:])&binary.LittleEndian.Uint64(q[56:])&alphaBytes != alphaBytes {
+					// The run ends in this block. An opaque first half
+					// is copied here, or the loop over groups would test
+					// it, copy it and test the next block again.
+					if lo&alphaBytes == alphaBytes {
+						copy32((*[32]byte)(rd), (*[32]byte)(q[0:]))
+						rs = rs[32:]
+					}
+					break
+				}
+				copy64((*[64]byte)(rd), q)
+				rs, rd = rs[64:], rd[64:]
+			}
+			i = len(s) - len(rs)
+			continue
+		case (binary.LittleEndian.Uint64(ps[0:])|binary.LittleEndian.Uint64(ps[8:])|
+			binary.LittleEndian.Uint64(ps[16:])|binary.LittleEndian.Uint64(ps[24:]))&alphaBytes == 0:
+			*pd = [32]byte{}
+			if i >= len(s)-63 {
+				break
+			}
+			q, p := (*[64]byte)(s[i:i+64:i+64]), (*[64]byte)(d[i:i+64:i+64])
+			if (binary.LittleEndian.Uint64(q[32:])|binary.LittleEndian.Uint64(q[40:])|
+				binary.LittleEndian.Uint64(q[48:])|binary.LittleEndian.Uint64(q[56:]))&alphaBytes != 0 {
+				break
+			}
+			*(*[32]byte)(p[32:]) = [32]byte{}
+			for i += 64; i < len(s)-63; i += 64 {
+				q := (*[64]byte)(s[i : i+64])
+				lo := binary.LittleEndian.Uint64(q[0:]) | binary.LittleEndian.Uint64(q[8:]) |
+					binary.LittleEndian.Uint64(q[16:]) | binary.LittleEndian.Uint64(q[24:])
+				if (lo|binary.LittleEndian.Uint64(q[32:])|binary.LittleEndian.Uint64(q[40:])|
+					binary.LittleEndian.Uint64(q[48:])|binary.LittleEndian.Uint64(q[56:]))&alphaBytes != 0 {
+					// As in the opaque run.
+					if lo&alphaBytes == 0 {
+						*(*[32]byte)(d[i : i+32]) = [32]byte{}
+						i += 32
+					}
+					break
+				}
+				*(*[64]byte)(d[i : i+64]) = [64]byte{}
+			}
+			continue
+		default:
+			// Unrolled: a loop over the 8 pixels is about 10% slower.
+			unpremultiplyPixel((*[4]byte)(pd[0:]), (*[4]byte)(ps[0:]))
+			unpremultiplyPixel((*[4]byte)(pd[4:]), (*[4]byte)(ps[4:]))
+			unpremultiplyPixel((*[4]byte)(pd[8:]), (*[4]byte)(ps[8:]))
+			unpremultiplyPixel((*[4]byte)(pd[12:]), (*[4]byte)(ps[12:]))
+			unpremultiplyPixel((*[4]byte)(pd[16:]), (*[4]byte)(ps[16:]))
+			unpremultiplyPixel((*[4]byte)(pd[20:]), (*[4]byte)(ps[20:]))
+			unpremultiplyPixel((*[4]byte)(pd[24:]), (*[4]byte)(ps[24:]))
+			unpremultiplyPixel((*[4]byte)(pd[28:]), (*[4]byte)(ps[28:]))
+		}
+		// The one increment for every path that ends with this group:
+		// one per path made the compiler compute i+32 before the switch.
+		i += 32
+	}
+	for ; i >= 0 && i < len(s)-3; i += 4 {
+		unpremultiplyPixel((*[4]byte)(d[i:i+4]), (*[4]byte)(s[i:i+4]))
+	}
+}
+
+// splitMoves is true where the compiler inlines a copy between arrays that
+// may overlap (as two converted from slices may) only up to 16 bytes, and
+// calls runtime.memmove for a larger one (cmd/compile's
+// isInlinableMemmove): copy32 and copy64 then copy 16 bytes at a time.
+// arm64 inlines up to 64 bytes; the other architectures inline less than
+// 16 bytes or nothing, and one move of the whole array is one call there
+// instead of several.
+const splitMoves = runtime.GOARCH == "amd64" || runtime.GOARCH == "loong64"
+
+// copy32 copies s to d, with no call on amd64 (see splitMoves). There,
+// *d = *s was a call to runtime.memmove for every 8 opaque pixels, with
+// five registers spilled and reloaded around it: 72 instructions per 8
+// pixels, where the run loop now takes 27 per 16.
+func copy32(d, s *[32]byte) {
+	if splitMoves {
+		*(*[16]byte)(d[0:]) = *(*[16]byte)(s[0:])
+		*(*[16]byte)(d[16:]) = *(*[16]byte)(s[16:])
+	} else {
+		*d = *s
+	}
+}
+
+// copy64 copies s to d like copy32.
+func copy64(d, s *[64]byte) {
+	if splitMoves {
+		*(*[16]byte)(d[0:]) = *(*[16]byte)(s[0:])
+		*(*[16]byte)(d[16:]) = *(*[16]byte)(s[16:])
+		*(*[16]byte)(d[32:]) = *(*[16]byte)(s[32:])
+		*(*[16]byte)(d[48:]) = *(*[16]byte)(s[48:])
+	} else {
+		*d = *s
+	}
+}
+
+// wide64 is true where a uint64 fits in a register. There unpremultiplyRow
+// and paletteRow work on 8-byte words, and unpremultiplyPixel multiplies R
+// and B together. On 386 and arm a uint64 load or store takes two
+// instructions, and a product two multiplications and an add (MULL,
+// IMULL, ADDL; UMULL, MLA). The word loops also spilled registers there,
+// and were slower than a pixel at a time.
+const wide64 = bits.UintSize == 64
+
+// unpremultiplyPixels is unpremultiplyRow a pixel at a time, for 32-bit
+// targets (see wide64): a run of opaque pixels is found by its alpha
+// bytes and copied at once, a transparent pixel is zeroed, and the others
+// are multiplied by unpremulRecip. Each pixel is a 4-byte slice of d and
+// s, which leaves one bounds check for each; the prove pass kept one for
+// every byte of d[i+1] and the like there. On 386 on an AMD EPYC 8024P, an
+// opaque 1920x1080 picture took 1.61 ms, against 1.65 ms for v2.0.2's
+// Opaque scan and copy, and 2.59 ms for the word loops of unpremultiplyRow.
+func unpremultiplyPixels(d, s []byte) {
+	d = d[:len(s)]
+	for i := 0; i+3 < len(s); {
+		q := s[i : i+4 : i+4]
+		switch a := q[3]; a {
+		case 0xff:
+			j := i + 4
+			for j+3 < len(s) && s[j+3] == 0xff {
+				j += 4
+			}
+			copy(d[i:j], s[i:j])
+			i = j
+			continue
+		case 0:
+			p := d[i : i+4 : i+4]
+			p[0], p[1], p[2], p[3] = 0, 0, 0, 0
+		default:
+			p := d[i : i+4 : i+4]
+			m := unpremulRecip[a]
+			p[0] = uint8(uint32(q[0]) * m >> 16)
+			p[1] = uint8(uint32(q[1]) * m >> 16)
+			p[2] = uint8(uint32(q[2]) * m >> 16)
+			p[3] = a
+		}
+		i += 4
+	}
+}
+
+// unpremultiplyPixel converts one alpha-premultiplied RGBA pixel (s) to a
+// non-premultiplied one (d) like color.NRGBAModel (see unpremulRecip),
+// with R and B multiplied together in the two 32-bit halves of a uint64
+// (c*m < 2^32, see unpremulRecip): two multiplications per pixel, not
+// three. Alpha is read before any store: d may alias s as far as the
+// compiler knows, so d[3] = s[3] after the other stores read it a second
+// time (one load more per pixel).
+func unpremultiplyPixel(d, s *[4]byte) {
+	a := s[3]
+	m := uint64(unpremulRecip[a])
+	rb := (uint64(s[0]) | uint64(s[2])<<32) * m
+	d[0] = byte(rb >> 16)
+	d[1] = byte(uint32(s[1]) * uint32(m) >> 16)
+	d[2] = byte(rb >> 48)
+	d[3] = a
 }
 
 // hasTransparency reports whether any pixel of img has alpha below 255
