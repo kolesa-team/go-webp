@@ -23,7 +23,6 @@ package pipeline
 
 import (
 	"image"
-	"strconv"
 	"sync"
 
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
@@ -34,8 +33,13 @@ import (
 // maxAllocableMemory is libwebp's WEBP_MAX_ALLOCABLE_MEMORY (default
 // build): 1<<34 bytes where size_t is 64-bit, (1<<31) - (1<<16) on 32-bit
 // targets (below INT_MAX). On 32-bit Go targets this also keeps the output
-// image below math.MaxInt bytes, which image.NewNRGBA would panic on.
-const maxAllocableMemory = uint64(1<<34)*(strconv.IntSize/64) + uint64(1<<31-1<<16)*(1-strconv.IntSize/64)
+// image below math.MaxInt bytes, which image.NewNRGBA would panic on. wasm
+// takes the 32-bit value, as libwebp built for wasm32 does, although its
+// int is 64-bit: its heap is a linear memory of at most 4 GiB, so without
+// the limit a larger output ended in a makeslice panic, or in a fatal out
+// of memory once it no longer fitted beside the rest of the heap, instead
+// of VP8_STATUS_OUT_OF_MEMORY.
+const maxAllocableMemory = uint64(1<<34)*(sizeTBits/64) + uint64(1<<31-1<<16)*(1-sizeTBits/64)
 
 // maxOutputBytes bounds the output image allocation: libwebp's
 // WebPAllocateDecBuffer reports VP8_STATUS_OUT_OF_MEMORY above

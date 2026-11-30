@@ -28,11 +28,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"math/rand"
 	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
 )
@@ -228,33 +230,71 @@ func encodeOnce(src image.Image, o *Options) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-// TestCleanupRecyclesSnapshot checks the safety net: the snapshot of an
-// Encoder that was never released goes back to the pool once the Encoder
-// is unreachable.
-func TestCleanupRecyclesSnapshot(t *testing.T) {
-	src := sourceImages(37, 29, 7)[2] // *image.Gray
-	n := 4 * 37 * 29
-	bufpool.Trim() // drain
-	func() {
-		e, err := NewEncoder(src, nil)
-		if err != nil {
-			t.Fatalf("NewEncoder: %v", err)
+// TestReleaseHandsBackSnapshot checks that Release puts the snapshot's
+// storage back into its pool: the next NewEncoder of the same size reuses
+// it.
+func TestReleaseHandsBackSnapshot(t *testing.T) {
+	lossy := lossyLossless(t)[0]
+	storage := func(e *Encoder) *byte {
+		if e.pic != nil {
+			return &e.pic.Y[0]
 		}
-		if err := e.Encode(&bytes.Buffer{}); err != nil {
-			t.Fatalf("Encode: %v", err)
-		}
-	}()
-	want := toNRGBA(src).Pix
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		runtime.GC()
-		time.Sleep(10 * time.Millisecond) // let the cleanup goroutine run
-		// pixPool holds nothing but snapshots: before the cleanup ran, Get
-		// allocates a zeroed buffer.
-		if p := pixPool.Get(n); bytes.Equal(p, want) {
-			return
-		}
+		return &e.img.Pix[0]
 	}
-	t.Fatal("the cleanup did not recycle the snapshot")
+	for _, src := range sourceImages(37, 29, 7)[1:] { // every pooled kind
+		bufpool.Trim()
+		e1, err := NewEncoder(src, lossy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := storage(e1)
+		e1.Release()
+		e2, err := NewEncoder(src, lossy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if storage(e2) != first {
+			t.Errorf("%T: the snapshot released by Release was not reused", src)
+		}
+		e2.Release()
+	}
+}
+
+// TestUnreleasedHeapBounded makes Encoders without ever calling Release, as
+// code written for v1 does, and checks that the heap stays small: their
+// snapshots are ordinary garbage. Up to v2.0.2 a safety net (a cleanup that
+// handed each dropped snapshot back to the pools) kept every snapshot made
+// in a cycle marked and counted the pools' contents as live heap, so the
+// heap goal rose at each collection, without bound (about 140 MiB within
+// the -short iterations below, 285 MiB within the full ones, GiBs within
+// seconds).
+func TestUnreleasedHeapBounded(t *testing.T) {
+	src := sourceImages(256, 256, 7)[1] // *image.RGBA: a 256 KiB pooled snapshot
+	n := 3000
+	if testing.Short() {
+		n = 1500
+	}
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	heap := func() uint64 {
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
+	}
+	defer debug.SetGCPercent(debug.SetGCPercent(100))
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
+	// Buffers that earlier tests left in the pools are live heap and would
+	// raise the heap goal by as much.
+	bufpool.Trim()
+	runtime.GC()
+	base, peak := heap(), uint64(0)
+	for range n {
+		if _, err := NewEncoder(src, nil); err != nil {
+			t.Fatal(err)
+		}
+		peak = max(peak, heap())
+	}
+	if grown := peak - min(peak, base); grown > 64<<20 {
+		t.Fatalf("%d Encoders never released grew the heap by %d MiB (limit 64 MiB)", n, grown>>20)
+	}
 }
 
 // scribble takes buffers of n bytes from the snapshot pool and overwrites
@@ -277,10 +317,11 @@ func scribble(n int, v byte, stop <-chan struct{}, gc bool) {
 	}
 }
 
-// TestCleanupNotEarly encodes while another goroutine forces garbage
-// collections and scribbles over every buffer it takes from the pool: if
-// the cleanup recycled a snapshot still in use, the output would change.
-func TestCleanupNotEarly(t *testing.T) {
+// TestUnreleasedKeepStorage encodes with Encoders that are never released
+// while another goroutine forces garbage collections and scribbles over
+// every buffer it takes from the pool: if the storage of an Encoder still
+// in use were handed back to the pool, the output would change.
+func TestUnreleasedKeepStorage(t *testing.T) {
 	srcs := sourceImages(64, 40, 8)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup

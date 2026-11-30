@@ -29,8 +29,8 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
@@ -67,14 +67,25 @@ type Encoder struct {
 	released bool
 	// snap is the pooled storage of the snapshot (img's pixels or pic), if
 	// any. Release hands it back to the pools; if Release is never called,
-	// cleanup does so once the Encoder is unreachable.
-	snap    *snapshot
-	cleanup runtime.Cleanup
+	// it is ordinary garbage once the Encoder is unreachable.
+	snap *snapshot
 }
 
-// snapshot is the pooled storage of an Encoder's copy of its source. It
-// must not reference the Encoder: it is the argument of the Encoder's
-// cleanup.
+// snapshot is the pooled storage of an Encoder's copy of its source.
+//
+// Up to v2.0.2 a runtime.AddCleanup cleanup on the Encoder also handed it
+// back to the pools once the Encoder was unreachable, as a safety net for
+// code that never calls Release. That net made such code's heap grow
+// without bound: a cleanup's argument (the snapshot) is a GC root until the
+// cleanup has run, so the collection that finds an Encoder unreachable
+// still marks its snapshot. Every snapshot made in a cycle counted as live
+// heap, on top of the pools' contents, and the heap goal rose by about the
+// pools' contents at each collection (a finalizer on the snapshot does the
+// same). NewEncoder without Release on a 256x256 picture reached about
+// 8 GiB of heap within 8 s, against a few MiB without the net. Cleanups
+// could also stay queued after a GOMAXPROCS decrease (golang/go#83361).
+// Without the net, a snapshot that is not released is collected like any
+// other memory, as v1's were.
 type snapshot struct {
 	pix []byte          // storage of Encoder.img, from pooledNRGBA
 	pic *vp8enc.Picture // Encoder.pic, from vp8enc.FromYCbCr
@@ -85,7 +96,12 @@ func (s *snapshot) release() {
 	s.pix = nil
 	s.pic.Release()
 	s.pic = nil
+	snapshotsReleased.Add(1)
 }
+
+// snapshotsReleased counts the snapshots handed back by Release, for the
+// tests.
+var snapshotsReleased atomic.Int64
 
 // NewEncoder return new encoder instance
 func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
@@ -109,8 +125,7 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	}
 
 	// The snapshot's storage comes from pools. Encode does not consume it
-	// (Encode may be called several times); Release returns it, and so does
-	// a cleanup, as a safety net, when the Encoder becomes unreachable.
+	// (Encode may be called several times); Release returns it.
 	s := &snapshot{}
 	if v, ok := src.(*image.NRGBA); ok {
 		e.img = v
@@ -123,7 +138,6 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	}
 	if s.pix != nil || s.pic != nil {
 		e.snap = s
-		e.cleanup = runtime.AddCleanup(e, (*snapshot).release, s)
 	}
 	return e, nil
 }
@@ -173,9 +187,9 @@ func (e *Encoder) EncodeContext(ctx context.Context, w io.Writer) error {
 // EncodeContext return ErrReleased afterwards. Release waits for the encodes
 // in progress on other goroutines; calling it again does nothing.
 //
-// Calling Release is optional: otherwise the memory is reclaimed by the
-// garbage collector (and returned to the pools once the Encoder is
-// unreachable), as with v1, which had no Release.
+// Calling Release is optional: otherwise the garbage collector reclaims the
+// copy like any other memory once the Encoder is unreachable, as with v1,
+// which had no Release; only Release lets later encodes reuse it.
 func (e *Encoder) Release() {
 	if e == nil {
 		return
@@ -187,7 +201,6 @@ func (e *Encoder) Release() {
 	}
 	e.released = true
 	if e.snap != nil {
-		e.cleanup.Stop()
 		e.snap.release()
 		e.snap = nil
 	}
@@ -197,9 +210,8 @@ func (e *Encoder) Release() {
 // encode returns the WebP file. interrupt, if not nil, is polled by the
 // encoders (see EncodeContext).
 func (e *Encoder) encode(interrupt func() bool) ([]byte, error) {
-	// Holding the read lock until the snapshot is no longer used also keeps
-	// e reachable meanwhile, so that its cleanup cannot recycle the storage
-	// under the encoders.
+	// The read lock, held until the snapshot is no longer used, makes
+	// Release wait for this encode before it hands the storage back.
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.released {
