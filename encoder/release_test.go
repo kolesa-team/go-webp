@@ -35,6 +35,7 @@ import (
 	"runtime/metrics"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
 )
@@ -230,70 +231,114 @@ func encodeOnce(src image.Image, o *Options) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+// snapshotStorage returns the first byte of the pooled storage of e's
+// snapshot.
+func snapshotStorage(e *Encoder) *byte {
+	if e.pic != nil {
+		return &e.pic.Y[0]
+	}
+	return &e.img.Pix[0]
+}
+
 // TestReleaseHandsBackSnapshot checks that Release puts the snapshot's
 // storage back into its pool: the next NewEncoder of the same size reuses
 // it.
 func TestReleaseHandsBackSnapshot(t *testing.T) {
 	lossy := lossyLossless(t)[0]
-	storage := func(e *Encoder) *byte {
-		if e.pic != nil {
-			return &e.pic.Y[0]
-		}
-		return &e.img.Pix[0]
-	}
 	for _, src := range sourceImages(37, 29, 7)[1:] { // every pooled kind
 		bufpool.Trim()
 		e1, err := NewEncoder(src, lossy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		first := storage(e1)
+		first := snapshotStorage(e1)
 		e1.Release()
 		e2, err := NewEncoder(src, lossy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if storage(e2) != first {
+		if snapshotStorage(e2) != first {
 			t.Errorf("%T: the snapshot released by Release was not reused", src)
 		}
 		e2.Release()
 	}
 }
 
+// TestUnreleasedSnapshotCollected checks that the snapshot of an Encoder
+// dropped without Release is collected by the next collection, for every
+// pooled kind of source: nothing (a cleanup, a finalizer, a pool) keeps it
+// reachable. TestUnreleasedHeapBounded sees only what one collection after
+// its loop still finds live, which misses a snapshot kept for one more
+// cycle but not put into the pools.
+func TestUnreleasedSnapshotCollected(t *testing.T) {
+	for _, o := range lossyLossless(t) {
+		for _, src := range sourceImages(37, 29, 7)[1:] { // every pooled kind
+			wp, err := droppedSnapshot(src, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime.GC()
+			if wp.Value() != nil {
+				t.Errorf("%T, lossless %v: the snapshot of an unreleased, unreachable Encoder survived a collection", src, o.Lossless)
+			}
+		}
+	}
+}
+
+// droppedSnapshot makes an Encoder of src, drops it without Release and
+// returns a weak pointer to its snapshot's storage. It is not inlined, so
+// that no reference to the Encoder stays in the caller's frame.
+//
+//go:noinline
+func droppedSnapshot(src image.Image, o *Options) (weak.Pointer[byte], error) {
+	e, err := NewEncoder(src, o)
+	if err != nil {
+		return weak.Pointer[byte]{}, err
+	}
+	return weak.Make(snapshotStorage(e)), nil
+}
+
 // TestUnreleasedHeapBounded makes Encoders without ever calling Release, as
-// code written for v1 does, and checks that the heap stays small: their
-// snapshots are ordinary garbage. Up to v2.0.2 a safety net (a cleanup that
-// handed each dropped snapshot back to the pools) kept every snapshot made
-// in a cycle marked and counted the pools' contents as live heap, so the
-// heap goal rose at each collection, without bound (about 140 MiB within
-// the -short iterations below, 285 MiB within the full ones, GiBs within
-// seconds).
+// code written for v1 does, and checks that their snapshots are ordinary
+// garbage: after the loop, a collection brings the live heap back to where
+// it started. Up to v2.0.2 a safety net (a cleanup that handed each dropped
+// snapshot back to the pools) kept every snapshot made in a cycle marked
+// and counted the pools' contents as live heap, so the heap goal rose at
+// each collection, without bound (GiBs within seconds); with it, the
+// collection after the loop below still finds over 100 MiB live with
+// -short, over 200 MiB without.
+//
+// The peak of the heap during the loop is not checked: beyond the heap
+// goal, it depends on how soon the collector finishes marking while the
+// loop allocates, which varies with the load of the machine. On an idle
+// machine the peak grows by about 4 MiB; on the windows/amd64 runners,
+// among the other test binaries of go test ./..., it grew by up to 80 MiB
+// once NewEncoder became twice as fast for this picture.
 func TestUnreleasedHeapBounded(t *testing.T) {
 	src := sourceImages(256, 256, 7)[1] // *image.RGBA: a 256 KiB pooled snapshot
 	n := 3000
 	if testing.Short() {
 		n = 1500
 	}
-	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-	heap := func() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	live := func() uint64 { // as found by a full collection
+		runtime.GC()
 		metrics.Read(sample)
 		return sample[0].Value.Uint64()
 	}
 	defer debug.SetGCPercent(debug.SetGCPercent(100))
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
-	// Buffers that earlier tests left in the pools are live heap and would
-	// raise the heap goal by as much.
+	// Buffers that earlier tests left in the pools are live heap, which
+	// the pools could drop during the loop: start without them.
 	bufpool.Trim()
-	runtime.GC()
-	base, peak := heap(), uint64(0)
+	base := live()
 	for range n {
 		if _, err := NewEncoder(src, nil); err != nil {
 			t.Fatal(err)
 		}
-		peak = max(peak, heap())
 	}
-	if grown := peak - min(peak, base); grown > 64<<20 {
-		t.Fatalf("%d Encoders never released grew the heap by %d MiB (limit 64 MiB)", n, grown>>20)
+	if after := live(); after > base+16<<20 {
+		t.Fatalf("after %d Encoders never released, %d MiB more heap is live (limit 16 MiB)", n, (after-base)>>20)
 	}
 }
 
