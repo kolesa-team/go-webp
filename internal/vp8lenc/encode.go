@@ -49,8 +49,12 @@ type Config struct {
 	// UseDeltaPalette is accepted for compatibility with libwebp and ignored
 	// (it is an experimental libwebp option).
 	UseDeltaPalette bool
-	// LowMemory reduces peak memory (smaller LZ77 window, fewer candidate
-	// encodings kept in memory) at some cost in size.
+	// LowMemory lowers the peak memory where the encoder would hold more
+	// than one candidate at a time, at some cost in speed or size: no
+	// trial parse without color cache (tryNoCache: two more reference
+	// buffers), no box parse (a second match table) and no ThreadLevel. It
+	// also caps the LZ77 window at 65536 pixels, which saves no memory and
+	// can make the output larger.
 	LowMemory bool
 	// ThreadLevel allows helper goroutines from the process-wide budget of
 	// internal/workers (see parallel.go): candidate encodings are evaluated
@@ -63,10 +67,10 @@ type Config struct {
 	// 3 graph). With 3 (graph), palette images additionally try the
 	// palette+spatial combination.
 	ImageHint int
-	// Interrupt, if not nil, is polled between the major passes of the
-	// encode; when it returns true, the encode stops and returns
-	// ErrInterrupted. It must be safe for concurrent use and, once it has
-	// returned true, keep doing so.
+	// Interrupt, if not nil, is polled every 16 rows while the picture is
+	// read in and between the major passes of the encode; when it returns
+	// true, the encode stops and returns ErrInterrupted. It must be safe
+	// for concurrent use and, once it has returned true, keep doing so.
 	Interrupt func() bool
 }
 
@@ -167,9 +171,6 @@ func Encode(img *image.NRGBA, cfg *Config) ([]byte, error) {
 // least one byte of spare capacity, so that a container header (and a
 // padding byte) can be added without copying the payload.
 func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, error) {
-	if headroom < 0 {
-		headroom = 0
-	}
 	if img == nil {
 		return nil, errNilImage
 	}
@@ -180,6 +181,31 @@ func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, er
 	}
 	if img.Stride < 4*w || len(img.Pix) < (h-1)*img.Stride+4*w {
 		return nil, errPixels
+	}
+	return encodeRows(w, h, func(y int) []byte {
+		return img.Pix[y*img.Stride : y*img.Stride+4*w]
+	}, cfg, headroom)
+}
+
+// EncodeRowsWithHeadroom is EncodeWithHeadroom for a w x h picture that the
+// caller converts a row at a time instead of passing an *image.NRGBA:
+// rowAt(y) returns row y of the picture as non-premultiplied RGBA (at
+// least 4*w bytes, laid out as in an *image.NRGBA), for every y from 0 to
+// h-1 in order, unless Config.Interrupt stops the encode first; the row
+// is not used after the next call. Each row goes from there straight into
+// the encoder's working image, so that a picture of another type is
+// encoded without a full-size NRGBA copy (4 bytes per pixel).
+func EncodeRowsWithHeadroom(w, h int, rowAt func(y int) []byte, cfg *Config, headroom int) ([]byte, error) {
+	if w < 1 || h < 1 || w > maxDim || h > maxDim {
+		return nil, errDimensions
+	}
+	return encodeRows(w, h, rowAt, cfg, headroom)
+}
+
+// encodeRows is EncodeRowsWithHeadroom with valid dimensions.
+func encodeRows(w, h int, rowAt func(y int) []byte, cfg *Config, headroom int) ([]byte, error) {
+	if headroom < 0 {
+		headroom = 0
 	}
 	if cfg == nil {
 		cfg = &Config{Quality: 75, Method: 4, NearLossless: 100}
@@ -192,12 +218,24 @@ func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, er
 	hasAlpha, transparent := false, false
 	var colors colorSet
 	for y := 0; y < h; y++ {
-		src := img.Pix[y*img.Stride : y*img.Stride+4*w]
+		// rowAt may convert a picture of another type (the one-shot encode
+		// of package encoder), which takes a few hundred milliseconds for a
+		// 12 MP *image.YCbCr on a loaded machine: Interrupt is polled every
+		// 16 rows, as the lossy encoder polls once per macroblock row, and
+		// once more after the last row, so that a canceled encode does not
+		// first finish the conversion.
+		if y%16 == 0 && cfg.Interrupt != nil && cfg.Interrupt() {
+			return nil, ErrInterrupted
+		}
+		src := rowAt(y)
 		dst := argb[y*w : (y+1)*w]
 		a, t := nrgbaRow(dst, src, cfg.Exact)
 		hasAlpha = hasAlpha || a
 		transparent = transparent || t
 		colors.add(dst) // (a no-op past 256 colors)
+	}
+	if cfg.Interrupt != nil && cfg.Interrupt() {
+		return nil, ErrInterrupted
 	}
 	var palBuf [maxPaletteSize]uint32
 	info := imageInfo{known: true, transparent: transparent, opaque: !hasAlpha, palette: colors.palette(palBuf[:0])}

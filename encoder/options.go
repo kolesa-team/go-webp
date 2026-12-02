@@ -158,9 +158,24 @@ type Config struct {
 	// output is byte-identical with or without ThreadLevel and for any
 	// budget. ThreadLevel lowers latency at some extra CPU cost; servers
 	// that already encode concurrently may prefer to leave it off.
+	// Lossless coding ignores it with LowMemory.
 	ThreadLevel bool
-	// LowMemory reduces memory usage at some cost in speed or size
-	// (lossless). For lossy coding it only re-enables Partitions at
+	// LowMemory lowers the peak memory of lossless coding where the
+	// encoder would hold more than one candidate at a time, at some cost
+	// in speed or size:
+	//   - levels 8 and 9 (Method 5 at Quality 75 or more, Method 6 at
+	//     Quality 100) skip their trial parse without color cache, whose
+	//     two more lists of backward references (up to 8 bytes per pixel
+	//     each) about double their peak;
+	//   - pictures of at most 16 colors skip the box parse (a second match
+	//     table);
+	//   - ThreadLevel is ignored: its match search keeps a second match
+	//     table (4 bytes per pixel), and level 9 codes two candidates at a
+	//     time.
+	// At levels 0 to 7 without ThreadLevel, the peak of a picture of more
+	// than 16 colors stays the same. LowMemory also limits LZ77 matches to
+	// the last 65536 pixels, which saves no memory and can make the output
+	// larger. For lossy coding it only re-enables Partitions at
 	// Method >= 3, as libwebp's low_memory does.
 	LowMemory bool
 	// NearLossless in [0, 100] enables near-lossless preprocessing (100 = off).

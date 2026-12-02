@@ -251,3 +251,75 @@ func TestOutputCapacity(t *testing.T) {
 		t.Fatal("reserve grew a large enough buffer")
 	}
 }
+
+// TestEncodeRows checks that EncodeRowsWithHeadroom, given the rows of a
+// picture, writes the bytes EncodeWithHeadroom writes for it, with and
+// without exact, near-lossless, LowMemory and headroom, that it asks for
+// every row once and in order, and that it reports bad dimensions and
+// interruptions.
+func TestEncodeRows(t *testing.T) {
+	skipUnderRace(t)
+	cfgs := []Config{{Quality: 0, Method: 0}, {Quality: 75, Method: 4, Exact: true}, {Quality: 90, Method: 5, NearLossless: 60}, {Quality: 100, Method: 6, LowMemory: true}}
+	for _, ti := range syntheticImages() {
+		w, h := ti.img.Rect.Dx(), ti.img.Rect.Dy()
+		for _, cfg := range cfgs {
+			if cfg.Method == 6 && w*h > 1000 || cfg.Method == 5 && testing.Short() {
+				continue
+			}
+			for _, headroom := range []int{0, 7} {
+				want, err := EncodeWithHeadroom(ti.img, &cfg, headroom)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next := 0
+				row := make([]byte, 4*w+3) // longer than a row
+				got, err := EncodeRowsWithHeadroom(w, h, func(y int) []byte {
+					if y != next {
+						t.Fatalf("%s: row %d asked for, want row %d", ti.name, y, next)
+					}
+					next++
+					// The bytes of the previous row are overwritten: the
+					// encoder must have taken them.
+					copy(row, ti.img.Pix[y*ti.img.Stride:][:4*w])
+					return row
+				}, &cfg, headroom)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if next != h {
+					t.Fatalf("%s: %d rows asked for, want %d", ti.name, next, h)
+				}
+				if !bytes.Equal(got[headroom:], want[headroom:]) || cap(got) <= len(got) {
+					t.Fatalf("%s m%d headroom %d: rows encode differently", ti.name, cfg.Method, headroom)
+				}
+			}
+		}
+	}
+	if _, err := EncodeRowsWithHeadroom(0, 3, func(int) []byte { return nil }, nil, 0); err != errDimensions {
+		t.Fatalf("width 0: %v, want %v", err, errDimensions)
+	}
+	if _, err := EncodeRowsWithHeadroom(3, maxDim+1, func(int) []byte { return nil }, nil, 0); err != errDimensions {
+		t.Fatalf("height %d: %v, want %v", maxDim+1, err, errDimensions)
+	}
+	stop := &Config{Quality: 75, Method: 4, Interrupt: func() bool { return true }}
+	if _, err := EncodeRowsWithHeadroom(5, 5, func(int) []byte { return make([]byte, 20) }, stop, 0); err != ErrInterrupted {
+		t.Fatalf("interrupted: %v, want %v", err, ErrInterrupted)
+	}
+	// Interrupt is polled every 16 rows while the rows are read, and once
+	// after the last one: an interruption while row stopAt is read stops
+	// the reading before row want.
+	for _, c := range []struct{ h, stopAt, want int }{{100, 0, 16}, {100, 20, 32}, {100, 47, 48}, {100, 99, 100}, {20, 19, 20}} {
+		asked, stopped := 0, false
+		cfg := &Config{Quality: 75, Method: 4, Interrupt: func() bool { return stopped }}
+		_, err := EncodeRowsWithHeadroom(5, c.h, func(y int) []byte {
+			asked++
+			if y == c.stopAt {
+				stopped = true
+			}
+			return make([]byte, 20)
+		}, cfg, 0)
+		if err != ErrInterrupted || asked != c.want {
+			t.Fatalf("%d rows, interrupted at row %d: %v after %d rows, want %v after %d", c.h, c.stopAt, err, asked, ErrInterrupted, c.want)
+		}
+	}
+}

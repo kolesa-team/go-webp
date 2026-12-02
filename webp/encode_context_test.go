@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"reflect"
 	"runtime"
@@ -85,6 +86,63 @@ func TestEncodeContext(t *testing.T) {
 	}
 	if cw.n != 0 {
 		t.Fatalf("EncodeContext wrote %d bytes on errors, want 0", cw.n)
+	}
+}
+
+// cancelAtRow is a picture of a type that the encoder reads through At,
+// a row after the other. When the encoder starts reading row cancelRow it
+// calls cancel; it counts the pixels read after that.
+type cancelAtRow struct {
+	r         image.Rectangle
+	cancelRow int
+	cancel    func()
+	canceled  bool
+	after     int
+}
+
+func (m *cancelAtRow) ColorModel() color.Model { return color.NRGBAModel }
+
+func (m *cancelAtRow) Bounds() image.Rectangle { return m.r }
+
+func (m *cancelAtRow) At(x, y int) color.Color {
+	if m.canceled {
+		m.after++
+	} else if y-m.r.Min.Y == m.cancelRow {
+		m.cancel()
+		m.canceled = true
+	}
+	return color.NRGBA{uint8(x), uint8(y), uint8(x ^ y), uint8(x*y) | 0x80}
+}
+
+// TestEncodeContextCancelConversion cancels a lossless EncodeContext of a
+// picture that is not an *image.NRGBA while the encoder converts it, a row
+// at a time, into its working image (with no copy first): the conversion
+// must stop within 16 rows, where the encoder checks ctx, and
+// EncodeContext return context.Canceled and write nothing. Unlike
+// TestEncodeContextCancelLatency, it does not depend on timing.
+func TestEncodeContextCancelConversion(t *testing.T) {
+	for _, level := range []int{0, 6} {
+		o, err := encoder.NewLosslessEncoderOptions(encoder.PresetDefault, level)
+		if err != nil {
+			t.Fatalf("NewLosslessEncoderOptions: %v", err)
+		}
+		for _, cancelRow := range []int{0, 40, 299} {
+			ctx, cancel := context.WithCancel(context.Background())
+			src := &cancelAtRow{r: image.Rect(-5, 3, 59, 303), cancelRow: cancelRow, cancel: cancel}
+			var cw countingWriter
+			err := EncodeContext(ctx, &cw, src, o)
+			cancel()
+			if !reflect.DeepEqual(context.Canceled, err) {
+				t.Fatalf("level %d, canceled at row %d: EncodeContext = %v, want %v", level, cancelRow, err, context.Canceled)
+			}
+			if cw.n != 0 {
+				t.Fatalf("level %d, canceled at row %d: EncodeContext wrote %d bytes, want 0", level, cancelRow, cw.n)
+			}
+			if w := src.r.Dx(); !src.canceled || src.after >= 16*w {
+				t.Fatalf("level %d, canceled at row %d: %d pixels (%d rows) read after the cancellation, want fewer than 16 rows",
+					level, cancelRow, src.after, src.after/w)
+			}
+		}
 	}
 }
 

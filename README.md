@@ -271,8 +271,11 @@ err = webp.EncodeContext(ctx, w, img, options)
   `webp.EncodeContext(ctx, w, src, options)` check `ctx` about once per
   macroblock row (lossy) and between passes, search rows and work chunks
   (lossless), on helper goroutines too. They return `ctx.Err()` itself (not
-  wrapped) and write nothing to `w`. The source conversion done by
-  `NewEncoder` and the RGB to Y'CbCr conversion are not interruptible.
+  wrapped) and write nothing to `w`. The conversion of the source by
+  `NewEncoder` and the RGB to Y'CbCr conversion are not interruptible; a
+  lossless `webp.EncodeContext` of a source other than an `*image.NRGBA`,
+  which converts it as it encodes (see below), checks `ctx` every 16 rows
+  of that conversion too.
 - Helper goroutines have exited when these functions return. With a
   `context.Background()` there is no overhead.
 
@@ -285,9 +288,11 @@ goroutines, may be called more than once and is safe on a nil `*Encoder`.
 Calling it is optional: otherwise the garbage collector reclaims the copy
 like any other memory once the `Encoder` is unreachable, as with v1; only
 `Release` lets later encoders reuse it. `webp.Encode` and
-`webp.EncodeContext` release automatically. (`Encoder` now holds a
-`sync.RWMutex`: use it through a pointer, as `NewEncoder` returns it;
-`go vet` reports copies.)
+`webp.EncodeContext` release automatically; a lossless one takes no copy
+at all and converts the source straight into the encoder's working image,
+which saves 4 bytes per pixel (48 MB for a 12 MP picture). (`Encoder` now
+holds a `sync.RWMutex`: use it through a pointer, as `NewEncoder` returns
+it; `go vet` reports copies.)
 
 ## Threads
 
@@ -575,7 +580,16 @@ Other differences worth knowing:
   no effect. `Options.LowMemory` does not reduce the lossy encoder's memory
   use; as in libwebp it re-enables `Options.Partitions` (more than one token
   partition) at `Method` >= 3, where libwebp and v2 otherwise write a single
-  partition.
+  partition. It lowers the lossless encoder's peak where the encoder would
+  hold more than one candidate at a time: levels 8 and 9 skip their trial
+  without color cache (the encode of a 3 MP photo peaks at 62 instead of
+  135 MB of heap at level 8, 100 instead of 201 at level 9, and takes 20%
+  less time), pictures of at most 16 colors skip the box parse, and
+  `ThreadLevel` is ignored (a 12 MP photo at level 6 peaks at 203 instead
+  of 258 MB, and its encode takes twice as long). At levels 0 to 7 without
+  `ThreadLevel`, the peak of a picture of more than 16 colors stays the
+  same; LowMemory also limits LZ77 matches to the last 65536 pixels, which
+  can make the output larger.
 - As in libwebp, a NaN `Quality` or `TargetPsnr` passes validation; a NaN
   lossy quality encodes at the finest quantizer (like quality 100).
 - `UseThreads` (decoder) and `ThreadLevel` (encoder) use goroutines from a
@@ -707,21 +721,29 @@ also the wall time of the run). The 12 MP pictures are generated from
 |---|---|---|---|
 | One 12 MP lossy encode (4000x3000 `*image.YCbCr`, q75; the source takes 18 MB) | 164 MB, 0.62 s | 66 MB, 1.15 s | 66 MB, 0.42 s |
 | ↳ with `ThreadLevel` | 164 MB, 0.59 s | 69 MB, 0.29 s | 69 MB, 0.16 s |
-| One 12 MP lossless level 6 encode (upscaled photo) | 340 MB, 4.16 s | 261 MB, 3.13 s | 261 MB, 3.10 s |
-| Three 12 MP lossless level 6 encodes in a row | 434 MB, 12.59 s | 270 MB, 9.29 s | 270 MB, 9.21 s |
-| ↳ with `GOMEMLIMIT=450MiB` | 434 MB, 12.53 s | 418 MB, 9.38 s | 418 MB, 9.38 s |
+| One 12 MP lossless level 6 encode (upscaled photo) | 340 MB, 4.16 s | 213 MB, 3.13 s † | 213 MB, 3.10 s † |
+| Three 12 MP lossless level 6 encodes in a row | 434 MB, 12.59 s | 223 MB, 9.29 s ‡ | 223 MB, 9.21 s † |
+| ↳ with `GOMEMLIMIT=450MiB` | 434 MB, 12.53 s | 400 MB, 9.38 s ‡ | 400 MB, 9.38 s † |
 | One 12 MP lossless decode (output 48 MB) | 118 MB | 70 MB | 70 MB |
 | 15 goroutines x 4 decodes of the 6 MP lossless logo | 1147 MB | 906 MB (832-930) | 858 MB |
 | ↳ `DecodeInto`, one buffer per goroutine |  | 401 MB | 401 MB |
 | 15 goroutines x 4 decodes of the 6 MP lossy+alpha logo | 1017 MB (897-1114) | 767 MB (767-913) | 864 MB (863-1127) |
 | ↳ `DecodeInto`, one buffer per goroutine |  | 408 MB | 408 MB |
 
+† To be re-measured for v2.1.0, whose lossless `webp.Encode` no longer
+copies the source: the peak was measured again (the median of 6 runs, or
+of 4 in pure Go), but the wall time is still v2.0.3's.
+
+‡ As †, but the peak comes from a single run.
+
 The output image (24 MB for 3000x2000) dominates the decoder's memory
 (with `Decode`, how many outputs are still waiting for the garbage
 collector varies from run to run); the decoder itself keeps O(width)
 state. v1 converts every source other than `*image.NRGBA` to
 `*image.NRGBA` in Go before calling libwebp (the 4.9 MB per encode of the
-JPEG source above). A large lossless encode keeps its working set in the
+JPEG source above); v2's lossless `webp.Encode` converts it straight into
+the encoder's working image (one 48 MB copy of the 12 MP picture instead
+of two). A large lossless encode keeps its working set in the
 encoder's retained budget (see [Running on a server](#running-on-a-server)),
 so back-to-back encodes reuse it instead of allocating it again before the
 garbage collector has reclaimed it; under `GOMEMLIMIT=450MiB` the budget
@@ -818,14 +840,17 @@ v2 peaks lower than v1 in every row.
 |---|---|---|---|
 | One 12 MP lossy encode (4000x3000 `*image.YCbCr`, q75; the source takes 18 MB) | 162 MB, 1.30 s | 64 MB, 2.96 s | 64 MB, 0.79 s |
 | ↳ with `ThreadLevel` | 162 MB, 1.26 s | 66 MB, 0.60 s | 66 MB, 0.27 s |
-| One 12 MP lossless level 6 encode (upscaled photo) | 325 MB, 7.08 s | 257 MB, 6.61 s | 256 MB, 4.19 s |
-| Three 12 MP lossless level 6 encodes in a row | 529 MB (448-533), 21.45 s | 267 MB, 19.76 s | 267 MB, 12.37 s |
-| ↳ with `GOMEMLIMIT=450MiB` | 449 MB, 21.25 s | 406 MB, 19.79 s | 403 MB, 12.49 s |
+| One 12 MP lossless level 6 encode (upscaled photo) | 325 MB, 7.08 s | 257 MB, 6.61 s † | 256 MB, 4.19 s † |
+| Three 12 MP lossless level 6 encodes in a row | 529 MB (448-533), 21.45 s | 267 MB, 19.76 s † | 267 MB, 12.37 s † |
+| ↳ with `GOMEMLIMIT=450MiB` | 449 MB, 21.25 s | 406 MB, 19.79 s † | 403 MB, 12.49 s † |
 | One 12 MP lossless decode (output 48 MB) | 116 MB | 67 MB | 67 MB |
 | 15 goroutines x 4 decodes of the 6 MP lossless logo | 1267 MB | 651 MB (571-654) | 672 MB (598-723) |
 | ↳ `DecodeInto`, one buffer per goroutine |  | 395 MB | 395 MB |
 | 15 goroutines x 4 decodes of the 6 MP lossy+alpha logo | 864 MB | 774 MB | 647 MB (600-804) |
 | ↳ `DecodeInto`, one buffer per goroutine |  | 403 MB | 401 MB |
+
+† Measured with v2.0.3, whose lossless `webp.Encode` still kept a 48 MB
+copy of the source; to be re-measured for v2.1.0.
 
 #### Building with GOAMD64=v3
 

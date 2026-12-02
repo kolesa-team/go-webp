@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/oneshot"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8lenc"
 )
@@ -58,6 +59,13 @@ type Encoder struct {
 	// they are converted in NewEncoder straight to the encoder's YUV 4:2:0
 	// (cheaper than going through NRGBA).
 	pic *vp8enc.Picture
+	// src is set instead of img for the source of a lossless one-shot
+	// encode (webp.Encode, webp.EncodeContext; see oneshot.Source) that is
+	// not an *image.NRGBA: the encode converts it a row at a time straight
+	// into the lossless encoder's working image, which a snapshot would
+	// only be copied into. A 12 MP encode then holds one 48 MB copy of
+	// the picture instead of two.
+	src image.Image
 	// bounds of the source image
 	bounds image.Rectangle
 
@@ -113,6 +121,10 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	if config, err = options.GetConfig(); err != nil {
 		return nil, err
 	}
+	oneShot := false
+	if s, ok := src.(oneshot.Source); ok {
+		src, oneShot = s.Image, true
+	}
 	if src == nil {
 		return nil, errors.New("cannot encode webppicture: nil image")
 	}
@@ -132,6 +144,8 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	} else if ycc, ok := src.(*image.YCbCr); ok && !config.Lossless {
 		e.pic = vp8enc.FromYCbCr(ycc)
 		s.pic = e.pic
+	} else if oneShot && config.Lossless {
+		e.src = src
 	} else {
 		e.img, s.pix = pooledNRGBA(e.bounds.Dx(), e.bounds.Dy())
 		convertNRGBA(e.img, src)
@@ -204,7 +218,7 @@ func (e *Encoder) Release() {
 		e.snap.release()
 		e.snap = nil
 	}
-	e.img, e.pic = nil, nil
+	e.img, e.pic, e.src = nil, nil, nil
 }
 
 // encode returns the WebP file. interrupt, if not nil, is polled by the
@@ -263,7 +277,7 @@ func (s *sliceWriter) Write(p []byte) (int, error) {
 
 func (e *Encoder) encodeLossless(interrupt func() bool) ([]byte, error) {
 	c := e.config
-	buf, err := vp8lenc.EncodeWithHeadroom(e.img, &vp8lenc.Config{
+	cfg := &vp8lenc.Config{
 		Quality:         c.Quality,
 		Method:          c.Method,
 		Exact:           c.Exact,
@@ -273,7 +287,24 @@ func (e *Encoder) encodeLossless(interrupt func() bool) ([]byte, error) {
 		ThreadLevel:     c.ThreadLevel,
 		ImageHint:       int(c.ImageHint),
 		Interrupt:       interrupt,
-	}, container.LosslessHeaderSize)
+	}
+	var (
+		buf []byte
+		err error
+	)
+	if e.src != nil {
+		var rc rowConverter
+		rc.init(e.src, e.bounds)
+		w := e.bounds.Dx()
+		row := pixPool.Get(4 * w)
+		defer putPix(row)
+		buf, err = vp8lenc.EncodeRowsWithHeadroom(w, e.bounds.Dy(), func(y int) []byte {
+			rc.convertRow(row[:4*w], y)
+			return row
+		}, cfg, container.LosslessHeaderSize)
+	} else {
+		buf, err = vp8lenc.EncodeWithHeadroom(e.img, cfg, container.LosslessHeaderSize)
+	}
 	if err != nil {
 		return nil, err
 	}

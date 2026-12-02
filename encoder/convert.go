@@ -68,91 +68,93 @@ func putPix(pix []byte) {
 }
 
 // convertNRGBA overwrites every pixel of dst (whose size is that of src's
-// bounds, origin at 0,0) with src converted to non-premultiplied RGBA. The
-// image types of package image (but *image.NRGBA, which NewEncoder uses
-// in place, *image.Uniform and image.Rectangle) are converted with
-// dedicated loops, whose results are color.NRGBAModel's on src.At (an
-// *image.NYCbCrA is the exception, see convertYCbCr) without its
-// per-pixel interface calls and allocations; the opaque runs of an
-// *image.RGBA, whose bytes are the same premultiplied or not (png.Decode
-// returns opaque ones for RGB files), are copied (see unpremultiplyRow).
-// Any other image, an image.RGBA64Image of another package included, goes
-// through src.At and color.NRGBAModel: the model returns a color.NRGBA as
-// it is, and a dedicated loop over RGBA64At, premultiplied, would not.
+// bounds, origin at 0,0) with src converted to non-premultiplied RGBA, a
+// row at a time (see rowConverter).
 func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
 		return // no pixel, no row of Pix to slice
 	}
+	var c rowConverter
+	c.init(src, b)
+	for y := 0; y < h; y++ {
+		c.convertRow(dst.Pix[y*dst.Stride:][:4*w], y)
+	}
+}
 
+// rowConverter converts a picture to non-premultiplied RGBA a row at a
+// time: NewEncoder's snapshot (convertNRGBA) and a lossless one-shot
+// encode, which converts each row straight into the encoder's working
+// image (see Encoder.src), share it and so give the same bytes.
+//
+// The image types of package image (but *image.NRGBA, which NewEncoder
+// uses in place, *image.Uniform and image.Rectangle) are converted with
+// dedicated loops, whose results are color.NRGBAModel's on src.At (an
+// *image.NYCbCrA is the exception, see yccRows) without its per-pixel
+// interface calls and allocations; the opaque runs of an *image.RGBA,
+// whose bytes are the same premultiplied or not (png.Decode returns
+// opaque ones for RGB files), are copied (see unpremultiplyRow). Any other
+// image, an image.RGBA64Image of another package included, goes through
+// src.At and color.NRGBAModel: the model returns a color.NRGBA as it is,
+// and a dedicated loop over RGBA64At, premultiplied, would not.
+type rowConverter struct {
+	src image.Image
+	b   image.Rectangle // src's bounds, not empty
+	lut [256]uint32     // an *image.Paletted's palette (paletteLUT)
+	ycc yccRows         // *image.YCbCr and *image.NYCbCrA
+}
+
+// init prepares c to convert the rows of src, whose bounds b are not empty.
+func (c *rowConverter) init(src image.Image, b image.Rectangle) {
+	c.src, c.b = src, b
 	switch v := src.(type) {
+	case *image.YCbCr:
+		c.ycc.init(v, nil)
+	case *image.NYCbCrA:
+		c.ycc.init(&v.YCbCr, v)
+	case *image.Paletted:
+		paletteLUT(&c.lut, v.Palette)
+	}
+}
+
+// convertRow writes row y of the picture (counted from its top, 0 <= y <
+// its height) to d, 4 bytes per pixel.
+func (c *rowConverter) convertRow(d []byte, y int) {
+	b := c.b
+	w := b.Dx()
+	switch v := c.src.(type) {
 	case *image.RGBA:
 		// No v.Opaque() first: that scan, a byte at a time, took longer
 		// than the copy of an opaque picture after it (0.57 vs 0.21 ms at
 		// 1920x1080 on Apple M5), and unpremultiplyRow copies opaque runs
 		// about as fast in the same pass.
-		for y := 0; y < h; y++ {
-			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:4*w]
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			unpremultiplyRow(d, s)
-		}
+		unpremultiplyRow(d, v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:4*w])
 	case *image.Gray:
 		// A table and paletteRow's 8 pixels per iteration: about 3 times
 		// faster than 4 byte stores per pixel on Apple M5.
-		for y := 0; y < h; y++ {
-			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w]
-			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &grayLUT)
-		}
+		paletteRow(d, v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w], &grayLUT)
 	case *image.Alpha:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), w, true)
-			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &alphaLUT)
-		}
+		paletteRow(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), w, true), &alphaLUT)
 	case *image.Gray16:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true)
-			gray16Row(dst.Pix[y*dst.Stride:][:4*w], s)
-		}
+		gray16Row(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true))
 	case *image.Alpha16:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true)
-			alpha16Row(dst.Pix[y*dst.Stride:][:4*w], s)
-		}
+		alpha16Row(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true))
 	case *image.RGBA64:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false)
-			rgba64Row(dst.Pix[y*dst.Stride:][:4*w], s, rgba64Word)
-		}
+		rgba64Row(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false), rgba64Word)
 	case *image.NRGBA64:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false)
-			rgba64Row(dst.Pix[y*dst.Stride:][:4*w], s, nrgba64Word)
-		}
+		rgba64Row(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false), nrgba64Word)
 	case *image.CMYK:
-		for y := 0; y < h; y++ {
-			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 4*w, false)
-			cmykRow(dst.Pix[y*dst.Stride:][:4*w], s)
-		}
-	case *image.YCbCr:
-		convertYCbCr(dst, v, nil)
-	case *image.NYCbCrA:
-		convertYCbCr(dst, &v.YCbCr, v)
+		cmykRow(d, pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 4*w, false))
+	case *image.YCbCr, *image.NYCbCrA:
+		c.ycc.row(d, y)
 	case *image.Paletted:
-		var lut [256]uint32
-		paletteLUT(&lut, v.Palette)
-		for y := 0; y < h; y++ {
-			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w]
-			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &lut)
-		}
+		paletteRow(d, v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w], &c.lut)
 	default:
-		for y := 0; y < h; y++ {
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			for x := 0; x < w; x++ {
-				n := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-				p := d[4*x : 4*x+4 : 4*x+4]
-				p[0], p[1], p[2], p[3] = n.R, n.G, n.B, n.A
-			}
+		for x := 0; x < w; x++ {
+			n := color.NRGBAModel.Convert(c.src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			p := d[4*x : 4*x+4 : 4*x+4]
+			p[0], p[1], p[2], p[3] = n.R, n.G, n.B, n.A
 		}
 	}
 }
@@ -421,11 +423,11 @@ func paletteRow(d []byte, s []uint8, lut *[256]uint32) {
 	}
 }
 
-// convertYCbCr is convertNRGBA for an *image.YCbCr src (alpha nil: alpha
-// 0xff) or for the *image.NYCbCrA alpha, whose Y'CbCr part is src. The
-// colors are color.YCbCrToRGB of each pixel's samples: for an
-// *image.YCbCr that is also color.NRGBAModel's result (YCbCr.RGBA is the
-// same formula at 16 bits); the colors of an *image.NYCbCrA are not
+// yccRows converts the rows of an *image.YCbCr src (alpha nil: alpha 0xff)
+// or of the *image.NYCbCrA alpha, whose Y'CbCr part is src, for
+// rowConverter. The colors are color.YCbCrToRGB of each pixel's samples:
+// for an *image.YCbCr that is also color.NRGBAModel's result (YCbCr.RGBA
+// is the same formula at 16 bits); the colors of an *image.NYCbCrA are not
 // premultiplied, so its alpha is copied, where color.NRGBAModel would
 // multiply the color by alpha and divide it back.
 //
@@ -435,12 +437,17 @@ func paletteRow(d []byte, s []uint8, lut *[256]uint32) {
 // noisy pictures mispredict. Here each row finds its chroma samples once
 // and ycbcrRow converts it, with color.YCbCrToRGB's sums and branch-free
 // table lookups (see yccTables).
-func convertYCbCr(dst *image.NRGBA, src *image.YCbCr, alpha *image.NYCbCrA) {
+type yccRows struct {
+	src   *image.YCbCr
+	alpha *image.NYCbCrA
+	hs    uint // a chroma sample spans 1<<hs pixels of a row
+	nc    int  // chroma samples per row, for src.Rect.Min.X >= 0
+	phase int  // of the row's first pixel in its chroma sample
+}
+
+// init prepares r to convert the rows of src and alpha.
+func (r *yccRows) init(src *image.YCbCr, alpha *image.NYCbCrA) {
 	b := src.Rect
-	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
-		return
-	}
 	// A chroma sample spans 1<<hs pixels of a row: COffset divides x by 2
 	// for 4:2:2 and 4:2:0, by 4 for 4:1:1 and 4:1:0 (and y by 2 for 4:2:0,
 	// 4:4:0 and 4:1:0, which COffset of each row's first pixel takes care
@@ -457,44 +464,49 @@ func convertYCbCr(dst *image.NRGBA, src *image.YCbCr, alpha *image.NYCbCrA) {
 		hs = 2
 	}
 	c0 := b.Min.X >> hs
-	nc := (b.Max.X-1)>>hs - c0 + 1 // chroma samples per row, for b.Min.X >= 0
-	phase := b.Min.X & (1<<hs - 1) // of the row's first pixel in its sample
-	// A malformed picture (a plane shorter than its bounds need, or an
-	// *image.NYCbCrA without alpha samples) panics exactly when it did in
-	// earlier versions, whatever the planes' capacity: the rows of Y and
-	// alpha samples are sliced as those versions sliced them, and the
-	// chroma planes, which they indexed for each pixel, are clipped.
-	for y := range h {
-		d := dst.Pix[y*dst.Stride:][:4*w]
-		yi := y * src.YStride
-		ys := src.Y[yi : yi+w]
-		var as []byte // the row's alpha samples, nil for 0xff
-		if alpha != nil {
-			ai := y * alpha.AStride
-			as = alpha.A[ai : ai+w]
-		}
-		if b.Min.X < 0 {
-			for x, yv := range ys {
-				ci := src.COffset(b.Min.X+x, b.Min.Y+y)
-				p := d[4*x : 4*x+4 : 4*x+4]
-				p[0], p[1], p[2] = color.YCbCrToRGB(yv, src.Cb[ci], src.Cr[ci])
-				p[3] = 0xff
-				if as != nil {
-					p[3] = as[x]
-				}
+	*r = yccRows{src: src, alpha: alpha, hs: hs,
+		nc: (b.Max.X-1)>>hs - c0 + 1, phase: b.Min.X & (1<<hs - 1)}
+}
+
+// row writes row y of the picture (counted from its top) to d.
+//
+// A malformed picture (a plane shorter than its bounds need, or an
+// *image.NYCbCrA without alpha samples) panics exactly when it did in
+// earlier versions, whatever the planes' capacity: the rows of Y and alpha
+// samples are sliced as those versions sliced them, and the chroma planes,
+// which they indexed for each pixel, are clipped.
+func (r *yccRows) row(d []byte, y int) {
+	src, alpha, hs := r.src, r.alpha, r.hs
+	b := src.Rect
+	w := b.Dx()
+	yi := y * src.YStride
+	ys := src.Y[yi : yi+w]
+	var as []byte // the row's alpha samples, nil for 0xff
+	if alpha != nil {
+		ai := y * alpha.AStride
+		as = alpha.A[ai : ai+w]
+	}
+	if b.Min.X < 0 {
+		for x, yv := range ys {
+			ci := src.COffset(b.Min.X+x, b.Min.Y+y)
+			p := d[4*x : 4*x+4 : 4*x+4]
+			p[0], p[1], p[2] = color.YCbCrToRGB(yv, src.Cb[ci], src.Cr[ci])
+			p[3] = 0xff
+			if as != nil {
+				p[3] = as[x]
 			}
-			continue
 		}
-		ci := src.COffset(b.Min.X, b.Min.Y+y)
-		cb := slices.Clip(src.Cb)[ci:][:nc]
-		cr := slices.Clip(src.Cr)[ci:][:nc]
-		if w < yccBlock {
-			// no block fits: skip ycbcrRow's calls and setup, which
-			// made pictures a few pixels wide up to twice as slow
-			ycbcrPixels(&yccTab, d, ys, cb, cr, as, hs, phase)
-		} else {
-			ycbcrRow(d, ys, cb, cr, as, hs, phase)
-		}
+		return
+	}
+	ci := src.COffset(b.Min.X, b.Min.Y+y)
+	cb := slices.Clip(src.Cb)[ci:][:r.nc]
+	cr := slices.Clip(src.Cr)[ci:][:r.nc]
+	if w < yccBlock {
+		// no block fits: skip ycbcrRow's calls and setup, which made
+		// pictures a few pixels wide up to twice as slow
+		ycbcrPixels(&yccTab, d, ys, cb, cr, as, hs, r.phase)
+	} else {
+		ycbcrRow(d, ys, cb, cr, as, hs, r.phase)
 	}
 }
 
