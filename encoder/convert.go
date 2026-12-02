@@ -69,16 +69,22 @@ func putPix(pix []byte) {
 
 // convertNRGBA overwrites every pixel of dst (whose size is that of src's
 // bounds, origin at 0,0) with src converted to non-premultiplied RGBA. The
-// common standard library image types are converted with dedicated loops
-// (the results equal draw.Draw(dst, r, src, r.Min, draw.Src), i.e.
-// color.NRGBAModel conversion, but without its per-pixel interface calls;
-// an *image.NYCbCrA is the exception, see convertYCbCr); the opaque runs
-// of an *image.RGBA, whose bytes are the same premultiplied or not
-// (png.Decode returns opaque ones for RGB files), are copied (see
-// unpremultiplyRow).
+// image types of package image (but *image.NRGBA, which NewEncoder uses
+// in place, *image.Uniform and image.Rectangle) are converted with
+// dedicated loops, whose results are color.NRGBAModel's on src.At (an
+// *image.NYCbCrA is the exception, see convertYCbCr) without its
+// per-pixel interface calls and allocations; the opaque runs of an
+// *image.RGBA, whose bytes are the same premultiplied or not (png.Decode
+// returns opaque ones for RGB files), are copied (see unpremultiplyRow).
+// Any other image, an image.RGBA64Image of another package included, goes
+// through src.At and color.NRGBAModel: the model returns a color.NRGBA as
+// it is, and a dedicated loop over RGBA64At, premultiplied, would not.
 func convertNRGBA(dst *image.NRGBA, src image.Image) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return // no pixel, no row of Pix to slice
+	}
 
 	switch v := src.(type) {
 	case *image.RGBA:
@@ -92,13 +98,41 @@ func convertNRGBA(dst *image.NRGBA, src image.Image) {
 			unpremultiplyRow(d, s)
 		}
 	case *image.Gray:
+		// A table and paletteRow's 8 pixels per iteration: about 3 times
+		// faster than 4 byte stores per pixel on Apple M5.
 		for y := 0; y < h; y++ {
 			s := v.Pix[v.PixOffset(b.Min.X, b.Min.Y+y):][:w]
-			d := dst.Pix[y*dst.Stride:][:4*w]
-			for x, g := range s {
-				p := d[4*x : 4*x+4 : 4*x+4]
-				p[0], p[1], p[2], p[3] = g, g, g, 0xff
-			}
+			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &grayLUT)
+		}
+	case *image.Alpha:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), w, true)
+			paletteRow(dst.Pix[y*dst.Stride:][:4*w], s, &alphaLUT)
+		}
+	case *image.Gray16:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true)
+			gray16Row(dst.Pix[y*dst.Stride:][:4*w], s)
+		}
+	case *image.Alpha16:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 2*w, true)
+			alpha16Row(dst.Pix[y*dst.Stride:][:4*w], s)
+		}
+	case *image.RGBA64:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false)
+			rgba64Row(dst.Pix[y*dst.Stride:][:4*w], s, rgba64Word)
+		}
+	case *image.NRGBA64:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 8*w, false)
+			rgba64Row(dst.Pix[y*dst.Stride:][:4*w], s, nrgba64Word)
+		}
+	case *image.CMYK:
+		for y := 0; y < h; y++ {
+			s := pixRow(v.Pix, v.PixOffset(b.Min.X, b.Min.Y+y), 4*w, false)
+			cmykRow(dst.Pix[y*dst.Stride:][:4*w], s)
 		}
 	case *image.YCbCr:
 		convertYCbCr(dst, v, nil)
@@ -142,11 +176,11 @@ func paletteLUT(lut *[256]uint32, p color.Palette) {
 }
 
 // nrgbaWord returns color.NRGBAModel.Convert(c) as a little-endian uint32,
-// with the model's arithmetic repeated here (nrgbaModel in image/color):
-// Convert boxes its result in a color.Color, which allocates for nearly
-// every palette entry. color.NRGBA, which the model returns as is, and
-// color.RGBA, the entries of image/color/palette's palettes and of the
-// palettes image/gif and image/png decode (color.NRGBA for a PNG with
+// with the model's arithmetic repeated here (nrgbaModel in image/color, see
+// premulWord): Convert boxes its result in a color.Color, which allocates
+// for nearly every palette entry. color.NRGBA, which the model returns as
+// is, and color.RGBA, the entries of image/color/palette's palettes and of
+// the palettes image/gif and image/png decode (color.NRGBA for a PNG with
 // transparency), are converted without an interface call. A nil c, on
 // which the model panics, gives transparent black, like an index beyond
 // the palette.
@@ -162,6 +196,14 @@ func nrgbaWord(c color.Color) uint32 {
 	default:
 		r, g, b, a = c.RGBA()
 	}
+	return premulWord(r, g, b, a)
+}
+
+// premulWord returns color.NRGBAModel's result for a color whose RGBA
+// method returns r, g, b and a (alpha-premultiplied, 16 bits each for a
+// valid color), as a little-endian uint32 (see nrgbaWord): the model's
+// arithmetic, repeated.
+func premulWord(r, g, b, a uint32) uint32 {
 	switch a {
 	case 0xffff:
 		return uint32(uint8(r>>8)) | uint32(uint8(g>>8))<<8 | uint32(uint8(b>>8))<<16 | 0xff<<24
@@ -175,6 +217,185 @@ func nrgbaWord(c color.Color) uint32 {
 	b = (b * 0xffff) / a
 	return uint32(uint8(r>>8)) | uint32(uint8(g>>8))<<8 | uint32(uint8(b>>8))<<16 | uint32(uint8(a>>8))<<24
 }
+
+// grayLUT and alphaLUT hold color.NRGBAModel's result for each
+// color.Gray and color.Alpha, the colors of an *image.Gray and an
+// *image.Alpha, for paletteRow: a gray Y gives (Y, Y, Y, 255), an alpha A
+// above 0 gives (255, 255, 255, A), as the model divides A*0x101 by itself.
+var grayLUT, alphaLUT = func() (gray, alpha [256]uint32) {
+	for i := range 256 {
+		gray[i] = nrgbaWord(color.Gray{uint8(i)})
+		alpha[i] = nrgbaWord(color.Alpha{uint8(i)})
+	}
+	return gray, alpha
+}()
+
+// pixRow returns the n bytes of pix at off, the samples of a row, sliced
+// so that a malformed picture (Pix shorter than its bounds need) panics
+// exactly when v2.0.3's per-pixel path did: the At methods of the types
+// with 1-byte and 2-byte samples index Pix, which len(pix) bounds (clip),
+// those of the types with 4-byte and 8-byte pixels slice it, which
+// cap(pix) bounds.
+func pixRow(pix []byte, off, n int, clip bool) []byte {
+	if clip {
+		pix = slices.Clip(pix)
+	}
+	return pix[off : off+n]
+}
+
+// gray16Row writes to d the pixels of the big-endian *image.Gray16
+// samples s (2 bytes each): color.Gray16's RGBA method gives the sample as
+// R, G and B with alpha 0xffff, which the model shifts down to its high
+// byte (grayLUT). Four pixels go per iteration on 64-bit targets: one
+// 8-byte load of their samples and two 8-byte stores (see paletteRow).
+func gray16Row(d, s []byte) {
+	for wide64 && len(s) >= 8 && len(d) >= 16 {
+		u := binary.LittleEndian.Uint64(s)
+		binary.LittleEndian.PutUint64(d[0:], uint64(grayLUT[uint8(u)])|uint64(grayLUT[uint8(u>>16)])<<32)
+		binary.LittleEndian.PutUint64(d[8:], uint64(grayLUT[uint8(u>>32)])|uint64(grayLUT[uint8(u>>48)])<<32)
+		d, s = d[16:], s[8:]
+	}
+	for len(s) >= 2 && len(d) >= 4 {
+		binary.LittleEndian.PutUint32(d, grayLUT[s[0]])
+		d, s = d[4:], s[2:]
+	}
+}
+
+// alpha16Row writes to d the pixels of the big-endian *image.Alpha16
+// samples s, 4 at a time on 64-bit targets like gray16Row.
+func alpha16Row(d, s []byte) {
+	for wide64 && len(s) >= 8 && len(d) >= 16 {
+		u := binary.LittleEndian.Uint64(s)
+		binary.LittleEndian.PutUint64(d[0:], uint64(alpha16Word(uint32(u)))|uint64(alpha16Word(uint32(u>>16)))<<32)
+		binary.LittleEndian.PutUint64(d[8:], uint64(alpha16Word(uint32(u>>32)))|uint64(alpha16Word(uint32(u>>48)))<<32)
+		d, s = d[16:], s[8:]
+	}
+	for len(s) >= 2 && len(d) >= 4 {
+		binary.LittleEndian.PutUint32(d, alpha16Word(uint32(binary.LittleEndian.Uint16(s))))
+		d, s = d[4:], s[2:]
+	}
+}
+
+// alpha16Word returns the model's result for the color.Alpha16 whose two
+// bytes, read little-endian, are the low 16 bits of v (the high byte of
+// the sample is the low byte of v). Its RGBA method gives the sample A as
+// all four values, which the model divides by A: (255, 255, 255, A>>8)
+// for any A above 0 (white with alpha 0 for A from 1 to 255), transparent
+// black for 0.
+func alpha16Word(v uint32) uint32 {
+	v &= 0xffff
+	nz := -((v + 0xffff) >> 16) // all ones for A > 0, 0 for A = 0
+	return (v<<24 | 0xffffff) & nz
+}
+
+// rgba64Row writes to d the pixels of the samples s of an *image.RGBA64
+// or *image.NRGBA64 (16 bits each, big-endian). For both types the model
+// gives an opaque pixel the high bytes of its samples and a transparent
+// one transparent black; the other pixels are word's (rgba64Word or
+// nrgba64Word). On 64-bit targets four pixels go per iteration, and four
+// opaque or four transparent ones are written with two 8-byte stores
+// (pictures from 16-bit files are mostly opaque, or transparent): 40% less
+// time than a pixel at a time for an opaque picture on Apple M5.
+// Elsewhere a pixel's 8 bytes are read as two uint32 halves.
+func rgba64Row(d, s []byte, word func(lo, hi uint32) uint32) {
+	for wide64 && len(s) >= 32 && len(d) >= 16 {
+		u0, u1 := binary.LittleEndian.Uint64(s[0:]), binary.LittleEndian.Uint64(s[8:])
+		u2, u3 := binary.LittleEndian.Uint64(s[16:]), binary.LittleEndian.Uint64(s[24:])
+		switch {
+		case u0&u1&u2&u3 >= 0xffff<<48:
+			binary.LittleEndian.PutUint64(d[0:], highBytes(u0)|highBytes(u1)<<32)
+			binary.LittleEndian.PutUint64(d[8:], highBytes(u2)|highBytes(u3)<<32)
+		case u0|u1|u2|u3 < 1<<48:
+			*(*[16]byte)(d) = [16]byte{}
+		default:
+			binary.LittleEndian.PutUint32(d[0:], rgba64Pixel(uint32(u0), uint32(u0>>32), word))
+			binary.LittleEndian.PutUint32(d[4:], rgba64Pixel(uint32(u1), uint32(u1>>32), word))
+			binary.LittleEndian.PutUint32(d[8:], rgba64Pixel(uint32(u2), uint32(u2>>32), word))
+			binary.LittleEndian.PutUint32(d[12:], rgba64Pixel(uint32(u3), uint32(u3>>32), word))
+		}
+		d, s = d[16:], s[32:]
+	}
+	for len(s) >= 8 && len(d) >= 4 {
+		binary.LittleEndian.PutUint32(d, rgba64Pixel(binary.LittleEndian.Uint32(s[0:]), binary.LittleEndian.Uint32(s[4:]), word))
+		d, s = d[4:], s[8:]
+	}
+}
+
+// rgba64Pixel returns the model's result for the pixel whose 8 bytes,
+// read little-endian, are lo and hi (R and G in lo, B and A in hi, each
+// sample high byte first): the high bytes for an opaque pixel, 0 for a
+// transparent one, word's result for the others.
+func rgba64Pixel(lo, hi uint32, word func(lo, hi uint32) uint32) uint32 {
+	switch {
+	case hi >= 0xffff0000:
+		return lo&0xff | lo>>8&0xff00 | hi<<16&0xff0000 | 0xff000000
+	case hi < 1<<16:
+		return 0
+	}
+	return word(lo, hi)
+}
+
+// highBytes returns the high bytes of the four big-endian 16-bit samples
+// read little-endian into u (bytes 0, 2, 4 and 6), in the low 32 bits.
+func highBytes(u uint64) uint64 {
+	u &= 0x00ff00ff00ff00ff
+	u = (u | u>>8) & 0x0000ffff0000ffff
+	return (u | u>>16) & 0xffffffff
+}
+
+// rgba64Word returns the model's result for the color.RGBA64 whose 8
+// bytes, read little-endian, are lo and hi (see rgba64Pixel).
+func rgba64Word(lo, hi uint32) uint32 {
+	return premulWord(swap16(lo), swap16(lo>>16), swap16(hi), swap16(hi>>16))
+}
+
+// nrgba64Word is rgba64Word for a color.NRGBA64. The model's result is
+// not the samples' high bytes: color.NRGBA64's RGBA method premultiplies
+// the colors (rounding them down), which the model divides back, so that
+// a translucent pixel loses precision (the more the lower its alpha), and
+// the colors of a transparent one are zeroed. That round trip is repeated
+// here exactly, so that the snapshot stays that of v2.0.3.
+func nrgba64Word(lo, hi uint32) uint32 {
+	a := swap16(hi >> 16)
+	return premulWord(swap16(lo)*a/0xffff, swap16(lo>>16)*a/0xffff, swap16(hi)*a/0xffff, a)
+}
+
+// swap16 returns the big-endian 16-bit sample read little-endian into the
+// low 16 bits of v.
+func swap16(v uint32) uint32 {
+	return uint32(bits.ReverseBytes16(uint16(v)))
+}
+
+// cmykRow writes to d the pixels of the *image.CMYK samples s (C, M, Y
+// and K, a byte each). color.CMYK's RGBA method is color.CMYKToRGB at 16
+// bits, opaque, so that the model's result is color.CMYKToRGB's: red is
+// ((0xffff - C*0x101) * w / 0xffff) >> 8 with w = 0xffff - K*0x101, that
+// is (X*0x10201 / 0xffff) >> 8 for X = (255-C)*(255-K), which equals
+// X*33025 >> 23 for every X up to 255*255 (TestCMYKMultiplier checks them
+// all): one multiplication per color, against two and a division by a
+// constant (a third). The bytes are stored one by one: the compiler split
+// the 4-byte store of a word with a constant alpha byte into three
+// stores, which took 10% longer on Apple M5.
+func cmykRow(d, s []byte) {
+	s = s[:len(d)]
+	for i := 0; i+3 < len(s); i += 4 {
+		p, q := s[i:i+4:i+4], d[i:i+4:i+4]
+		w := cmykK[p[3]]
+		q[0] = byte((255 - uint32(p[0])) * w >> 23)
+		q[1] = byte((255 - uint32(p[1])) * w >> 23)
+		q[2] = byte((255 - uint32(p[2])) * w >> 23)
+		q[3] = 0xff
+	}
+}
+
+// cmykK[K] is (255-K)*33025, the factor of a pixel's colors in cmykRow (a
+// table: the compiler multiplied each color by 255-K and then by 33025).
+var cmykK = func() (t [256]uint32) {
+	for k := range t {
+		t[k] = uint32(255-k) * 33025
+	}
+	return t
+}()
 
 // paletteRow sets the 4 bytes of d at 4*i to lut[s[i]] (see paletteLUT) for
 // every index in s; d holds 4*len(s) bytes. Eight pixels go per iteration:

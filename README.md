@@ -557,9 +557,16 @@ Other differences worth knowing:
 - `*image.YCbCr` sources (e.g. from `image/jpeg`) are encoded lossy directly
   from their Y'CbCr planes (rescaled from full to studio range) instead of
   going through RGB like v1, so the encoded result is slightly different
-  from v1's for the same JPEG; `*image.RGBA`, `*image.Gray`,
-  `*image.Paletted` and `*image.NYCbCrA` are converted without the generic
-  per-pixel path.
+  from v1's for the same JPEG. `*image.RGBA`, `*image.RGBA64`,
+  `*image.NRGBA64`, `*image.Gray`, `*image.Gray16`, `*image.Alpha`,
+  `*image.Alpha16`, `*image.CMYK`, `*image.Paletted` and `*image.NYCbCrA`
+  sources are converted without the generic per-pixel path (`At` and
+  `color.NRGBAModel`, up to two allocations per pixel), which
+  `*image.Uniform`, `image.Rectangle` and images of other packages still
+  take. An `*image.NRGBA64` gives the same pixels as through that path,
+  whose colors are premultiplied by alpha and divided back: translucent
+  colors lose precision at low alpha, and transparent ones become black
+  even with `Options.Exact`.
 - As in v1, `encoder.NewEncoder` takes a snapshot of the source: changing the
   pixels of the source after `NewEncoder` does not change what `Encode`
   writes, except for an `*image.NRGBA`, which (as in v1) is used in place

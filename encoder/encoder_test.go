@@ -338,8 +338,18 @@ func TestToNRGBA(t *testing.T) {
 	}
 	gray16 := image.NewGray16(r)
 	rnd.Read(gray16.Pix)
+	rgba64 := image.NewRGBA64(r)
+	rnd.Read(rgba64.Pix) // colors above alpha too
+	nrgba64 := image.NewNRGBA64(r)
+	rnd.Read(nrgba64.Pix)
+	cmyk := image.NewCMYK(r)
+	rnd.Read(cmyk.Pix)
+	alpha := image.NewAlpha(r)
+	rnd.Read(alpha.Pix)
+	alpha16 := image.NewAlpha16(r)
+	rnd.Read(alpha16.Pix)
 
-	for _, src := range []image.Image{rgba, gray, ycc, nycca, pal, gray16} {
+	for _, src := range []image.Image{rgba, gray, ycc, nycca, pal, gray16, rgba64, nrgba64, cmyk, alpha, alpha16} {
 		got := toNRGBA(src)
 		if got.Rect.Dx() != r.Dx() {
 			t.Fatalf("%T: width = %d, want %d", src, got.Rect.Dx(), r.Dx())
