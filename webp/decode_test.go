@@ -27,13 +27,17 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/kolesa-team/go-webp/v2/decoder"
 	"github.com/kolesa-team/go-webp/v2/encoder"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // oddSizes are picture sizes that are not multiples of the 16x16 macroblock
@@ -168,5 +172,109 @@ func TestDecodeContext(t *testing.T) {
 	}
 	if !reflect.DeepEqual(want, img) {
 		t.Fatalf("DecodeIntoContext = %v (len(Pix) %d), differs from Decode = %v", img.Rect, len(img.Pix), want.Bounds())
+	}
+}
+
+// slowReader is a stream: it returns at most chunk bytes per Read, after
+// sleeping delay, and calls after (if not nil) with the bytes read so far.
+type slowReader struct {
+	r     io.Reader
+	chunk int
+	delay time.Duration
+	after func(n int)
+	n     int
+	reads int
+}
+
+func (s *slowReader) Read(p []byte) (int, error) {
+	time.Sleep(s.delay)
+	if len(p) > s.chunk {
+		p = p[:s.chunk]
+	}
+	n, err := s.r.Read(p)
+	s.n += n
+	s.reads++
+	if s.after != nil {
+		s.after(s.n)
+	}
+	return n, err
+}
+
+// TestDecodeContextRead checks that DecodeContext stops reading r once ctx
+// is done: it used to read and buffer the rest of r first, however long
+// that took.
+func TestDecodeContextRead(t *testing.T) {
+	data, err := os.ReadFile("../test_data/images/m4_q75.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelled during the first Read: no other Read, and no buffer for the
+	// rest of the input (it used to read all of it into a 64 KB buffer).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &slowReader{r: bytes.NewReader(data), chunk: 12, after: func(int) { cancel() }}
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	img, err := DecodeContext(ctx, s, nil)
+	runtime.ReadMemStats(&m1)
+	if a := m1.TotalAlloc - m0.TotalAlloc; a > 16<<10 {
+		t.Errorf("DecodeContext cancelled while reading allocated %d bytes, want <= %d", a, 16<<10)
+	}
+	if img != nil || !errors.Is(err, context.Canceled) || status.CodeOf(err) != utils.Vp8StatusUserAbort {
+		t.Fatalf("DecodeContext cancelled while reading = %v, %v; want a cancelled decode", img, err)
+	}
+	if want := "cannot decode picture: VP8_STATUS_USER_ABORT: context canceled"; err.Error() != want {
+		t.Errorf("DecodeContext cancelled while reading: error %q, want %q (that of a decode cancelled later)", err, want)
+	}
+	if s.reads != 1 {
+		t.Errorf("DecodeContext cancelled while reading: %d Reads, want 1", s.reads)
+	}
+
+	// A deadline that passes while the input trickles in (it takes at
+	// least 230 ms to arrive).
+	dctx, dcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer dcancel()
+	s = &slowReader{r: bytes.NewReader(data), chunk: 512, delay: 2 * time.Millisecond}
+	start := time.Now()
+	_, err = DecodeContext(dctx, s, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || status.CodeOf(err) != utils.Vp8StatusUserAbort {
+		t.Fatalf("DecodeContext past its deadline: %v, want a decode cancelled by its deadline", err)
+	}
+	if s.n >= len(data)/2 {
+		t.Errorf("DecodeContext past its deadline read %d of %d bytes in %v, want it to stop at the deadline", s.n, len(data), time.Since(start))
+	}
+
+	// Not cancelled: the same picture as Decode.
+	want, err := Decode(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	got, err := DecodeContext(ctx, &slowReader{r: bytes.NewReader(data), chunk: 1000}, nil)
+	if err != nil {
+		t.Fatalf("DecodeContext of a stream: %v", err)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("DecodeContext of a stream differs from Decode")
+	}
+
+	// Not WebP: rejected after its 12-byte header, with the error of the
+	// whole input.
+	jpg, err := os.ReadFile("../test_data/images/source.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wantErr := Decode(bytes.NewReader(jpg), nil)
+	for _, ctx := range []context.Context{context.Background(), ctx} {
+		c := &countingReader{r: bytes.NewReader(jpg)}
+		_, err = DecodeContext(ctx, c, nil)
+		if wantErr == nil || err == nil || err.Error() != wantErr.Error() {
+			t.Fatalf("DecodeContext(JPEG) error %v, want %v", err, wantErr)
+		}
+		if c.n != 12 {
+			t.Errorf("DecodeContext(JPEG) read %d of %d bytes, want 12", c.n, len(jpg))
+		}
 	}
 }

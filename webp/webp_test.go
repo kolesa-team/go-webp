@@ -377,7 +377,9 @@ func BenchmarkEncodeLosslessFast(b *testing.B) {
 
 // TestDecodeConfigMatchesNewDecoder checks on header-mutated files that
 // DecodeConfig accepts exactly what decoder.NewDecoder accepts and reports
-// the same dimensions (it used to stop at the VP8X chunk).
+// the same dimensions (it used to stop at the VP8X chunk), and that
+// NewDecoder reading a stream (which stops at a broken header) returns what
+// it returns for the whole input.
 func TestDecodeConfigMatchesNewDecoder(t *testing.T) {
 	for _, name := range []string{"webp-logo-lossy.webp", "100x150_lossy.webp", "100x150_lossless.webp", "m4_q75.webp"} {
 		data, err := os.ReadFile("../test_data/images/" + name)
@@ -400,6 +402,15 @@ func TestDecodeConfigMatchesNewDecoder(t *testing.T) {
 			d, derr := decoder.NewDecoder(bytes.NewReader(m), nil)
 			if (cerr == nil) != (derr == nil) {
 				t.Fatalf("%s mutant %d: DecodeConfig err %v, NewDecoder err %v", name, i, cerr, derr)
+			}
+			for _, r := range []io.Reader{struct{ io.Reader }{bytes.NewReader(m)}, iotest.OneByteReader(bytes.NewReader(m))} {
+				sd, serr := decoder.NewDecoder(r, nil)
+				if (serr == nil) != (derr == nil) || (serr != nil && serr.Error() != derr.Error()) {
+					t.Fatalf("%s mutant %d: NewDecoder(%T) err %v, want %v", name, i, r, serr, derr)
+				}
+				if serr == nil && sd.GetFeatures() != d.GetFeatures() {
+					t.Fatalf("%s mutant %d: NewDecoder(%T) features %+v, want %+v", name, i, r, sd.GetFeatures(), d.GetFeatures())
+				}
 			}
 			if cerr != nil {
 				if cerr.Error() != derr.Error() {

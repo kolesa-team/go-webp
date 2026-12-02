@@ -27,6 +27,7 @@ import (
 	"io"
 
 	"github.com/kolesa-team/go-webp/v2/decoder"
+	"github.com/kolesa-team/go-webp/v2/internal/ctxio"
 )
 
 // DecodeInto decodes a picture from r into dst, reusing the memory of
@@ -40,12 +41,23 @@ func DecodeInto(r io.Reader, dst *image.NRGBA, options *decoder.Options) (*image
 	return dec.DecodeInto(dst)
 }
 
-// DecodeContext is Decode with cancellation: ctx is checked before r is
-// read and between batches of output rows, see
-// decoder.Decoder.DecodeContext.
+// DecodeContext is Decode with cancellation. It returns ctx.Err() itself
+// when ctx is already done. Then ctx is checked before each Read of r and
+// between batches of output rows: once it is done, DecodeContext returns
+// the error of a cancelled decode (see decoder.Decoder.DecodeContext),
+// without reading r any further.
+//
+// A Read already blocked in r is not interrupted: with a client that stops
+// sending, DecodeContext returns only when that Read does. Bound the read at
+// its source too, for example with http.ResponseController.SetReadDeadline
+// for a request body in an http.Handler, or with a request made with ctx
+// (http.NewRequestWithContext) for a response body.
 func DecodeContext(ctx context.Context, r io.Reader, options *decoder.Options) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if ctx.Done() != nil {
+		r = &ctxio.Reader{Ctx: ctx, R: r}
 	}
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {

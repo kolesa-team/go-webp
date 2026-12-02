@@ -215,11 +215,17 @@ pixel; all 0xff for an opaque picture).
   `GetFeatures()` first.
 
 #### Cancellation
+In an `http.Handler`, with a deadline for the whole request:
 ```go
-ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+deadline := time.Now().Add(2 * time.Second)
+ctx, cancel := context.WithDeadline(req.Context(), deadline)
 defer cancel()
-img, err := webp.DecodeContext(ctx, r, nil)
+// ctx stops DecodeContext between two Reads of the body; the read deadline
+// ends a Read that waits for a client that stopped sending.
+http.NewResponseController(w).SetReadDeadline(deadline)
+img, err := webp.DecodeContext(ctx, req.Body, nil)
 // errors.Is(err, context.DeadlineExceeded) once the deadline has passed
+// (os.ErrDeadlineExceeded if it ended a Read of the body)
 err = webp.EncodeContext(ctx, w, img, options)
 ```
 
@@ -231,6 +237,17 @@ err = webp.EncodeContext(ctx, w, img, options)
   carries the status `VP8_STATUS_USER_ABORT`;
   `webp.DecodeContext` returns `ctx.Err()` itself when `ctx` is already
   done before `r` is read.
+- `webp.DecodeContext` also checks `ctx` before each `Read` of `r`: once
+  `ctx` is done it stops reading, with the same error. A `Read` already
+  blocked in `r` is not interrupted, so bound the read at its source too:
+  a read deadline as above for a request body, which works over HTTP/1.x
+  and HTTP/2 (closing the body when `ctx` is done does not help over
+  HTTP/1.x, where `Close` of a `net/http` request body waits for the
+  pending `Read`), a request made with `ctx`
+  (`http.NewRequestWithContext`) for a response body.
+  `decoder.NewDecoder` reads its input without a context: to decode a
+  stream into a reused buffer with cancellation, wrap the reader in one
+  that checks `ctx` before each `Read`.
 - Encoding: `(*encoder.Encoder).EncodeContext(ctx, w)` and
   `webp.EncodeContext(ctx, w, src, options)` check `ctx` about once per
   macroblock row (lossy) and between passes, search rows and work chunks
@@ -373,11 +390,15 @@ or encodes untrusted pictures:
 
 - Bound the size of every input: `decoder.NewDecoder` (and with it
   `webp.Decode` and `image.Decode`) reads the whole input into memory
-  first. `webp.DecodeConfig`, `image.DecodeConfig` and `webp.GetFeatures`
-  stop at the frame header, but in an extended file they still read every
-  chunk before it (ICC profile, alpha data, unknown chunks), up to the RIFF
-  size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`, other
-  readers in `io.LimitReader`.
+  first; from an input read in pieces (a request body) it stops as soon
+  as the bytes read so far show that it is not a valid WebP file (a JPEG
+  after 12 bytes), from a file if its first 12 bytes show it.
+  `webp.DecodeConfig`, `image.DecodeConfig` and `webp.GetFeatures` stop
+  at the frame header, but in an extended file they still read every
+  chunk before it (ICC profile, alpha data, unknown chunks), up to the
+  RIFF size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`,
+  other readers in `io.LimitReader`, and bound the time spent reading
+  them (see [Cancellation](#cancellation)).
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.

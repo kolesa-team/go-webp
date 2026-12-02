@@ -50,7 +50,11 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 	return DecodeConfig(r, &decoder.Options{})
 }
 
-// Decode picture from reader
+// Decode reads a picture from r (see decoder.NewDecoder) and decodes it
+// into a new *image.NRGBA. To decode many pictures, use DecodeInto with one
+// image for all of them: the output is nearly all of a decode's memory (4
+// bytes per pixel), and reusing it removes most of the garbage collector's
+// work.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
