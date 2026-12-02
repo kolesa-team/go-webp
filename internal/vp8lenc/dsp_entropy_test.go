@@ -122,7 +122,7 @@ func TestSlog2Exhaustive(t *testing.T) {
 		if l != cpuinfo.SSE41 {
 			step = 251
 		}
-		t.Run(l.String(), func(t *testing.T) {
+		t.Run(levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			slog2Levels(t, &x, &y, &acc, rng, step)
 		})
@@ -170,7 +170,7 @@ func FuzzCombinedShannonEntropy(f *testing.F) {
 		want := combinedShannonEntropyGo(&x, &y, &acc)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := combinedShannonEntropy(&x, &y, &acc); math.Float64bits(got) != math.Float64bits(want) {
-				t.Fatalf("level %v: got %v, want %v", l, got, want)
+				t.Fatalf("level %s: got %v, want %v", levelName(l), got, want)
 			}
 		})
 	})
@@ -248,7 +248,7 @@ func FuzzCombinedPopulationCost(f *testing.F) {
 		want := combinedPopulationCostGo(a, b)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := combinedPopulationCost(a, b); math.Float64bits(got) != math.Float64bits(want) {
-				t.Fatalf("level %v: got %v, want %v", l, got, want)
+				t.Fatalf("level %s: got %v, want %v", levelName(l), got, want)
 			}
 		})
 	})
@@ -270,7 +270,7 @@ func BenchmarkCombinedPopulationCost(b *testing.B) {
 		}
 	}
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			var s float64
 			for i := 0; i < b.N; i++ {
@@ -300,7 +300,7 @@ func BenchmarkCombinedShannonEntropy(b *testing.B) {
 	var acc accEntropy
 	acc.init(&y)
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			var s float64
 			for i := 0; i < b.N; i++ {
@@ -383,7 +383,7 @@ func TestAccEntropyInitSlog2(t *testing.T) {
 		if l != cpuinfo.SSE41 {
 			step = 251
 		}
-		t.Run(l.String(), func(t *testing.T) {
+		t.Run(levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			var h [256]int32
 			var a accEntropy
@@ -425,7 +425,7 @@ func FuzzAccEntropyInit(f *testing.F) {
 			got.total, got.sum = 1, 1
 			got.init(&h)
 			if d := accDiff(&got, &want); d != "" {
-				t.Fatalf("level %v: %s", l, d)
+				t.Fatalf("level %s: %s", levelName(l), d)
 			}
 		})
 	})
@@ -480,7 +480,7 @@ func FuzzPopulationCost(f *testing.F) {
 		want := populationCostGo(p)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := populationCost(p); math.Float64bits(got) != math.Float64bits(want) {
-				t.Fatalf("level %v: got %v, want %v", l, got, want)
+				t.Fatalf("level %s: got %v, want %v", levelName(l), got, want)
 			}
 		})
 	})
@@ -501,7 +501,7 @@ func BenchmarkAccEntropyInit(b *testing.B) {
 			}
 		}
 		for _, l := range testLevels() {
-			b.Run(kind.name+"/"+l.String(), func(b *testing.B) {
+			b.Run(kind.name+"/"+levelName(l), func(b *testing.B) {
 				defer setLevel(l)()
 				var a accEntropy
 				for i := 0; i < b.N; i++ {
@@ -529,7 +529,7 @@ func BenchmarkPopulationCost(b *testing.B) {
 		}
 	}
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			var s float64
 			for i := 0; i < b.N; i++ {

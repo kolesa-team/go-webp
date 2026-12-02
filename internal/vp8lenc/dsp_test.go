@@ -32,14 +32,15 @@ import (
 )
 
 // Differential tests of the kernel entry points (dsp_amd64.go,
-// dsp_generic.go) against their Go references, at every kernel level of
-// the machine (only the Go level outside amd64).
+// dsp_arm64.go, dsp_generic.go) against their Go references, at every
+// kernel level of the machine (the Go level and the NEON one on arm64, only
+// the Go level outside amd64 and arm64).
 
 // forEachLevel runs f as a subtest at every level of testLevels.
 func forEachLevel(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
 	for _, l := range testLevels() {
-		t.Run(l.String(), func(t *testing.T) {
+		t.Run(levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			f(t)
 		})
@@ -57,7 +58,7 @@ func forEachLevelIters(t *testing.T, n int, own []cpuinfo.Level, f func(t *testi
 		if slices.Contains(own, l) {
 			iters = n
 		}
-		t.Run(l.String(), func(t *testing.T) {
+		t.Run(levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			f(t, iters)
 		})
@@ -223,7 +224,7 @@ func TestPredictRowExhaustiveTriples(t *testing.T) {
 					for got[i] == want[i] {
 						i++
 					}
-					t.Fatalf("level %v l %d mode %d: pixel %d: got %08x, want %08x", lv, l, mode, i, got[i], want[i])
+					t.Fatalf("level %s l %d mode %d: pixel %d: got %08x, want %08x", levelName(lv), l, mode, i, got[i], want[i])
 				}
 			})
 		}
@@ -253,7 +254,7 @@ func FuzzPredictRow(f *testing.F) {
 			got := make([]uint32, n-s)
 			predictRow(m, cur, up, s, n, got)
 			if !slices.Equal(got, want) {
-				t.Fatalf("level %v mode %d x0 %d n %d: got %08x, want %08x", l, m, s, n, got, want)
+				t.Fatalf("level %s mode %d x0 %d n %d: got %08x, want %08x", levelName(l), m, s, n, got, want)
 			}
 		})
 	})
@@ -267,7 +268,7 @@ func BenchmarkPredictRow(b *testing.B) {
 		up := randPixels(rng, w+2)
 		out := make([]uint32, w)
 		for _, l := range testLevels() {
-			b.Run(fmt.Sprintf("w%d/%v", w, l), func(b *testing.B) {
+			b.Run(fmt.Sprintf("w%d/%s", w, levelName(l)), func(b *testing.B) {
 				defer setLevel(l)()
 				for i := 0; i < b.N; i++ {
 					for mode := 0; mode < numPredModes; mode++ {

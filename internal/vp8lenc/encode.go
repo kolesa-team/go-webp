@@ -265,7 +265,7 @@ func encodeRows(w, h int, rowAt func(y int) []byte, cfg *Config, headroom int) (
 // 4*len(dst) bytes) to ARGB into dst, with the fully transparent pixels
 // zeroed unless exact, and reports whether a pixel is not opaque and
 // whether one is fully transparent. It is the Go reference of nrgbaRow
-// (dsp_amd64.go, dsp_generic.go).
+// (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func nrgbaRowGo(dst []uint32, src []byte, exact bool) (hasAlpha, transparent bool) {
 	src = src[:4*len(dst)]
 	for x := range dst {
@@ -1225,8 +1225,30 @@ func writeMainImage(bw *bitWriter, w, h int, p *params, c refsCandidate, sc *scr
 	}
 }
 
+// imgWriter is the state of the writeImageData kernels (dsp_write_amd64.go,
+// dsp_arm64.go): the bit writer, the position in the image and the current
+// tile and its codes (g, the 5 codes of the tile's histogram group), with
+// the image constants.
+type imgWriter struct {
+	buf          *byte // the bit writer's buffer, from its start
+	pos, limit   int   // its length; no reference is written past limit
+	acc, nbits   uint64
+	x, y         int
+	tileX, tileY int
+	g            *huffCode
+	w, hb        int
+	tileMask     int
+	hx           int
+	symbols      *uint16
+	nsym         int
+	codes        *huffCode
+	ngroups      int
+	len0, len4   int // the entries every group has in its codes 0 and 4
+	err          int
+}
+
 // writeImageDataGo writes the entropy-coded pixels. It is the Go reference
-// of writeImageData (dsp_amd64.go, dsp_generic.go).
+// of writeImageData (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func writeImageDataGo(bw *bitWriter, w int, refs []pixOrCopy, histoBits int, symbols []uint16, codes []huffCode) {
 	x, y := 0, 0
 	tileMask := 0

@@ -136,7 +136,7 @@ func TestCCHistoExhaustive(t *testing.T) {
 		if l == cpuinfo.Go {
 			continue
 		}
-		t.Run(l.String(), func(t *testing.T) {
+		t.Run(levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			var zero [256]int32
 			for m := -128; m < 128; m++ {
@@ -180,7 +180,7 @@ func BenchmarkCCHisto(b *testing.B) {
 	}
 	ms := []int8{0, 16, -16, 32, -8, 4, -2, 2}
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			var histo [256]int32
 			for i := 0; i < b.N; i++ {

@@ -19,7 +19,7 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//go:build !amd64 || purego
+//go:build (!amd64 && !arm64) || purego
 
 package vp8lenc
 
@@ -30,6 +30,9 @@ func testLevels() []cpuinfo.Level { return []cpuinfo.Level{cpuinfo.Go} }
 
 // kernelLevels are the levels with kernels of their own: only the Go code.
 func kernelLevels() []cpuinfo.Level { return []cpuinfo.Level{cpuinfo.Go} }
+
+// levelName is the name of level l in the tests.
+func levelName(l cpuinfo.Level) string { return l.String() }
 
 func setLevel(cpuinfo.Level) (restore func()) { return func() {} }
 

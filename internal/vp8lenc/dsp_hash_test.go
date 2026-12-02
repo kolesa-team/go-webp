@@ -82,8 +82,16 @@ func randHashImage(rng *rand.Rand, n, xsize int) []uint32 {
 	return p
 }
 
+// hcPrefetches are the prefetch distances (setPrefetch) the kernels are
+// tested with, whatever the default of the architecture: none, and 4
+// searches ahead. Each takes its own path in the kernel, and on arm64,
+// where the default is none, the prefetch would otherwise run in the
+// benchmarks only.
+var hcPrefetches = []int{0, 4}
+
 // hcBoth runs the sequential search (as fill does) with runGo and with run
-// at every level, and fails if the matches differ.
+// at every level and every prefetch distance, and fails if the matches
+// differ.
 func hcBoth(t *testing.T, argb []uint32, xsize, quality int, lowEffort bool, windowCap int) {
 	t.Helper()
 	size := len(argb)
@@ -110,16 +118,23 @@ func hcBoth(t *testing.T, argb []uint32, xsize, quality int, lowEffort bool, win
 	}
 	want, wl, wn := search(true)
 	atEveryLevel(func(l cpuinfo.Level) {
-		got, gl, gn := search(false)
-		if gl != wl || gn != wn {
-			t.Fatalf("level %v size %d xsize %d q %d low %v: last, next %d, %d, want %d, %d", l, size, xsize, quality, lowEffort, gl, gn, wl, wn)
-		}
-		if !slices.Equal(got, want) {
-			i := 0
-			for got[i] == want[i] {
-				i++
+		for _, pf := range hcPrefetches {
+			if l == cpuinfo.Go && pf != 0 {
+				continue
 			}
-			t.Fatalf("level %v size %d xsize %d q %d low %v: ol[%d] = %#x, want %#x", l, size, xsize, quality, lowEffort, i, got[i], want[i])
+			restore := setPrefetch(pf)
+			got, gl, gn := search(false)
+			restore()
+			if gl != wl || gn != wn {
+				t.Fatalf("level %s pf %d size %d xsize %d q %d low %v: last, next %d, %d, want %d, %d", levelName(l), pf, size, xsize, quality, lowEffort, gl, gn, wl, wn)
+			}
+			if !slices.Equal(got, want) {
+				i := 0
+				for got[i] == want[i] {
+					i++
+				}
+				t.Fatalf("level %s pf %d size %d xsize %d q %d low %v: ol[%d] = %#x, want %#x", levelName(l), pf, size, xsize, quality, lowEffort, i, got[i], want[i])
+			}
 		}
 	})
 }
@@ -175,10 +190,17 @@ func TestHashChainRunStripes(t *testing.T) {
 		rng.Seed(seed)
 		want, wm, wl, wn := search(true)
 		atEveryLevel(func(l cpuinfo.Level) {
-			rng.Seed(seed)
-			got, gm, gl, gn := search(false)
-			if gl != wl || gn != wn || !slices.Equal(got, want) || !slices.Equal(gm, wm) {
-				t.Fatalf("level %v size %d hi %d lo %d stop %d: results differ (last %d/%d next %d/%d)", l, size, hi, lo, stop, gl, wl, gn, wn)
+			for _, pf := range hcPrefetches {
+				if l == cpuinfo.Go && pf != 0 {
+					continue
+				}
+				restore := setPrefetch(pf)
+				rng.Seed(seed)
+				got, gm, gl, gn := search(false)
+				restore()
+				if gl != wl || gn != wn || !slices.Equal(got, want) || !slices.Equal(gm, wm) {
+					t.Fatalf("level %s pf %d size %d hi %d lo %d stop %d: results differ (last %d/%d next %d/%d)", levelName(l), pf, size, hi, lo, stop, gl, wl, gn, wn)
+				}
 			}
 		})
 	}
@@ -224,7 +246,7 @@ func rleBoth(t *testing.T, argb []uint32, xsize, capacity int) {
 	atEveryLevel(func(l cpuinfo.Level) {
 		got := backwardRefsRle(xsize, n, argb, make([]pixOrCopy, 0, capacity))
 		if !slices.Equal(got, want) || cap(got) != cap(want) {
-			t.Fatalf("level %v n %d xsize %d cap %d: %d refs (cap %d), want %d (cap %d)", l, n, xsize, capacity, len(got), cap(got), len(want), cap(want))
+			t.Fatalf("level %s n %d xsize %d cap %d: %d refs (cap %d), want %d (cap %d)", levelName(l), n, xsize, capacity, len(got), cap(got), len(want), cap(want))
 		}
 	})
 }
@@ -269,7 +291,7 @@ func BenchmarkBackwardRefsRle(b *testing.B) {
 	}
 	refs := make([]pixOrCopy, 0, len(argb))
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				refs = backwardRefsRle(w, len(argb), argb, refs)
@@ -304,7 +326,7 @@ func BenchmarkHashChainRun(b *testing.B) {
 				if l == cpuinfo.Go && pf > 0 {
 					continue
 				}
-				b.Run(fmt.Sprintf("%s/%v/pf%d", lv.name, l, pf), func(b *testing.B) {
+				b.Run(fmt.Sprintf("%s/%s/pf%d", lv.name, levelName(l), pf), func(b *testing.B) {
 					defer setLevel(l)()
 					defer setPrefetch(pf)()
 					for i := 0; i < b.N; i++ {

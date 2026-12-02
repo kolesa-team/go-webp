@@ -171,14 +171,6 @@ func (s *hcSearcher) run(hi, lo, stop int, marks []uint64) (last, next int) {
 	return s.runGo(hi, lo, stop, marks)
 }
 
-// cacheHistos are the histograms of bestCacheBits for each cache size i
-// (0: no cache): the literal histogram (green, length prefixes and cache
-// indices) and the cache are in a scratch buffer.
-type cacheHistos struct {
-	lit, cache       [maxColorCacheBits + 1]*uint32
-	red, blue, alpha [maxColorCacheBits + 1][256]uint32
-}
-
 //go:noescape
 func cacheCountsSSE41(argb *uint32, npix int, refs *pixOrCopy, nrefs, maxBits int, h *cacheHistos) int
 
@@ -270,12 +262,6 @@ func backwardRefsRle(xsize, n int, argb []uint32, refs []pixOrCopy) []pixOrCopy 
 		i = next
 	}
 	return refs
-}
-
-// popStats are the streak statistics of combinedPopulationCostGo.
-type popStats struct {
-	e bitEntropy
-	s streaks
 }
 
 //go:noescape

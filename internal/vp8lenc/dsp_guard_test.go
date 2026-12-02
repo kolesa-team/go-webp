@@ -195,7 +195,7 @@ func TestAddTileRefsGuard(t *testing.T) {
 			}
 			s.addTileRefs(refs, w, hb, hx)
 			if !slices.Equal(s.data, sg.data) {
-				t.Fatalf("iter %d level %v: histograms differ", it, l)
+				t.Fatalf("iter %d level %s: histograms differ", it, levelName(l))
 			}
 		})
 	}
@@ -225,7 +225,7 @@ func TestWriteImageDataGuard(t *testing.T) {
 				bw := bitWriter{buf: guardedBytes(t, n, true)[:0]}
 				writeImageData(&bw, w, grefs, hb, gsym, codes)
 				if !bytes.Equal(bw.buf, bg.buf) || bw.acc != bg.acc || bw.nbits != bg.nbits {
-					t.Fatalf("iter %d level %v extra %d: writers differ", it, l, extra)
+					t.Fatalf("iter %d level %s extra %d: writers differ", it, levelName(l), extra)
 				}
 			}
 		})

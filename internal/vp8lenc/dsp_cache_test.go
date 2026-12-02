@@ -73,7 +73,7 @@ func TestBestCacheBitsLevels(t *testing.T) {
 		want := bestCacheBitsGo(argb, q, refs, maxBits, sc)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := bestCacheBits(argb, q, refs, maxBits, sc); got != want {
-				t.Fatalf("level %v n %d maxBits %d: got %d, want %d", l, n, maxBits, got, want)
+				t.Fatalf("level %s n %d maxBits %d: got %d, want %d", levelName(l), n, maxBits, got, want)
 			}
 		})
 	}
@@ -93,7 +93,7 @@ func TestBestCacheBitsBadRefs(t *testing.T) {
 		atEveryLevel(func(l cpuinfo.Level) {
 			defer func() {
 				if recover() == nil {
-					t.Errorf("level %v refs %v: no panic", l, refs)
+					t.Errorf("level %s refs %v: no panic", levelName(l), refs)
 				}
 			}()
 			bestCacheBits(argb, 75, refs, 4, sc)
@@ -119,7 +119,7 @@ func FuzzBestCacheBits(f *testing.F) {
 		want := bestCacheBitsGo(argb, 75, refs, maxBits, sc)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := bestCacheBits(argb, 75, refs, maxBits, sc); got != want {
-				t.Fatalf("level %v: got %d, want %d", l, got, want)
+				t.Fatalf("level %s: got %d, want %d", levelName(l), got, want)
 			}
 		})
 	})
@@ -139,11 +139,78 @@ func BenchmarkBestCacheBits(b *testing.B) {
 	sc := getScratch(0)
 	defer putScratch(sc)
 	for _, l := range testLevels() {
-		b.Run(l.String(), func(b *testing.B) {
+		b.Run(levelName(l), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				bestCacheBits(argb, 75, refs, maxColorCacheBits, sc)
 			}
 		})
 	}
+}
+
+// cacheCountsRef is the counting loop of bestCacheBitsGo on the layout of
+// cacheHistos (lits and caches as slices).
+func cacheCountsRef(argb []uint32, refs []pixOrCopy, maxBits int, h *cacheHistos, lits, caches [][]uint32) {
+	shift := uint(32 - maxBits)
+	pos := 0
+	for _, r := range refs {
+		if r.mode() == modeLiteral {
+			pix := argb[pos]
+			pos++
+			a, rr, g, b := pix>>24, (pix>>16)&0xff, (pix>>8)&0xff, pix&0xff
+			key := colorCacheHash(pix, shift)
+			h.alpha[0][a]++
+			h.red[0][rr]++
+			lits[0][g]++
+			h.blue[0][b]++
+			for i := maxBits; i >= 1; i-- {
+				if caches[i][key] == pix {
+					lits[i][numLiteralCodes+numLengthCodes+int(key)]++
+				} else {
+					caches[i][key] = pix
+					h.alpha[i][a]++
+					h.red[i][rr]++
+					lits[i][g]++
+					h.blue[i][b]++
+				}
+				key >>= 1
+			}
+		} else {
+			l := r.length()
+			code := prefixCode(l)
+			for i := 0; i <= maxBits; i++ {
+				lits[i][numLiteralCodes+code]++
+			}
+			prev := argb[pos] ^ 0xffffffff
+			for _, p := range argb[pos : pos+l] {
+				if p != prev {
+					key := colorCacheHash(p, shift)
+					for i := maxBits; i >= 1; i-- {
+						caches[i][key] = p
+						key >>= 1
+					}
+					prev = p
+				}
+			}
+			pos += l
+		}
+	}
+}
+
+// newCacheHistos returns zeroed histograms for maxBits with their slices.
+func newCacheHistos(maxBits int) (*cacheHistos, [][]uint32, [][]uint32) {
+	h := new(cacheHistos)
+	lits := make([][]uint32, maxBits+1)
+	caches := make([][]uint32, maxBits+1)
+	for i := 0; i <= maxBits; i++ {
+		n := numLiteralCodes + numLengthCodes
+		if i > 0 {
+			n += 1 << uint(i)
+			caches[i] = make([]uint32, 1<<uint(i))
+			h.cache[i] = &caches[i][0]
+		}
+		lits[i] = make([]uint32, n)
+		h.lit[i] = &lits[i][0]
+	}
+	return h, lits, caches
 }

@@ -527,10 +527,10 @@ cgo):
 - lossy encoding: forward and inverse DCT, quantization, distortion
   metrics, intra prediction and the analysis histogram, and on amd64 also
   the residual cost estimate of the mode decision;
-- lossless encoding, on amd64 only (NEON versions gained nothing on
-  arm64): predictor residuals, subtract-green, the cross-color and entropy
-  estimates, the hash-chain match search, the RLE and colour cache passes,
-  the histograms and the entropy-coded writer.
+- lossless encoding: predictor residuals, subtract-green, the entropy
+  estimates, the hash-chain match search, the RLE, LZ77 and colour cache
+  passes, the histograms and the entropy-coded writer, and on amd64 also
+  the cross-color estimate.
 
 Every arm64 CPU has NEON. On amd64 the kernels come in levels, and the
 highest one the CPU supports is picked once, at program start, from CPUID
@@ -698,6 +698,13 @@ operation. The CPU time that `UseThreads` and `ThreadLevel` cost is in
 libwebp 1.6.0; measured on 2026-11-18 (before the amd64 assembly, which
 changed nothing on arm64 but the `UseThreads` start of lossless decodes,
 see [Threads](#threads)).
+
+The lossless encodes of the v2 (NEON) column, in these tables and in the
+[Threads](#threads) table, predate the arm64 kernels of the lossless
+encoder and show pure Go times. With those kernels, interleaved runs on
+the same machine encoded `source.jpg` about 30% faster at level 6 (also
+with `ThreadLevel`) and about 40% faster at level 0, with identical
+bytes; the rows will be updated at the next full measurement.
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (NEON) |
 |---|---|---|---|

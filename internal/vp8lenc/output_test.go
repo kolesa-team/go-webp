@@ -254,9 +254,10 @@ func TestOutputCapacity(t *testing.T) {
 
 // TestEncodeRows checks that EncodeRowsWithHeadroom, given the rows of a
 // picture, writes the bytes EncodeWithHeadroom writes for it, with and
-// without exact, near-lossless, LowMemory and headroom, that it asks for
-// every row once and in order, and that it reports bad dimensions and
-// interruptions.
+// without exact, near-lossless, LowMemory and headroom, at every kernel
+// level (its rows go through the nrgbaRow kernel of the level), that it
+// asks for every row once and in order, and that it reports bad
+// dimensions and interruptions.
 func TestEncodeRows(t *testing.T) {
 	skipUnderRace(t)
 	cfgs := []Config{{Quality: 0, Method: 0}, {Quality: 75, Method: 4, Exact: true}, {Quality: 90, Method: 5, NearLossless: 60}, {Quality: 100, Method: 6, LowMemory: true}}
@@ -271,26 +272,30 @@ func TestEncodeRows(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				next := 0
-				row := make([]byte, 4*w+3) // longer than a row
-				got, err := EncodeRowsWithHeadroom(w, h, func(y int) []byte {
-					if y != next {
-						t.Fatalf("%s: row %d asked for, want row %d", ti.name, y, next)
+				for _, l := range testLevels() {
+					restore := setLevel(l)
+					next := 0
+					row := make([]byte, 4*w+3) // longer than a row
+					got, err := EncodeRowsWithHeadroom(w, h, func(y int) []byte {
+						if y != next {
+							t.Fatalf("%s: row %d asked for, want row %d", ti.name, y, next)
+						}
+						next++
+						// The bytes of the previous row are overwritten: the
+						// encoder must have taken them.
+						copy(row, ti.img.Pix[y*ti.img.Stride:][:4*w])
+						return row
+					}, &cfg, headroom)
+					restore()
+					if err != nil {
+						t.Fatal(err)
 					}
-					next++
-					// The bytes of the previous row are overwritten: the
-					// encoder must have taken them.
-					copy(row, ti.img.Pix[y*ti.img.Stride:][:4*w])
-					return row
-				}, &cfg, headroom)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if next != h {
-					t.Fatalf("%s: %d rows asked for, want %d", ti.name, next, h)
-				}
-				if !bytes.Equal(got[headroom:], want[headroom:]) || cap(got) <= len(got) {
-					t.Fatalf("%s m%d headroom %d: rows encode differently", ti.name, cfg.Method, headroom)
+					if next != h {
+						t.Fatalf("%s: %d rows asked for, want %d", ti.name, next, h)
+					}
+					if !bytes.Equal(got[headroom:], want[headroom:]) || cap(got) <= len(got) {
+						t.Fatalf("%s m%d headroom %d level %s: rows encode differently", ti.name, cfg.Method, headroom, levelName(l))
+					}
 				}
 			}
 		}

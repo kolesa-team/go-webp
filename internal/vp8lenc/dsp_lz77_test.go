@@ -108,7 +108,7 @@ func TestBackwardRefsLz77Levels(t *testing.T) {
 				if l == cpuinfo.Go {
 					want = got
 				} else if !slices.Equal(got, want) {
-					t.Fatalf("level %v n %d xsize %d q %d: parses differ", l, len(argb), xsize, q)
+					t.Fatalf("level %s n %d xsize %d q %d: parses differ", levelName(l), len(argb), xsize, q)
 				}
 			})
 		}
@@ -142,7 +142,7 @@ func FuzzLz77Reach(f *testing.F) {
 		want := lz77ReachGo(ol, int(i), int(jMax), int(n), 7)
 		atEveryLevel(func(l cpuinfo.Level) {
 			if got := lz77Reach(ol, int(i), int(jMax), int(n), 7); got != want {
-				t.Fatalf("level %v: got %d, want %d", l, got, want)
+				t.Fatalf("level %s: got %d, want %d", levelName(l), got, want)
 			}
 		})
 	})
@@ -168,7 +168,7 @@ func BenchmarkBackwardRefsLz77(b *testing.B) {
 		hc.fill(im.argb, im.w, len(im.argb)/im.w, 0, true, 0)
 		refs := make([]pixOrCopy, 0, len(im.argb))
 		for _, l := range testLevels() {
-			b.Run(im.name+"/"+l.String(), func(b *testing.B) {
+			b.Run(im.name+"/"+levelName(l), func(b *testing.B) {
 				defer setLevel(l)()
 				for i := 0; i < b.N; i++ {
 					refs = backwardRefsLz77(len(im.argb), im.argb, &hc, refs)

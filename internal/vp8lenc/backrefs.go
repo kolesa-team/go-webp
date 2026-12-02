@@ -126,7 +126,8 @@ func growRefs(refs []pixOrCopy, limit int) []pixOrCopy {
 // keeps the part of the match up to the position j in (i, jMax] from
 // which the longest match (or a literal) reaches farthest, the first such
 // j, and stops at the first j reaching n (l is kept when jMax <= i). It
-// is the Go reference of lz77Reach (dsp_amd64.go, dsp_generic.go).
+// is the Go reference of lz77Reach (dsp_amd64.go, dsp_arm64.go,
+// dsp_generic.go).
 func lz77ReachGo(ol []uint32, i, jMax, n, l int) int {
 	maxReach := 0
 	for j := i + 1; j <= jMax; j++ {
@@ -231,7 +232,8 @@ func rleEntries(argb []uint32, w, lo, hi int) int {
 }
 
 // backwardRefsRleGo computes references using only distance 1 and xsize.
-// It is the Go reference of backwardRefsRle (dsp_amd64.go, dsp_generic.go).
+// It is the Go reference of backwardRefsRle (dsp_amd64.go, dsp_arm64.go,
+// dsp_generic.go).
 func backwardRefsRleGo(xsize, n int, argb []uint32, refs []pixOrCopy) []pixOrCopy {
 	refs = refs[:0]
 	argb = argb[:n]
@@ -306,9 +308,18 @@ func applyColorCache(argb []uint32, cacheBits int, refs []pixOrCopy, cache []uin
 	}
 }
 
+// cacheHistos are the histograms of bestCacheBits for each cache size i
+// (0: no cache), as the counting kernels of dsp_amd64.go and dsp_arm64.go
+// lay them out: the literal histogram (green, length prefixes and cache
+// indices) and the cache are in a scratch buffer.
+type cacheHistos struct {
+	lit, cache       [maxColorCacheBits + 1]*uint32
+	red, blue, alpha [maxColorCacheBits + 1][256]uint32
+}
+
 // bestCacheBitsGo returns the color cache size minimizing the estimated
 // entropy of refs (which must contain no cache references). It is the Go
-// reference of bestCacheBits (dsp_amd64.go, dsp_generic.go).
+// reference of bestCacheBits (dsp_amd64.go, dsp_arm64.go, dsp_generic.go).
 func bestCacheBitsGo(argb []uint32, quality int, refs []pixOrCopy, maxBits int, sc *scratch) int {
 	if quality <= 25 || maxBits == 0 {
 		return 0
