@@ -22,8 +22,11 @@
 package vp8enc
 
 import (
+	"encoding/binary"
 	"image"
 	"math"
+	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
@@ -501,20 +504,222 @@ func fromYCbCr(img *image.YCbCr, pooled bool) *Picture {
 		}
 		return pic
 	}
-	// generic path: average the chroma of each 2x2 luma block
+	averageChroma(pic, img, &chromaLUT)
+	return pic
+}
+
+// averageChroma writes to pic the chroma of an *image.YCbCr of any other
+// ratio, or of a 4:2:0 one whose origin is odd: for each 2x2 block of
+// pixels, lut of the rounded average of the samples that COffset finds
+// for its four pixels (a block in the last column or row of an odd width
+// or height counts that column's or row's pixels twice).
+//
+// COffset is not inlined, and its four calls per block took 3 ms of a
+// 1920x1080 picture on Apple M5, four times the whole conversion of a
+// 4:2:0 one. Here each row of blocks finds the samples of its two rows of
+// pixels once, and averageChromaRow averages them. A sample spans 1<<hs
+// pixels of a row: COffset divides x by 2 for 4:2:2 and 4:2:0, by 4 for
+// 4:1:1 and 4:1:0 (and y by 2 for 4:2:0, 4:4:0 and 4:1:0, which COffset
+// of each row's first pixel takes care of). For x >= 0 that is x>>hs, so
+// pixel i of a row takes the row's sample (phase+i)>>hs, phase being
+// b.Min.X's place in its sample. Left of x = 0 the division rounds toward
+// zero and the shift down, and a sample spans other numbers of pixels:
+// a picture that starts there with hs > 0 (decoders return pictures at
+// the origin) calls COffset for each block, as before.
+func averageChroma(pic *Picture, img *image.YCbCr, lut *[256]uint8) {
+	b := img.Rect
+	w := b.Dx()
+	uvw, uvh := (w+1)>>1, (b.Dy()+1)>>1
+	var hs uint
+	switch img.SubsampleRatio {
+	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+		hs = 1
+	case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+		hs = 2
+	}
+	if b.Min.X < 0 && hs > 0 {
+		for y := 0; y < uvh; y++ {
+			y0 := b.Min.Y + 2*y
+			y1 := min(y0+1, b.Max.Y-1)
+			for x := 0; x < uvw; x++ {
+				x0 := b.Min.X + 2*x
+				x1 := min(x0+1, b.Max.X-1)
+				o00, o01 := img.COffset(x0, y0), img.COffset(x1, y0)
+				o10, o11 := img.COffset(x0, y1), img.COffset(x1, y1)
+				sb := int(img.Cb[o00]) + int(img.Cb[o01]) + int(img.Cb[o10]) + int(img.Cb[o11])
+				sr := int(img.Cr[o00]) + int(img.Cr[o01]) + int(img.Cr[o10]) + int(img.Cr[o11])
+				pic.U[y*pic.UVStride+x] = lut[(sb+2)>>2]
+				pic.V[y*pic.UVStride+x] = lut[(sr+2)>>2]
+			}
+		}
+		return
+	}
+	phase := b.Min.X & (1<<hs - 1)
+	nc := (phase+w-1)>>hs + 1 // samples per row
+	// A malformed picture (a chroma plane shorter than its bounds need)
+	// panics exactly when it did when every sample was indexed, whatever
+	// the planes' capacity: a row's samples are all used, and the planes
+	// are clipped.
+	cb, cr := slices.Clip(img.Cb), slices.Clip(img.Cr)
 	for y := 0; y < uvh; y++ {
 		y0 := b.Min.Y + 2*y
 		y1 := min(y0+1, b.Max.Y-1)
-		for x := 0; x < uvw; x++ {
-			x0 := b.Min.X + 2*x
-			x1 := min(x0+1, b.Max.X-1)
-			o00, o01 := img.COffset(x0, y0), img.COffset(x1, y0)
-			o10, o11 := img.COffset(x0, y1), img.COffset(x1, y1)
-			sb := int(img.Cb[o00]) + int(img.Cb[o01]) + int(img.Cb[o10]) + int(img.Cb[o11])
-			sr := int(img.Cr[o00]) + int(img.Cr[o01]) + int(img.Cr[o10]) + int(img.Cr[o11])
-			pic.U[y*pic.UVStride+x] = chromaLUT[(sb+2)>>2]
-			pic.V[y*pic.UVStride+x] = chromaLUT[(sr+2)>>2]
+		o0, o1 := img.COffset(b.Min.X, y0), img.COffset(b.Min.X, y1)
+		du := pic.U[y*pic.UVStride:][:uvw]
+		dv := pic.V[y*pic.UVStride:][:uvw]
+		averageChromaRow(du, cb[o0:][:nc], cb[o1:][:nc], w, hs, phase, lut)
+		averageChromaRow(dv, cr[o0:][:nc], cr[o1:][:nc], w, hs, phase, lut)
+	}
+}
+
+// averageChromaRow writes to d the chroma of the (w+1)/2 blocks of a row
+// of w pixels, whose two rows of samples are s0 and s1, pixel i taking
+// sample (phase+i)>>hs of each: lut of the rounded average of the four
+// samples of a block, where the last block of an odd w counts its pixels
+// twice.
+func averageChromaRow(d, s0, s1 []byte, w int, hs uint, phase int, lut *[256]uint8) {
+	switch {
+	case hs == 0:
+		// a sample per pixel (4:4:4, 4:4:0)
+		n := w >> 1
+		average2x2(d[:n], s0[:2*n], s1[:2*n], lut)
+		if w&1 != 0 {
+			d[n] = lut[(int(s0[w-1])+int(s1[w-1])+1)>>1]
+		}
+	case hs == 1 && phase == 0:
+		// a sample per block (4:2:2, or 4:2:0 at an odd y)
+		average1x2(d, s0[:len(d)], s1[:len(d)], lut)
+	case hs == 1:
+		// a block across two samples (4:2:2 and 4:2:0 at an odd x)
+		n := w >> 1
+		averageNeighbors(d[:n], s0[:n+1], s1[:n+1], lut)
+		if w&1 != 0 {
+			d[n] = lut[(int(s0[n])+int(s1[n])+1)>>1]
+		}
+	case hs == 2 && phase&1 == 0:
+		// a sample per two blocks (4:1:1 and 4:1:0 at an even x): both
+		// pixels of a block share a sample, and a sample spans two blocks,
+		// or only the first block when phase is 2
+		if phase != 0 {
+			d[0] = lut[(int(s0[0])+int(s1[0])+1)>>1]
+			d, s0, s1 = d[1:], s0[1:], s1[1:]
+		}
+		n := len(d) >> 1
+		t0, t1 := s0[:n], s1[:n]
+		for k := range t0 {
+			v := lut[(int(t0[k])+int(t1[k])+1)>>1]
+			p := d[2*k : 2*k+2 : 2*k+2]
+			p[0], p[1] = v, v
+		}
+		if len(d)&1 != 0 {
+			d[2*n] = lut[(int(s0[n])+int(s1[n])+1)>>1]
+		}
+	default:
+		// 4:1:1 and 4:1:0 at an odd x (a sub-image), where every other
+		// block takes two samples
+		for x := range d {
+			i0 := 2 * x
+			i1 := min(i0+1, w-1)
+			j0, j1 := (phase+i0)>>hs, (phase+i1)>>hs
+			d[x] = lut[(int(s0[j0])+int(s0[j1])+int(s1[j0])+int(s1[j1])+2)>>2]
 		}
 	}
-	return pic
 }
+
+// average2x2 sets d[x] to lut of the rounded average of s0[2x], s0[2x+1],
+// s1[2x] and s1[2x+1]; s0 and s1 hold 2*len(d) samples. On 64-bit targets
+// (see wide64) it averages eight blocks at a time, whose sums it adds in
+// the 16-bit lanes of two uint64, four in each (at most 4*255+2, so that
+// no lane carries into the next; the bits that the shift brings into a
+// lane from the next one are above its low byte). That averages a row of
+// 1920 samples 2.2 times faster on Apple M5 than average2x2Bytes.
+func average2x2(d, s0, s1 []byte, lut *[256]uint8) {
+	const m = 0x00ff00ff00ff00ff
+	for wide64 && len(d) >= 8 && len(s0) >= 16 && len(s1) >= 16 {
+		a0, a1 := binary.LittleEndian.Uint64(s0), binary.LittleEndian.Uint64(s1)
+		b0, b1 := binary.LittleEndian.Uint64(s0[8:]), binary.LittleEndian.Uint64(s1[8:])
+		a := (a0&m + a0>>8&m + a1&m + a1>>8&m + 0x0002000200020002) >> 2
+		b := (b0&m + b0>>8&m + b1&m + b1>>8&m + 0x0002000200020002) >> 2
+		d[0], d[1], d[2], d[3] = lut[uint8(a)], lut[uint8(a>>16)], lut[uint8(a>>32)], lut[uint8(a>>48)]
+		d[4], d[5], d[6], d[7] = lut[uint8(b)], lut[uint8(b>>16)], lut[uint8(b>>32)], lut[uint8(b>>48)]
+		d, s0, s1 = d[8:], s0[16:], s1[16:]
+	}
+	average2x2Bytes(d, s0, s1, lut)
+}
+
+// average2x2Bytes is average2x2 a block at a time, for 32-bit targets and
+// for the last blocks of a row.
+func average2x2Bytes(d, s0, s1 []byte, lut *[256]uint8) {
+	s0, s1 = s0[:2*len(d)], s1[:2*len(d)]
+	for x := range d {
+		p, q := s0[2*x:2*x+2:2*x+2], s1[2*x:2*x+2:2*x+2]
+		d[x] = lut[(int(p[0])+int(p[1])+int(q[0])+int(q[1])+2)>>2]
+	}
+}
+
+// average1x2 sets d[x] to lut of the rounded average of s0[x] and s1[x],
+// each counted twice ((2s+2)>>2 is (s+1)>>1); s0 and s1 hold len(d)
+// samples. On 64-bit targets (see wide64) it averages eight blocks at a
+// time, in the 16-bit lanes of two uint64 (one for the even blocks, one
+// for the odd ones), 1.3 times faster on Apple M5 than average1x2Bytes.
+func average1x2(d, s0, s1 []byte, lut *[256]uint8) {
+	const m = 0x00ff00ff00ff00ff
+	for wide64 && len(d) >= 8 && len(s0) >= 8 && len(s1) >= 8 {
+		u0, u1 := binary.LittleEndian.Uint64(s0), binary.LittleEndian.Uint64(s1)
+		e := (u0&m + u1&m + 0x0001000100010001) >> 1
+		o := (u0>>8&m + u1>>8&m + 0x0001000100010001) >> 1
+		d[0], d[1], d[2], d[3] = lut[uint8(e)], lut[uint8(o)], lut[uint8(e>>16)], lut[uint8(o>>16)]
+		d[4], d[5], d[6], d[7] = lut[uint8(e>>32)], lut[uint8(o>>32)], lut[uint8(e>>48)], lut[uint8(o>>48)]
+		d, s0, s1 = d[8:], s0[8:], s1[8:]
+	}
+	average1x2Bytes(d, s0, s1, lut)
+}
+
+// average1x2Bytes is average1x2 a sample at a time, for 32-bit targets
+// and for the last samples of a row.
+func average1x2Bytes(d, s0, s1 []byte, lut *[256]uint8) {
+	s0, s1 = s0[:len(d)], s1[:len(d)]
+	for x := range d {
+		d[x] = lut[(int(s0[x])+int(s1[x])+1)>>1]
+	}
+}
+
+// averageNeighbors sets d[x] to lut of the rounded average of s0[x],
+// s0[x+1], s1[x] and s1[x+1]; s0 and s1 hold len(d)+1 samples. On 64-bit
+// targets (see wide64) it averages eight blocks at a time as average2x2
+// does, the even ones from a word of eight samples of each row and the
+// odd ones from the word one sample further, 2.3 times faster on Apple M5
+// than averageNeighborsBytes.
+func averageNeighbors(d, s0, s1 []byte, lut *[256]uint8) {
+	const m = 0x00ff00ff00ff00ff
+	for wide64 && len(d) >= 8 && len(s0) >= 9 && len(s1) >= 9 {
+		a0, a1 := binary.LittleEndian.Uint64(s0), binary.LittleEndian.Uint64(s1)
+		b0, b1 := binary.LittleEndian.Uint64(s0[1:]), binary.LittleEndian.Uint64(s1[1:])
+		a := (a0&m + a0>>8&m + a1&m + a1>>8&m + 0x0002000200020002) >> 2
+		b := (b0&m + b0>>8&m + b1&m + b1>>8&m + 0x0002000200020002) >> 2
+		d[0], d[1], d[2], d[3] = lut[uint8(a)], lut[uint8(b)], lut[uint8(a>>16)], lut[uint8(b>>16)]
+		d[4], d[5], d[6], d[7] = lut[uint8(a>>32)], lut[uint8(b>>32)], lut[uint8(a>>48)], lut[uint8(b>>48)]
+		d, s0, s1 = d[8:], s0[8:], s1[8:]
+	}
+	averageNeighborsBytes(d, s0, s1, lut)
+}
+
+// averageNeighborsBytes is averageNeighbors a block at a time, for 32-bit
+// targets and for the last blocks of a row.
+func averageNeighborsBytes(d, s0, s1 []byte, lut *[256]uint8) {
+	s0, s1 = s0[:len(d)+1], s1[:len(d)+1]
+	for x := range d {
+		p, q := s0[x:x+2:x+2], s1[x:x+2:x+2]
+		d[x] = lut[(int(p[0])+int(p[1])+int(q[0])+int(q[1])+2)>>2]
+	}
+}
+
+// wide64 is true where a uint64 fits in a register. There average2x2,
+// average1x2 and averageNeighbors work on 8-byte words, which on a row of
+// 960 blocks were 1.3 to 2.3 times faster than a block at a time on Apple
+// M5, and 2.7 to 7.4 times on js/wasm (node). On 386 and arm a uint64 takes
+// two registers, and the word loops of the encoder package were slower
+// there than a pixel at a time. On riscv64 and mips64 the compiler builds
+// each binary.LittleEndian.Uint64 from eight byte loads; the word loops
+// have not been timed there.
+const wide64 = bits.UintSize == 64
