@@ -21,7 +21,10 @@
 
 package vp8enc
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // DSP primitives: transforms, intra predictors, distortion metrics and
 // quantization. All blocks live in 32-byte-stride work buffers.
@@ -642,6 +645,13 @@ type matrix struct {
 	// when vecOK is set (see prepareVec).
 	q16, iq16, sharpen16 [16]uint16
 	vecOK                bool
+
+	// trellisOK is set when the vector trellis (trellisModes) computes
+	// the distortion terms of trellisQuantizeBlock exactly in 32 bits
+	// (see trellisVecOK); trellisTQ is then the largest |coefficient|
+	// that does not extend the trellis (isqrt(q[1]*q[1]/4)).
+	trellisOK bool
+	trellisTQ uint16
 }
 
 // prepareVec fills the 16-bit copies of the quantizer parameters. A vector
@@ -661,6 +671,35 @@ func (m *matrix) prepareVec() {
 			m.vecOK = false
 		}
 	}
+	m.trellisOK, m.trellisTQ = trellisVecOK(m)
+}
+
+// trellisVecOK tells whether a vector trellis working on 32-bit lanes
+// matches trellisQuantizeBlock bit for bit with the matrix m, and returns
+// the threshold of the last-coefficient scan. With |coeff| <= 32768,
+// sharpen <= 13000 (so coeff+sharpen <= 46340, whose square fits in 31
+// bits), 2 <= q <= 30000 and iq = 2^17/q (the reciprocal expandMatrix
+// sets, so that level*q <= coeff+sharpen+q/2 and every error term
+// coeff+sharpen-level*q lies in [-1.5q, coeff+sharpen]), the squared
+// errors and their differences fit in int32; quantDiv itself is uint32
+// arithmetic in both. The encoder's matrices (q >= 4, sharpen <= 12)
+// always qualify.
+func trellisVecOK(m *matrix) (bool, uint16) {
+	for i := range m.q {
+		if m.q[i] < 2 || m.q[i] > 30000 || m.iq[i] != (1<<qfix)/m.q[i] || m.sharpen[i] > 13000 {
+			return false, 0
+		}
+	}
+	// v*v > t exactly when |v| > isqrt(t)
+	t := m.q[1] * m.q[1] / 4
+	r := uint32(math.Sqrt(float64(t)))
+	for r*r > t {
+		r--
+	}
+	for (r+1)*(r+1) <= t {
+		r++
+	}
+	return true, uint16(r)
 }
 
 // kInvZigzag maps a natural-order coefficient index to its zigzag position.

@@ -674,6 +674,7 @@ type i4Modes struct {
 	d      [numBModes]int32     // sse4x4(source, reconstruction)
 	tt     [numBModes]int32     // tTransform(reconstruction), if requested
 	srcTT  [2]int32             // tTransform(source), if requested
+	tw     trellisScratch       // workspace of the trellisModes kernel
 }
 
 // tabI4Self is the duplicated intra4 source block alone.
@@ -735,12 +736,7 @@ func (it *iterator) reconstructI4Modes(src []byte, withTT bool) uint32 {
 	it.setI4Source(src)
 	fTransformPairs(s.src[:], preds, &tabI4Src, s.coeffs[:])
 	if it.doTrellis {
-		for m := 0; m < numBModes; m++ {
-			s.info[m] = it.trellisQuantizeBlock(&s.coeffs[m], &s.levels[m], ctx, typeI4AC, &dqm.y1, dqm.lambdaTrellisI4)
-			if s.info[m] != 0 {
-				nz |= 1 << uint(m)
-			}
-		}
+		nz = it.trellisI4Modes(ctx, dqm)
 	} else {
 		nz = quantizeBlocks(s.coeffs[:], s.levels[:], &dqm.y1, s.info[:])
 	}
@@ -749,6 +745,27 @@ func (it *iterator) reconstructI4Modes(src []byte, withTT bool) uint32 {
 	if withTT {
 		tTransformPairs(s.rec[:], &tabI4Rec, s.tt[:])
 		tTransformPairs(s.src[:], &tabI4Self, s.srcTT[:])
+	}
+	return nz
+}
+
+// trellisI4Modes trellis-quantizes the 10 intra4 candidates it.i4m.coeffs
+// of the current sub-block (context ctx) into it.i4m.levels and
+// it.i4m.info, replacing the coefficients with their dequantized values,
+// as trellisQuantizeBlock does for each of them. Bit m of the result is
+// set if mode m has a non-zero level. A vector kernel (trellisModes)
+// runs the 10 trellises side by side where there is one.
+func (it *iterator) trellisI4Modes(ctx int, dqm *segmentInfo) uint32 {
+	s := &it.i4m
+	if nz, ok := it.trellisModes(ctx, dqm); ok {
+		return nz
+	}
+	var nz uint32
+	for m := 0; m < numBModes; m++ {
+		s.info[m] = it.trellisQuantizeBlock(&s.coeffs[m], &s.levels[m], ctx, typeI4AC, &dqm.y1, dqm.lambdaTrellisI4)
+		if s.info[m] != 0 {
+			nz |= 1 << uint(m)
+		}
 	}
 	return nz
 }
@@ -909,10 +926,17 @@ func (it *iterator) pickBestIntra16(rd *modeScore) {
 		tTransformPairs(src, &tabY16, it.srcTT[:])
 	}
 	rd.modeI16 = -1
+	// With trellis quantization, the vector kernel quantizes the 4
+	// candidates in one batch.
+	batch := it.doTrellis && it.trellisI16Modes(dqm)
 	for mode := 0; mode < numPredModes; mode++ {
 		tmpDst := it.yuvOut2[yOff:]
 		rdCur.modeI16 = mode
-		rdCur.nz = it.reconstructIntra16(rdCur, tmpDst, mode, true)
+		if batch {
+			rdCur.nz = it.reconstructI16From(rdCur, tmpDst, mode)
+		} else {
+			rdCur.nz = it.reconstructIntra16(rdCur, tmpDst, mode, true)
+		}
 
 		rdCur.D = int64(sse16x16(src, tmpDst))
 		if tlambda != 0 {
