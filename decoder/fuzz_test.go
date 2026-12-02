@@ -176,3 +176,66 @@ func FuzzNewDecoderStream(f *testing.F) {
 		}
 	})
 }
+
+// FuzzNewDecoderBytes decodes arbitrary inputs through NewDecoderBytes,
+// which does not copy them, and through NewDecoder: both must return the
+// same error, or the same features and then the same pixels or errors from
+// Decode, DecodeInto and DecodeNYCbCrA; and the input must be unchanged
+// afterwards, up to its capacity. The seeds include every kind of ALPH
+// chunk (an unfiltered raw one is used in place as the alpha plane), and
+// leave out the files above 16 KiB, whose minimization would take most of
+// the fuzzing time (see FuzzNewDecoderStream); TestNewDecoderBytesDecode
+// decodes them.
+func FuzzNewDecoderBytes(f *testing.F) {
+	files, _ := filepath.Glob("../test_data/images/*.webp")
+	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
+	files = append(files, more...)
+	more, _ = filepath.Glob("testdata/*.webp")
+	files = append(files, more...)
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil || len(data) > 16<<10 {
+			continue
+		}
+		f.Add(data, uint8(0))
+	}
+	for _, data := range alphaFiles(f, 33, 17) {
+		f.Add(data, uint8(0))
+		f.Add(data, uint8(0xf7))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, flags uint8) {
+		o := &Options{
+			UseThreads:             flags&1 != 0,
+			Flip:                   flags&2 != 0,
+			NoFancyUpsampling:      flags&4 != 0,
+			AlphaDitheringStrength: int(flags>>4) * 7,
+		}
+		in := withSpare(data)
+		orig := bytes.Clone(in[:cap(in)])
+		want, wantErr := NewDecoder(bytes.NewReader(data), o)
+		d, err := NewDecoderBytes(in, o)
+		if diff := sameResult(d, err, want, wantErr); diff != "" {
+			t.Fatal(diff)
+		}
+		if err != nil {
+			return
+		}
+		if feat := d.GetFeatures(); uint64(feat.Width)*uint64(feat.Height) > 1<<22 {
+			// Large declared frames: decode a 16x16 window only, as in
+			// FuzzDecode, without alpha dithering, which needs the whole
+			// alpha plane.
+			o.Crop = image.Rectangle{Max: image.Pt(16, 16)}
+			o.AlphaDitheringStrength = 0
+			want = newDec(t, data, o)
+			if d, err = NewDecoderBytes(in, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if diff := decodeEach(d).diff(decodeEach(want)); diff != "" {
+			t.Fatal(diff)
+		}
+		if !bytes.Equal(in[:cap(in)], orig) {
+			t.Fatal("the decode changed its input")
+		}
+	})
+}

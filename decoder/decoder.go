@@ -79,9 +79,11 @@ func (e *statusError) Unwrap() error { return e.err }
 // bytes, a broken header soon after it), with the error that reading all of
 // r would give, unless r would have failed later on. A regular file is
 // read whole unless its first 12 bytes show it; an input already in memory
-// (bytes.Reader, bytes.Buffer) is copied whole, then checked.
+// (bytes.Reader, bytes.Buffer) is copied whole, then checked. To decode a
+// []byte without copying it, use NewDecoderBytes.
 func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
-	// webp.DecodeContext passes its context inside the reader.
+	// webp.DecodeContext and DecodeIntoContext pass their context inside
+	// the reader.
 	var ctx context.Context
 	if cr, ok := r.(*ctxio.Reader); ok {
 		ctx, r = cr.Ctx, cr.R
@@ -95,7 +97,33 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 		}
 		return nil, err
 	}
+	return newDecoder(data, invalid, options)
+}
 
+// NewDecoderBytes is NewDecoder for a picture already in memory. It checks
+// data like NewDecoder checks the bytes it reads, with the same errors, but
+// the Decoder then uses data itself instead of a copy: NewDecoder copies
+// its whole input, which is most of what a DecodeInto into a large enough
+// image still allocates.
+//
+// The Decoder never writes to data (nor past its length), but reads it
+// again on every decode (Decode, DecodeInto, DecodeYCbCr and their
+// variants), so data must not be modified while the Decoder is in use,
+// until the last of these calls has returned; a change during a call is
+// also a data race. Several Decoders may read the same data at once, on any
+// goroutines. Once they are done, data may be reused, for example for the
+// next picture: decoded images never share memory with data, and nothing
+// but the Decoders refer to it.
+func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
+	// The full slice expression keeps the Decoder off the spare capacity
+	// of data, which the caller may be using.
+	return newDecoder(data[:len(data):len(data)], nil, options)
+}
+
+// newDecoder returns the Decoder of data, checking it like GetFeatures.
+// invalid is nil, or the error of container.GetFeatures on the whole input
+// when readAll stopped reading it early (data is then the part read).
+func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err error) {
 	if len(data) == 0 {
 		return nil, errors.New("data is empty")
 	}

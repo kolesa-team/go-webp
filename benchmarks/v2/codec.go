@@ -50,15 +50,22 @@ func (Codec) Decoder(data []byte, mode string) (func() error, bool) {
 	case "scale":
 		o.Scale = image.Rect(0, 0, 320, 240)
 	case "into":
+		// As the README advises for pictures already in memory:
+		// NewDecoderBytes, which does not copy data, and DecodeInto. The
+		// first decode allocates dst; it runs here, before the timer
+		// starts, so that the benchmark measures a reused buffer. Its
+		// error, if any, comes back from the first timed call.
 		var dst *image.NRGBA
-		return func() error {
-			d, err := decoder.NewDecoder(bytes.NewReader(data), &o)
+		into := func() error {
+			d, err := decoder.NewDecoderBytes(data, &o)
 			if err != nil {
 				return err
 			}
 			dst, err = d.DecodeInto(dst)
 			return err
-		}, true
+		}
+		_ = into()
+		return into, true
 	case "ycbcr":
 		d, err := decoder.NewDecoder(bytes.NewReader(data), &o)
 		if err != nil {

@@ -34,7 +34,8 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
   and 1.2% larger at level 0 on the benchmark photo (see below).
 - Streaming decoder working one macroblock row at a time, pooled scratch
   buffers, zero copies for the common "decode the whole picture" case;
-  `DecodeInto` reuses the caller's output buffer.
+  `DecodeInto` reuses the caller's output buffer, and `NewDecoderBytes`
+  decodes an input already in memory without copying it.
 - Optional helper goroutines (`UseThreads`, `ThreadLevel`) from one
   process-wide budget, with output identical to the single-goroutine one.
 - Works everywhere Go does, including `CGO_ENABLED=0`, cross compilation and
@@ -169,7 +170,7 @@ with `level` from 0 (fastest) to 9 (smallest), like `cwebp -z`.
 ```go
 var img *image.NRGBA // nil: the first decode allocates it
 for _, data := range files {
-	dec, err := decoder.NewDecoder(bytes.NewReader(data), nil)
+	dec, err := decoder.NewDecoderBytes(data, nil) // data is not copied
 	if err != nil {
 		return err
 	}
@@ -180,7 +181,8 @@ for _, data := range files {
 }
 ```
 
-`(*decoder.Decoder).DecodeInto(dst)` and `webp.DecodeInto(r, dst, options)`
+`(*decoder.Decoder).DecodeInto(dst)` and `webp.DecodeInto(r, dst, options)`,
+and their `DecodeIntoContext` forms (see [Cancellation](#cancellation)),
 decode like `Decode`, but into `dst`:
 
 - `dst` is raw memory: its previous `Rect` and `Stride` are ignored. When
@@ -194,6 +196,21 @@ decode like `Decode`, but into `dst`:
   partly overwritten.
 - Do not pass a `SubImage`, and do not use `dst` from other goroutines
   during the call.
+
+`decoder.NewDecoderBytes(data, options)` is `decoder.NewDecoder` for a
+picture already in memory: it checks `data` the same way, with the same
+errors, but the decoder reads `data` itself, where `NewDecoder` (and so
+`webp.DecodeInto`) first copies the whole input. Once `dst` has grown to
+the output size, `NewDecoderBytes` and `DecodeInto` together allocate a
+few hundred bytes per picture instead of about the size of the file
+(Apple M5 Pro: 66 080 → 496 bytes for `m4_q75.webp`, 74 576 → 800 for
+the lossy+alpha logo, 90 656 → 496 for the lossless logo; 2 allocations
+fewer; `UseThreads` adds up to 3 KB for its goroutines). The decoder
+never writes to `data` but reads it again on every decode (`Decode`,
+`DecodeInto`, `DecodeYCbCr` and their variants), so do not modify `data`
+until the last of these calls has returned; several decoders, on any
+goroutines, may read the same `data` at once. Then it can be reused, for
+example for the next picture: decoded images never share memory with it.
 
 #### Decode to Y'CbCr
 `(*decoder.Decoder).DecodeYCbCr()` returns the 4:2:0 planes of a lossy
@@ -229,25 +246,27 @@ img, err := webp.DecodeContext(ctx, req.Body, nil)
 err = webp.EncodeContext(ctx, w, img, options)
 ```
 
-- Decoding: `(*decoder.Decoder).DecodeContext(ctx)`,
-  `DecodeIntoContext(ctx, dst)` and `webp.DecodeContext(ctx, r, options)`
-  check `ctx` between batches of output rows (at most 16 rows; a lossless
-  picture reads its headers first). The error satisfies
-  `errors.Is(err, context.Canceled)` (or `context.DeadlineExceeded`) and
-  carries the status `VP8_STATUS_USER_ABORT`;
-  `webp.DecodeContext` returns `ctx.Err()` itself when `ctx` is already
-  done before `r` is read.
-- `webp.DecodeContext` also checks `ctx` before each `Read` of `r`: once
-  `ctx` is done it stops reading, with the same error. A `Read` already
-  blocked in `r` is not interrupted, so bound the read at its source too:
-  a read deadline as above for a request body, which works over HTTP/1.x
-  and HTTP/2 (closing the body when `ctx` is done does not help over
-  HTTP/1.x, where `Close` of a `net/http` request body waits for the
-  pending `Read`), a request made with `ctx`
-  (`http.NewRequestWithContext`) for a response body.
-  `decoder.NewDecoder` reads its input without a context: to decode a
-  stream into a reused buffer with cancellation, wrap the reader in one
-  that checks `ctx` before each `Read`.
+- Decoding: `(*decoder.Decoder).DecodeContext(ctx)` and
+  `DecodeIntoContext(ctx, dst)`, `webp.DecodeContext(ctx, r, options)`
+  and `webp.DecodeIntoContext(ctx, r, dst, options)` check `ctx` between
+  batches of output rows (at most 16 rows; a lossless picture reads its
+  headers first). The error satisfies `errors.Is(err, context.Canceled)`
+  (or `context.DeadlineExceeded`) and carries the status
+  `VP8_STATUS_USER_ABORT`; the two `webp` functions return `ctx.Err()`
+  itself when `ctx` is already done before `r` is read.
+- `webp.DecodeContext` and `webp.DecodeIntoContext` also check `ctx`
+  before each `Read` of `r`: once `ctx` is done they stop reading, with
+  the same error. A `Read` already blocked in `r` is not interrupted, so
+  bound the read at its source too: a read deadline as above for a
+  request body, which works over HTTP/1.x and HTTP/2 (closing the body
+  when `ctx` is done does not help over HTTP/1.x, where `Close` of a
+  `net/http` request body waits for the pending `Read`), a request made
+  with `ctx` (`http.NewRequestWithContext`) for a response body.
+  `decoder.NewDecoder` reads its input without a context: to check
+  `GetFeatures()` before decoding, or to decode to Y'CbCr, with a read
+  that `ctx` stops, read the input yourself (or through a reader that
+  checks `ctx` before each `Read`) and pass it to
+  `decoder.NewDecoderBytes`, which does not copy it.
 - Encoding: `(*encoder.Encoder).EncodeContext(ctx, w)` and
   `webp.EncodeContext(ctx, w, src, options)` check `ctx` about once per
   macroblock row (lossy) and between passes, search rows and work chunks
@@ -405,8 +424,14 @@ or encodes untrusted pictures:
 - Decode with `DecodeInto` into buffers from your own pool (one per worker,
   sized for your largest accepted picture): the output image is nearly all
   of a decode's memory (4 bytes per pixel), and reusing it removes most of
-  the garbage collector's work. Check `webp.DecodeConfig` or `GetFeatures`
-  against your size limits before decoding.
+  the garbage collector's work. Check the size of the picture against your
+  limits before decoding it: read the input into a buffer of your own
+  (pooled too, and bounded as above), pass it to `decoder.NewDecoderBytes`,
+  which does not copy it, check `GetFeatures()`, then call
+  `DecodeIntoContext(ctx, dst)`. A decode then allocates a few hundred
+  bytes however large the file, or a few KB with `UseThreads` (for its
+  goroutines). `webp.DecodeIntoContext(ctx, r, dst, options)` decodes a
+  reader in one call, without that check.
 - Set `GOMEMLIMIT` to about 1.3-1.5x the expected working set (roughly
   4-5 bytes per pixel per concurrent decode, plus encodes), below the
   container's memory limit; the garbage collector then keeps large
@@ -555,9 +580,10 @@ Other differences worth knowing:
   whose heap is at most 4 GiB): a `Scale` or crop whose output would
   exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`.
 - Raw VP8/VP8L bitstreams without a RIFF header are accepted by
-  `decoder.NewDecoder`, `webp.Decode`, `webp.DecodeConfig` and
-  `webp.GetFeatures`, as in libwebp; `image.Decode` / `image.DecodeConfig`
-  only recognize RIFF files (same registered magic as v1).
+  `decoder.NewDecoder`, `decoder.NewDecoderBytes`, `webp.Decode`,
+  `webp.DecodeConfig` and `webp.GetFeatures`, as in libwebp;
+  `image.Decode` / `image.DecodeConfig` only recognize RIFF files (same
+  registered magic as v1).
 
 ## Benchmarks
 

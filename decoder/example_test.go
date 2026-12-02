@@ -33,7 +33,8 @@ import (
 )
 
 // Decoding many pictures into one reused image: after the buffer has grown
-// to the largest picture, decoding allocates almost nothing.
+// to the largest picture, decoding allocates almost nothing (with
+// NewDecoderBytes, which does not copy the input either).
 func ExampleDecoder_DecodeInto() {
 	var img *image.NRGBA // nil: the first decode allocates it
 	for _, name := range []string{"m4_q75.webp", "100x150_lossy.webp", "webp-logo-lossless.webp"} {
@@ -41,7 +42,7 @@ func ExampleDecoder_DecodeInto() {
 		if err != nil {
 			panic(err)
 		}
-		dec, err := decoder.NewDecoder(bytes.NewReader(data), nil)
+		dec, err := decoder.NewDecoderBytes(data, nil)
 		if err != nil {
 			panic(err)
 		}
@@ -56,6 +57,42 @@ func ExampleDecoder_DecodeInto() {
 	// m4_q75.webp (675,900)
 	// 100x150_lossy.webp (100,150)
 	// webp-logo-lossless.webp (3000,2000)
+}
+
+// Decoding pictures read into one reused input buffer. NewDecoderBytes
+// decodes the buffer in place, so it must not change until the Decoder is
+// done with it; the size of the picture can be checked before decoding.
+func ExampleNewDecoderBytes() {
+	const maxPixels = 16 << 20
+	var in bytes.Buffer // holds one file at a time
+	for _, name := range []string{"m4_q75.webp", "100x150_lossless.webp"} {
+		f, err := os.Open("../test_data/images/" + name)
+		if err != nil {
+			panic(err)
+		}
+		in.Reset()
+		_, err = in.ReadFrom(f)
+		f.Close()
+		if err != nil {
+			panic(err)
+		}
+		dec, err := decoder.NewDecoderBytes(in.Bytes(), nil)
+		if err != nil {
+			panic(err)
+		}
+		if feat := dec.GetFeatures(); feat.Width*feat.Height > maxPixels {
+			panic("picture too large")
+		}
+		img, err := dec.Decode()
+		if err != nil {
+			panic(err)
+		}
+		// dec is done with in: the next file may overwrite it.
+		fmt.Println(name, img.Bounds().Size())
+	}
+	// Output:
+	// m4_q75.webp (675,900)
+	// 100x150_lossless.webp (100,150)
 }
 
 // Bounding the time spent on one picture.

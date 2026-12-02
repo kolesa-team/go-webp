@@ -19,10 +19,10 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-// Package ctxio hands the context of webp.DecodeContext to
-// decoder.NewDecoder, which reads the whole input before decoding, so that
-// the read stops once the context is done. Passing the context inside the
-// reader keeps it out of the API of package decoder.
+// Package ctxio hands the context of webp.DecodeContext and
+// webp.DecodeIntoContext to decoder.NewDecoder, which reads the whole input
+// before decoding, so that the read stops once the context is done. Passing
+// the context inside the reader keeps it out of the API of package decoder.
 package ctxio
 
 import (
