@@ -147,11 +147,11 @@ func checkNoLeak(t *testing.T) {
 func TestParallelAlphaIdentical(t *testing.T) {
 	checkNoLeak(t)
 	var onHelper atomic.Bool
-	alphaEncode = func(src alphaSource, c *Config, interrupt func() bool) ([]byte, error) {
+	alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) ([]byte, error) {
 		if onHelperGoroutine() {
 			onHelper.Store(true)
 		}
-		return encodeAlpha(src, c, interrupt)
+		return encodeAlpha(src, c, interrupt, gates)
 	}
 	defer func() { alphaEncode = encodeAlpha }()
 
@@ -228,8 +228,8 @@ func lossyAlphaEncoder(t *testing.T, threads bool) *Encoder {
 // stop through its interrupt hook (or 10 s pass), then returns
 // errAlphaInterrupted. started is closed when it starts, returned when it
 // returns.
-func stoppableAlpha(started, returned chan struct{}) func(alphaSource, *Config, func() bool) ([]byte, error) {
-	return func(_ alphaSource, _ *Config, interrupt func() bool) ([]byte, error) {
+func stoppableAlpha(started, returned chan struct{}) func(alphaSource, *Config, func() bool, alphaGates) ([]byte, error) {
+	return func(_ alphaSource, _ *Config, interrupt func() bool, _ alphaGates) ([]byte, error) {
 		defer close(returned)
 		close(started)
 		for deadline := time.Now().Add(10 * time.Second); !interrupt(); {
@@ -295,11 +295,11 @@ func TestParallelAlphaErrorPrecedence(t *testing.T) {
 		{nil, errVP8, errVP8},
 		{errAlpha, errVP8, errAlpha},
 	} {
-		alphaEncode = func(src alphaSource, c *Config, interrupt func() bool) ([]byte, error) {
+		alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) ([]byte, error) {
 			if tc.alphaErr != nil {
 				return nil, tc.alphaErr
 			}
-			return encodeAlpha(src, c, interrupt)
+			return encodeAlpha(src, c, interrupt, gates)
 		}
 		vp8Encode = func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int) ([]byte, error) {
 			if tc.vp8Err != nil {
@@ -328,7 +328,7 @@ func TestParallelAlphaPanics(t *testing.T) {
 	defer restoreHooks()
 
 	t.Run("alpha helper", func(t *testing.T) {
-		alphaEncode = func(alphaSource, *Config, func() bool) ([]byte, error) { panic("alpha boom") }
+		alphaEncode = func(alphaSource, *Config, func() bool, alphaGates) ([]byte, error) { panic("alpha boom") }
 		defer restoreHooks()
 		withBudget(t, "1", func() {
 			e := lossyAlphaEncoder(t, true)

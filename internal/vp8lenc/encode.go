@@ -72,6 +72,9 @@ type Config struct {
 	// true, the encode stops and returns ErrInterrupted. It must be safe
 	// for concurrent use and, once it has returned true, keep doing so.
 	Interrupt func() bool
+
+	// pairGate and stageGate are AlphaEncoder.PairGate and StageGate.
+	pairGate, stageGate func() bool
 }
 
 // ErrInterrupted is returned when Config.Interrupt (or
@@ -126,6 +129,8 @@ type params struct {
 	// opaque: every pixel has alpha 0xff (see predictorImage).
 	opaque       bool
 	parallel     bool
+	pairGate     func() bool // Config.pairGate (when parallel)
+	stageGate    func() bool // Config.stageGate (when parallel)
 	paletteSorts [2][]uint32
 	interrupt    func() bool // Config.Interrupt
 }
@@ -297,13 +302,30 @@ func EncodeAlpha(plane []byte, width, height, stride int, method int, quality fl
 // filterings of one image) with one set of working buffers, so that only
 // the first plane pays for allocating them. The zero value is ready to use;
 // Release must be called when done. An AlphaEncoder is not safe for
-// concurrent use.
+// concurrent use: concurrent encodes need one AlphaEncoder each (and hold
+// one working set each).
 type AlphaEncoder struct {
 	sc    *scratch
 	argb  []uint32
 	spare []byte // output buffer for the next encodeStream
 	// Interrupt is Config.Interrupt for Encode.
 	Interrupt func() bool
+	// ThreadLevel is Config.ThreadLevel for Encode: the match search, the
+	// predictor search and the histogram remap of large planes are split
+	// among helpers, and at the brute-force level (method 6, quality 100)
+	// two candidate configurations are encoded at a time. The output does
+	// not depend on it.
+	ThreadLevel bool
+	// PairGate and StageGate, if not nil, are called (with ThreadLevel)
+	// before a helper goroutine would be started, on top of the budget
+	// check: PairGate for the second candidate configuration in flight,
+	// StageGate for the helpers of the parallel stages. When the gate
+	// returns false the helper is not started: the configurations try
+	// again each time the encode starts one, and a stage held back runs
+	// its sequential version. They let the alpha plane of a lossy encode
+	// leave the budget to the VP8 frame coded alongside. They must be safe
+	// for concurrent use.
+	PairGate, StageGate func() bool
 }
 
 // Encode is EncodeAlpha using the encoder's buffers.
@@ -347,7 +369,7 @@ func (a *AlphaEncoder) Encode(plane []byte, width, height, stride int, method in
 	if a.sc == nil {
 		a.sc = getScratch(n)
 	}
-	cfg := &Config{Quality: q, Method: method, Exact: true, NearLossless: 100, Interrupt: a.Interrupt}
+	cfg := &Config{Quality: q, Method: method, Exact: true, NearLossless: 100, ThreadLevel: a.ThreadLevel, Interrupt: a.Interrupt, pairGate: a.PairGate, stageGate: a.StageGate}
 	out, spare := encodeARGB(argb, width, height, cfg, true, 0, a.sc, a.spare, &info)
 	a.spare = spare
 	if cfg.Interrupt != nil && cfg.Interrupt() {
@@ -450,6 +472,9 @@ func encodeARGB(argb []uint32, w, h int, cfg *Config, useCache bool, prefix int,
 		useCache:  useCache,
 		parallel:  cfg.ThreadLevel && !cfg.LowMemory,
 		interrupt: cfg.Interrupt,
+	}
+	if p.parallel {
+		p.pairGate, p.stageGate = cfg.pairGate, cfg.stageGate
 	}
 	n := w * h
 	var palette []uint32
@@ -664,6 +689,7 @@ const streamHeadroom = 16 << 10
 func encodeStream(src []uint32, mutable bool, w, h int, p *params, cc crunchConfig, prefix int, sc *scratch, buf []byte) []byte {
 	sc.noteSize(w * h)
 	sc.interrupt = p.interrupt
+	sc.crew.gate = p.stageGate
 	// The output is written straight into the returned buffer (no final
 	// copy). It is first sized for the transforms (small sub-images), then
 	// grown once to the size estimate of the main image before writing it

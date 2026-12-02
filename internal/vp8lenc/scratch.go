@@ -106,7 +106,8 @@ func getScratch(n int) *scratch {
 // pool unless it served an image larger than maxPooledPixels (dropping it
 // bounds the memory retained by the pool).
 func putScratch(s *scratch) {
-	s.interrupt = nil // do not retain the caller's closure in the free list or pool
+	s.interrupt = nil // do not retain the caller's closures in the free list or pool
+	s.crew.gate = nil
 	if scratchFree.Put(s, s.bytes()) || s.pixels > maxPooledPixels {
 		return
 	}

@@ -234,6 +234,17 @@ func TestWavefrontWorkers(t *testing.T) {
 		if got := e.wavefrontWorkers(); got != 1 {
 			t.Errorf("%dx%d m%d without ThreadLevel: %d workers", tc.w, tc.h, tc.method, got)
 		}
+		// WavefrontHelpers counts the encode about to start.
+		activeEncodes.Store(0)
+		cfg := &Config{Method: tc.method, ThreadLevel: true}
+		if got := WavefrontHelpers(tc.w, tc.h, cfg); got != tc.want-1 {
+			t.Errorf("WavefrontHelpers(%d, %d, m%d) = %d, want %d", tc.w, tc.h, tc.method, got, tc.want-1)
+		}
+		cfg.ThreadLevel = false
+		if got := WavefrontHelpers(tc.w, tc.h, cfg); got != 0 {
+			t.Errorf("WavefrontHelpers(%d, %d, m%d) without ThreadLevel = %d, want 0", tc.w, tc.h, tc.method, got)
+		}
+		activeEncodes.Store(1)
 	}
 	// Concurrent encodes share the processors.
 	e := &encoder{mbW: 4000 / 16, mbH: 3000 / 16, method: 4}
@@ -243,6 +254,10 @@ func TestWavefrontWorkers(t *testing.T) {
 		runtime.GOMAXPROCS(tc.procs)
 		if got := e.wavefrontWorkers(); got != tc.want {
 			t.Errorf("%d encodes on %d processors: %d workers, want %d", tc.active, tc.procs, got, tc.want)
+		}
+		activeEncodes.Store(int32(tc.active - 1))
+		if got := WavefrontHelpers(4000, 3000, &Config{Method: 4, ThreadLevel: true}); got != tc.want-1 {
+			t.Errorf("WavefrontHelpers with %d other encodes on %d processors = %d, want %d", tc.active-1, tc.procs, got, tc.want-1)
 		}
 	}
 	runtime.GOMAXPROCS(16)

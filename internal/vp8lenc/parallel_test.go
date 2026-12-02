@@ -104,7 +104,7 @@ func TestParallelClaimsEveryItemOnce(t *testing.T) {
 			for _, helpers := range []int{0, 1, 3, 16} {
 				counts := make([]atomic.Int32, items)
 				var perWorker [17]atomic.Int32
-				parallel(items, helpers, func(worker int, claim func() (int, bool)) {
+				parallel(items, helpers, nil, func(worker int, claim func() (int, bool)) {
 					for {
 						i, ok := claim()
 						if !ok {
@@ -137,7 +137,7 @@ func TestParallelClaimsEveryItemOnce(t *testing.T) {
 func TestParallelExhaustedBudgetRunsOnCaller(t *testing.T) {
 	defer workers.SetLimitForTest(workers.SetLimitForTest(4))
 	defer takeBudget(t)()
-	parallel(10, 3, func(worker int, claim func() (int, bool)) {
+	parallel(10, 3, nil, func(worker int, claim func() (int, bool)) {
 		if worker != 0 {
 			t.Errorf("worker %d started with an exhausted budget", worker)
 		}
@@ -160,7 +160,7 @@ func TestParallelHelperPanic(t *testing.T) {
 			}
 		}()
 		started := make(chan struct{})
-		parallel(50, 3, func(worker int, claim func() (int, bool)) {
+		parallel(50, 3, nil, func(worker int, claim func() (int, bool)) {
 			if worker == 1 {
 				close(started)
 				panic(boom)
@@ -187,7 +187,7 @@ func TestParallelCallerPanic(t *testing.T) {
 				t.Fatalf("recovered %v, want the caller's panic", r)
 			}
 		}()
-		parallel(1000, 3, func(worker int, claim func() (int, bool)) {
+		parallel(1000, 3, nil, func(worker int, claim func() (int, bool)) {
 			if worker == 0 {
 				panic("caller")
 			}
@@ -590,4 +590,235 @@ func TestConfigHelpersBySize(t *testing.T) {
 	if got := p.configHelpersFor(16); got != 0 {
 		t.Errorf("without ThreadLevel: %d helpers, want 0", got)
 	}
+}
+
+// TestAlphaEncoderThreadLevel checks that AlphaEncoder.ThreadLevel reaches
+// the encode (its parallel stages start helpers) and leaves the streams
+// unchanged, whatever the helper budget.
+func TestAlphaEncoderThreadLevel(t *testing.T) {
+	before := runtime.NumGoroutine()
+	defer forceParallel()()
+	rng := rand.New(rand.NewSource(5))
+	const w, h = 97, 61
+	planes := map[string][]byte{}
+	for _, name := range []string{"noise", "gradient", "mask"} {
+		p := make([]byte, w*h)
+		for i := range p {
+			x, y := i%w, i/w
+			switch name {
+			case "noise":
+				p[i] = uint8(rng.Intn(256))
+			case "gradient":
+				p[i] = uint8(x*255/(w-1)) ^ uint8(rng.Intn(2))
+			default:
+				if (x-48)*(x-48)+(y-30)*(y-30) < 25*25 {
+					p[i] = 255
+				}
+			}
+		}
+		planes[name] = p
+	}
+	type params struct {
+		method  int
+		quality float32
+	}
+	cases := []params{{0, 100}, {2, 100}, {4, 100}, {4, 50}, {5, 100}, {6, 100}}
+	want := map[string][]byte{}
+	key := func(name string, c params) string { return fmt.Sprint(name, c) }
+	for name, p := range planes {
+		for _, c := range cases {
+			out, err := EncodeAlpha(p, w, h, w, c.method, c.quality)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[key(name, c)] = out
+		}
+	}
+	budgets(t, func(t *testing.T) {
+		a := AlphaEncoder{ThreadLevel: true}
+		defer a.Release()
+		for name, p := range planes {
+			for _, c := range cases {
+				got, err := a.Encode(p, w, h, w, c.method, c.quality)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want[key(name, c)]) {
+					t.Fatalf("%s method %d quality %v: ThreadLevel output differs", name, c.method, c.quality)
+				}
+				a.Recycle(got)
+			}
+		}
+	})
+
+	defer workers.SetLimitForTest(workers.SetLimitForTest(8))
+	for _, threads := range []bool{false, true} {
+		// A new scratch: one from the pool may hold the channels of the
+		// helpers of an earlier encode.
+		a := AlphaEncoder{ThreadLevel: threads, sc: new(scratch)}
+		if _, err := a.Encode(planes["noise"], w, h, w, 4, 100); err != nil {
+			t.Fatal(err)
+		}
+		if started := len(a.sc.crew.start) > 0; started != threads {
+			t.Errorf("ThreadLevel %v: helpers started = %v", threads, started)
+		}
+		a.Release()
+	}
+	checkNoLeak(t, before)
+}
+
+// TestParallelGate checks that parallel starts no helper while its gate is
+// closed, and that the caller starts the helper held back when it claims
+// an item after the gate opened, if two items are left: every item is
+// still claimed once.
+func TestParallelGate(t *testing.T) {
+	before := runtime.NumGoroutine()
+	defer workers.SetLimitForTest(workers.SetLimitForTest(8))
+	const items = 6
+	for _, openAt := range []int{-1, 0, 1, 3, 4, items} { // -1: open from the start
+		var open, helperClaimed atomic.Bool
+		open.Store(openAt < 0)
+		var calls atomic.Int32
+		gate := func() bool { calls.Add(1); return open.Load() }
+		counts := make([]atomic.Int32, items)
+		claimedBy := make([]int, items)
+		parallel(items, 1, gate, func(worker int, claim func() (int, bool)) {
+			for i, ok := claim(); ok; i, ok = claim() {
+				counts[i].Add(1)
+				claimedBy[i] = worker
+				if worker > 0 {
+					helperClaimed.Store(true)
+					continue
+				}
+				if i == openAt {
+					open.Store(true)
+				}
+				if openAt < items-2 && i == max(openAt, 0)+1 {
+					// The helper has started at this claim: wait until it
+					// takes an item, so that the result does not depend on
+					// the scheduling.
+					for deadline := time.Now().Add(10 * time.Second); !helperClaimed.Load(); time.Sleep(50 * time.Microsecond) {
+						if time.Now().After(deadline) {
+							t.Errorf("open at %d: the helper did not start", openAt)
+							break
+						}
+					}
+				}
+			}
+		})
+		for i := range counts {
+			if c := counts[i].Load(); c != 1 {
+				t.Fatalf("open at %d: item %d claimed %d times", openAt, i, c)
+			}
+		}
+		// The helper can only start at the claim following the opening,
+		// with two items left.
+		first := max(openAt, -1) + 2
+		if openAt < 0 {
+			first = 0
+		}
+		for i, w := range claimedBy {
+			if w != 0 && i < first {
+				t.Fatalf("open at %d: item %d claimed by the helper, before it could start", openAt, i)
+			}
+		}
+		if got, want := helperClaimed.Load(), openAt < items-2; got != want {
+			t.Fatalf("open at %d: helper used %v, want %v", openAt, got, want)
+		}
+		if calls.Load() == 0 {
+			t.Fatalf("open at %d: gate never called", openAt)
+		}
+	}
+	checkNoLeak(t, before)
+}
+
+// TestCrewGate checks that a crew starts no helper while its gate is
+// closed, and that the stage gate makes the parallel stages run their
+// sequential versions (no helper asked for).
+func TestCrewGate(t *testing.T) {
+	before := runtime.NumGoroutine()
+	defer workers.SetLimitForTest(workers.SetLimitForTest(8))
+	var open atomic.Bool
+	c := crew{gate: open.Load}
+	drain := func(_ int, claim func() (int, bool)) {
+		for _, ok := claim(); ok; _, ok = claim() {
+		}
+	}
+	c.run(100, 7, drain)
+	if len(c.tasks) != 0 {
+		t.Fatalf("%d helpers started with the gate closed", len(c.tasks))
+	}
+	open.Store(true)
+	c.run(100, 7, drain)
+	if len(c.tasks) != 7 {
+		t.Fatalf("%d helpers started with the gate open, want 7", len(c.tasks))
+	}
+	c.stop()
+
+	p := params{parallel: true, stageGate: open.Load}
+	for _, o := range []bool{true, false} {
+		open.Store(o)
+		want := map[bool]int{true: intraHelpers, false: 0}[o]
+		if got := p.stageHelpers(minParallelPixels); got != want {
+			t.Errorf("gate open %v: stageHelpers = %d, want %d", o, got, want)
+		}
+		if got := p.remapHelpers(); got != want {
+			t.Errorf("gate open %v: remapHelpers = %d, want %d", o, got, want)
+		}
+	}
+	checkNoLeak(t, before)
+}
+
+// TestAlphaEncoderGates checks that the gates of an AlphaEncoder hold back
+// its helpers and leave the streams unchanged, whether they stay closed or
+// open and close at random (the configurations of the brute-force level,
+// method 6 at quality 100, then start their second goroutine late).
+func TestAlphaEncoderGates(t *testing.T) {
+	before := runtime.NumGoroutine()
+	defer forceParallel()()
+	defer workers.SetLimitForTest(workers.SetLimitForTest(8))
+	rng := rand.New(rand.NewSource(6))
+	const w, h = 97, 61
+	plane := make([]byte, w*h)
+	for i := range plane {
+		plane[i] = uint8(i%w*3) ^ uint8(rng.Intn(4))
+	}
+	for _, c := range []struct {
+		method  int
+		quality float32
+	}{{2, 100}, {4, 100}, {6, 100}} {
+		want, err := EncodeAlpha(plane, w, h, w, c.method, c.quality)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int64
+		closed := func() bool { calls.Add(1); return false }
+		var n atomic.Uint64
+		random := func() bool { return n.Add(1)*0x9e3779b97f4a7c15>>63 == 1 }
+		for _, g := range []struct {
+			name        string
+			pair, stage func() bool
+			wantHelpers bool
+		}{
+			{"closed", closed, closed, false},
+			{"random", random, random, true},
+		} {
+			a := AlphaEncoder{ThreadLevel: true, PairGate: g.pair, StageGate: g.stage, sc: new(scratch)}
+			got, err := a.Encode(plane, w, h, w, c.method, c.quality)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("m%d %s gates: output differs", c.method, g.name)
+			}
+			if started := len(a.sc.crew.start) > 0; started && !g.wantHelpers {
+				t.Errorf("m%d %s gates: crew helpers started", c.method, g.name)
+			}
+			a.Release()
+		}
+		if calls.Load() == 0 {
+			t.Errorf("m%d: the closed gates were never consulted", c.method)
+		}
+	}
+	checkNoLeak(t, before)
 }

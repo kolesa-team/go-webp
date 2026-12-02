@@ -337,12 +337,44 @@ Helper goroutines are opt-in, per call:
     0-1; about 0.1 MP at methods 3-6 in the pure Go build), taking at
     most `GOMAXPROCS` / (lossy encodes in progress) goroutines; and the
     compressed alpha plane of a transparent picture (64K pixels or more)
-    is coded while the VP8 frame is;
+    is coded while the VP8 frame is, two of its candidate filters at a
+    time up to 8 MP (the default `AlphaFiltering` 1 tries the estimated
+    filter and none at methods 4-6, and at methods 0-3 for planes of more
+    than 192 values, but only none when the estimate is none, as for
+    planes of 16 values or fewer and smooth ones such as gentle
+    gradients; 2 tries all four);
   - lossless and compressed alpha (256K pixels or more): the hash-chain
     match search, the predictor search (methods 0-4) and the histogram
     remap are split among helpers, which are released at the end of each
-    of these phases; level 9 codes at most two candidate configurations at
-    a time (one at a time above 8 MP).
+    of these phases; level 9 and the alpha plane at method 6 (lossy)
+    code at most two candidate configurations at a time (one at a time
+    above 8 MP), and the alpha plane's filters are then coded one at a
+    time.
+
+The coding passes of the VP8 frame take their helpers when they start,
+so until the frame is coded the alpha plane's own helpers (its second
+filter or configuration in flight, the helpers of its lossless stages)
+take only the slots that the passes will not need. The second filter or
+configuration may also take one they need if that leaves them 4 or more
+(beyond which the frame gains little from one more); otherwise it starts
+once the frame is coded. On 2 to 7 processors, where the frame and the
+alpha plane compete for the slots, an encode whose VP8 frame takes
+longer than its alpha plane is therefore not slowed down by the alpha
+plane's helpers, and one bound by its alpha plane gains less. At method
+4 with `GOMAXPROCS` 3, a 960x1280 photo with a 400x400 transparent patch
+took 31 ms, as with its alpha plane on one goroutine (47 ms when the
+alpha plane took a slot from the frame), and the 3000x2000 logo 137 ms
+instead of 156 ms (98 ms when taking it); with 8 or more, 23-24 ms
+instead of 28 ms and 80-85 ms instead of 155 ms.
+
+Coding two candidates at a time holds two lossless working sets (each
+with the 4 bytes per pixel of the parallel match search): with
+`ThreadLevel`, one lossy+alpha encode (q75) of the 3000x2000 logo per
+process peaked at about 240 MB resident instead of 120 MB on one
+goroutine at method 4, and at about 310 MB instead of 170 MB at method 6.
+`LowMemory` turns this off: with it the lossless encoder and the alpha
+plane ignore `ThreadLevel` (the alpha plane is still coded alongside the
+VP8 frame, on one goroutine).
 
 All helpers of the process come from one budget of `GOMAXPROCS-1`
 goroutines (re-read on every call), shared by all concurrent `Decode` and
@@ -604,15 +636,17 @@ Other differences worth knowing:
   until `Encode` returns.
 - `Options.ShowCompressed` and `Options.UseDeltaPalette` are accepted and have
   no effect. `Options.LowMemory` does not reduce the lossy encoder's memory
-  use; as in libwebp it re-enables `Options.Partitions` (more than one token
-  partition) at `Method` >= 3, where libwebp and v2 otherwise write a single
-  partition. It lowers the lossless encoder's peak where the encoder would
-  hold more than one candidate at a time: levels 8 and 9 skip their trial
-  without color cache (the encode of a 3 MP photo peaks at 62 instead of
-  135 MB of heap at level 8, 100 instead of 201 at level 9, and takes 20%
-  less time), pictures of at most 16 colors skip the box parse, and
-  `ThreadLevel` is ignored (a 12 MP photo at level 6 peaks at 203 instead
-  of 258 MB, and its encode takes twice as long). At levels 0 to 7 without
+  use on one goroutine; as in libwebp it re-enables `Options.Partitions`
+  (more than one token partition) at `Method` >= 3, where libwebp and v2
+  otherwise write a single partition. With `ThreadLevel` it keeps the
+  alpha plane on one goroutine (see [Threads](#threads)). It lowers the
+  lossless encoder's peak where the encoder would hold more than one
+  candidate at a time: levels 8 and 9 skip their trial without color
+  cache (the encode of a 3 MP photo peaks at 62 instead of 135 MB of heap
+  at level 8, 100 instead of 201 at level 9, and takes 20% less time),
+  pictures of at most 16 colors skip the box parse, and `ThreadLevel` is
+  ignored (a 12 MP photo at level 6 peaks at 203 instead of 258 MB, and
+  its encode takes twice as long). At levels 0 to 7 without
   `ThreadLevel`, the peak of a picture of more than 16 colors stays the
   same; LowMemory also limits LZ77 matches to the last 65536 pixels, which
   can make the output larger.

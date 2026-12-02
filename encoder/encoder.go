@@ -375,12 +375,13 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 			// Like libwebp's alpha worker (thread_level > 0), code the
 			// alpha plane concurrently with the VP8 frame when a helper
 			// goroutine is available.
-			at = startAlpha(src, c, interrupt)
+			at = startAlpha(src, c, interrupt, vp8enc.WavefrontHelpers(e.bounds.Dx(), e.bounds.Dy(), &cfg))
 		}
 		if at != nil {
 			// Joins the helper on every return path, panics included.
 			defer at.cancel()
-		} else if alph, err = alphaEncode(src, c, interrupt); err != nil {
+			cfg.PassHelpers = &at.passHelpers
+		} else if alph, err = alphaEncode(src, c, interrupt, alphaGates{}); err != nil {
 			return nil, err
 		}
 	}
@@ -393,6 +394,10 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 		pic.Release()
 	}
 	if at != nil {
+		if err == nil {
+			// The frame's slots are free for the alpha plane.
+			at.frameDone()
+		}
 		// The sequential order codes the alpha plane first, so its errors
 		// take precedence, except an interruption caused by the failure of
 		// the VP8 frame.

@@ -151,16 +151,23 @@ type Config struct {
 	//     large enough to pay for it (about 0.3 MP at methods 3-6, several
 	//     MP at methods 0-2), and the compressed alpha plane of a
 	//     transparent picture (64K pixels or more) is coded while the VP8
-	//     frame is;
+	//     frame is, two of its candidate filters at a time (up to 8 MP; at
+	//     method 6 with AlphaQuality 100 its lossless encode codes two
+	//     configurations at a time instead); until the frame is coded,
+	//     the alpha plane's own helpers leave the frame the slots its
+	//     coding passes need (all but at most one when they need more
+	//     than 4), so that the frame is not slowed down on small budgets;
 	//   - lossless and compressed alpha (256K pixels or more): the
 	//     hash-chain match search, the predictor search (methods 0-4) and
 	//     the histogram remap are split among helpers, and level 9 codes at
 	//     most two candidate configurations at a time (one above 8 MP).
 	// When no helper slot is free the calling goroutine does the work. The
 	// output is byte-identical with or without ThreadLevel and for any
-	// budget. ThreadLevel lowers latency at some extra CPU cost; servers
-	// that already encode concurrently may prefer to leave it off.
-	// Lossless coding ignores it with LowMemory.
+	// budget. ThreadLevel lowers latency at some extra CPU cost, and at
+	// the cost of a second working set where two candidates are coded at a
+	// time; servers that already encode concurrently may prefer to leave
+	// it off. With LowMemory, the lossless encoder and the alpha plane
+	// ignore ThreadLevel.
 	ThreadLevel bool
 	// LowMemory lowers the peak memory of lossless coding where the
 	// encoder would hold more than one candidate at a time, at some cost
@@ -178,7 +185,8 @@ type Config struct {
 	// than 16 colors stays the same. LowMemory also limits LZ77 matches to
 	// the last 65536 pixels, which saves no memory and can make the output
 	// larger. For lossy coding it only re-enables Partitions at
-	// Method >= 3, as libwebp's low_memory does.
+	// Method >= 3, as libwebp's low_memory does, and, with ThreadLevel,
+	// keeps the alpha plane on one goroutine.
 	LowMemory bool
 	// NearLossless in [0, 100] enables near-lossless preprocessing (100 = off).
 	NearLossless int

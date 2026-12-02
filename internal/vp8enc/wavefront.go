@@ -148,17 +148,40 @@ func (e *encoder) wavefrontWorkers() int {
 	if !e.cfg.ThreadLevel {
 		return 1
 	}
+	return wavefrontWorkersFor(e.mbW, e.mbH, e.method, int(activeEncodes.Load()))
+}
+
+// wavefrontWorkersFor is wavefrontWorkers for a picture of mbW x mbH
+// macroblocks coded at method (0..6) with ThreadLevel, while active
+// encodes are in progress.
+func wavefrontWorkersFor(mbW, mbH, method, active int) int {
 	if forceWavefront {
-		return max(1, min(maxWavefrontWorkers, e.mbH, e.mbW/2))
+		return max(1, min(maxWavefrontWorkers, mbH, mbW/2))
 	}
 	// int64: the estimate of a 16383x16383 picture overflows 32 bits.
-	cost := wavefrontMBCost[e.method]
-	work := int64(e.mbW) * int64(e.mbH) * cost
-	if work < minWavefrontWork || int64(e.mbW)*cost < minWavefrontRowWork {
+	cost := wavefrontMBCost[method]
+	work := int64(mbW) * int64(mbH) * cost
+	if work < minWavefrontWork || int64(mbW)*cost < minWavefrontRowWork {
 		return 1
 	}
-	nw := min(maxWavefrontWorkers, e.mbH, e.mbW/minWavefrontGap, int(min(work/wavefrontWorkPerWorker, maxWavefrontWorkers)))
-	return max(1, min(nw, runtime.GOMAXPROCS(0)/max(1, int(activeEncodes.Load()))))
+	nw := min(maxWavefrontWorkers, mbH, mbW/minWavefrontGap, int(min(work/wavefrontWorkPerWorker, maxWavefrontWorkers)))
+	return max(1, min(nw, runtime.GOMAXPROCS(0)/max(1, active)))
+}
+
+// WavefrontHelpers returns the number of helper goroutines the coding
+// passes of Encode take at most for a width x height picture with cfg, if
+// the budget has them free when each pass starts: 0 without ThreadLevel or
+// when the passes are coded on one goroutine. It counts the encode about
+// to start among those in progress. A lossy encode with alpha leaves that
+// many slots of the budget to its VP8 frame while its alpha plane is coded
+// alongside (the passes take their helpers once per pass, so a slot taken
+// just before a pass starts is lost to it for the whole pass).
+func WavefrontHelpers(width, height int, cfg *Config) int {
+	if !cfg.ThreadLevel || width < 1 || height < 1 {
+		return 0
+	}
+	method := min(max(cfg.Method, 0), 6)
+	return wavefrontWorkersFor((width+15)>>4, (height+15)>>4, method, int(activeEncodes.Load())+1) - 1
 }
 
 // wfWorker is one goroutine of a wavefront pass.
@@ -263,6 +286,9 @@ func (e *encoder) codePassWavefront(nw int, isLastPass bool, maxCount int) (size
 		its[n], tasks[n] = sit, t
 		n++
 	}
+	if e.cfg.PassHelpers != nil {
+		e.cfg.PassHelpers.Add(int32(n))
+	}
 	joined, interrupted, tooMany := false, false, false
 	join := func() {
 		// Wait for every helper before recycling anything, then re-raise
@@ -271,6 +297,9 @@ func (e *encoder) codePassWavefront(nw int, isLastPass bool, maxCount int) (size
 			<-t.Done()
 		}
 		joined = true
+		if e.cfg.PassHelpers != nil {
+			e.cfg.PassHelpers.Add(-int32(n))
+		}
 		// Read only now: a helper may still poll Interrupt for the last
 		// rows after the calling goroutine ran out of rows, and commit
 		// them.
