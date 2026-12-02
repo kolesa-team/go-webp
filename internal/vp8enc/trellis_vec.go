@@ -26,10 +26,11 @@ package vp8enc
 import "math"
 
 // The driver of the vector trellis quantization (method 6), shared by the
-// AVX-512 kernel (trellis_amd64.s) and the NEON one (trellis_arm64.s):
-// both run trellisQuantizeBlock on up to 16 blocks side by side, one block
-// per lane, through trellisKernel, and both need trellisKernelOn and their
-// own trellisScratch.
+// AVX-512 and AVX2 kernels (trellis_amd64.s, trellis_avx2_amd64.s) and the
+// NEON one (trellis_arm64.s): each runs trellisQuantizeBlock on up to 16
+// blocks per call, 16, 8 or 4 of them side by side (one block per lane),
+// through trellisKernel, and each needs trellisKernelOn and its own part
+// of trellisScratch.
 
 // trellisArgs are the parameters of the trellis kernel: the blocks, which
 // share the coefficient type, quantizer, lambda and probabilities of
@@ -48,13 +49,16 @@ type trellisArgs struct {
 	out    [16]*[16]int16 // their levels (zigzag order)
 	ctx    [16]uint8      // the context of each block, 0..2
 	info   [16]uint16     // returned: the trellisQuantizeBlock summary of each block
+
+	ytab *trellisTablesY // the cost tables of trellisModesAVX2 for the coefficient type (nil on arm64)
 }
 
 // trellisSetup fills the parameters of a that its blocks of type ctype
-// share. It reports false (the blocks take trellisQuantizeBlock) when
-// there is no trellis kernel at the current level or when the kernel would
-// not be exact: matrices outside trellisVecOK and lambdas >= 2^31 (the
-// 64-bit products of the kernels take 32-bit factors).
+// (typeI4AC or typeI16AC) share. It reports false (the blocks take
+// trellisQuantizeBlock) when there is no trellis kernel at the current
+// level or when the kernel would not be exact: matrices outside
+// trellisVecOK and lambdas >= 2^31 (the 64-bit products of the kernels
+// take 32-bit factors).
 func (it *iterator) trellisSetup(a *trellisArgs, ctype int, mtx *matrix, lambda int) bool {
 	if !trellisKernelOn() || !mtx.trellisOK || lambda < 0 || lambda > math.MaxInt32 {
 		return false
@@ -65,6 +69,7 @@ func (it *iterator) trellisSetup(a *trellisArgs, ctype int, mtx *matrix, lambda 
 		first = 1
 	}
 	a.costs, a.probas, a.mtx = &p.levelCost[ctype], &p.coeffs[ctype], mtx
+	a.ytab = p.trellis.of(ctype)
 	a.lambda, a.first, a.tq = int64(lambda), int64(first), int64(mtx.trellisTQ)
 	for ctx := 0; ctx < numCtx; ctx++ {
 		p0 := p.coeffs[ctype][encBands[first]][ctx][0]

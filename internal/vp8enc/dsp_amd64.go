@@ -51,16 +51,17 @@ var x86MaxLevel = func() cpuinfo.Level {
 // the SSE4.1 kernels, and from cpuinfo.AVX2 the AVX2 kernels where there is
 // one. Tests lower it to run every level against the Go reference.
 //
-// The only AVX-512 kernel is the trellis quantization of up to 16 blocks
-// side by side (trellis_amd64.s: the 10 intra4 candidates of a sub-block,
-// a diagonal of the 4 intra16 candidates; method 6); the other kernels run
-// their AVX2 versions on AVX-512 machines. The best other candidate,
-// quantizeBlocks two blocks per register with VPERMW for the zigzag order
-// and a mask register for the non-zero summary, was 8-12% faster than the
-// AVX2 kernel but only 0.4% faster on a whole method 4 encode, both on an
-// AMD EPYC 8024P (Zen 4) and an EPYC 4345P (Zen 5, full-width 512-bit
-// units), and the other kernels are bound by their loads, not by the
-// vector width.
+// The trellis quantization of method 6 runs up to 16 blocks side by side
+// (the 10 intra4 candidates of a sub-block, a diagonal of the 4 intra16
+// candidates): 16 per register at the AVX512 level (trellis_amd64.s), 8
+// at the AVX2 level (trellis_avx2_amd64.s). It is the only AVX-512
+// kernel; the other kernels run their AVX2 versions on AVX-512 machines.
+// The best other candidate, quantizeBlocks two blocks per register with
+// VPERMW for the zigzag order and a mask register for the non-zero
+// summary, was 8-12% faster than the AVX2 kernel but only 0.4% faster on
+// a whole method 4 encode, both on an AMD EPYC 8024P (Zen 4) and an EPYC
+// 4345P (Zen 5, full-width 512-bit units), and the other kernels are
+// bound by their loads, not by the vector width.
 var x86Level = x86MaxLevel
 
 // vecKernels tells the mode search to call the batched entry points (one

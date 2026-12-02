@@ -26,6 +26,7 @@ package vp8enc
 import (
 	"math"
 	"math/rand"
+	"os"
 	"testing"
 	"unsafe"
 )
@@ -40,21 +41,33 @@ func newGuardSlot(tb testing.TB, size, maxSkew int) guardSlot {
 	return guardSlot{guarded(tb, size, 0, true), guarded(tb, size+maxSkew, 0, false)}
 }
 
-// TestTrellisKernelGuardPages runs the trellis kernel with everything it
+// TestTrellisKernelGuardPages runs each trellis kernel with everything it
 // follows a pointer to next to an inaccessible page: the block and the
 // levels of every lane, the cost and probability tables of the
-// coefficient type, the matrix, the arguments and the scratch area. Each
-// either ends exactly at a guard page or starts right after one, skewed
-// by a random multiple of its alignment, so a load past the end of a
-// table (a gather or a memory lookup whose clamp is off by one, the
-// 64-byte VPERMI2W loads of the AVX-512 kernel or the 32-byte loads of
-// the NEON kernel from the context tables) or a block faults instead of
-// reading the memory next to it. The results are compared with trellisQuantizeBlock. The kernel's
-// global tables (levelFixedCosts, kZigzag, encBands, entropyCost) stay
-// where the linker put them; TestTrellisModesLevels checks their clamps.
+// coefficient type, the tables of trellisModesAVX2 (amd64), the matrix,
+// the arguments and the part of the scratch area the kernel uses (the rest
+// of trellisScratch lies in the guard pages). Each either ends exactly at
+// a guard page or starts right after one, skewed by a random multiple of
+// its alignment, so a load past the end of a table (a gather or a memory
+// lookup whose clamp is off by one, the 64-byte VPERMI2W loads of the
+// AVX-512 kernel or the 32-byte loads of the NEON kernel from the context
+// tables) or a block faults instead of reading the memory next to it. The
+// results are compared with trellisQuantizeBlock. The kernels' global
+// tables (levelFixedCosts, kZigzag, encBands, entropyCost, trellisConstY)
+// stay where the linker put them; TestTrellisModesLevels checks their
+// clamps.
 func TestTrellisKernelGuardPages(t *testing.T) {
-	defer restoreTrellisSetting()
-	useTrellisKernel(t)
+	forEachTrellisKernel(t, testTrellisKernelGuardPages)
+}
+
+func testTrellisKernelGuardPages(t *testing.T, k trellisKernelAt) {
+	// The fields of trellisScratch around the kernel's part must fit in
+	// the guard page on either side of its slot.
+	ps := uintptr(os.Getpagesize())
+	if k.off > ps || unsafe.Sizeof(trellisScratch{})-k.off-k.size > ps {
+		t.Fatalf("scratch part [%d, +%d) of %d bytes: the rest does not fit in a %d-byte page",
+			k.off, k.size, unsafe.Sizeof(trellisScratch{}), ps)
+	}
 	rng := rand.New(rand.NewSource(23))
 	e := new(encoder)
 	var it iterator
@@ -68,9 +81,15 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 	}
 	costSlot := newGuardSlot(t, int(unsafe.Sizeof([numBands][numCtx]levelCostTable{})), maxSkew)
 	probaSlot := newGuardSlot(t, int(unsafe.Sizeof([numBands][numCtx][numProbas]uint8{})), maxSkew)
+	// The tables of trellisModesAVX2, empty on arm64.
+	hasYTab := unsafe.Sizeof(trellisTablesY{}) != 0
+	var ytabSlot guardSlot
+	if hasYTab {
+		ytabSlot = newGuardSlot(t, int(unsafe.Sizeof(trellisTablesY{})), maxSkew)
+	}
 	mtxSlot := newGuardSlot(t, int(unsafe.Sizeof(matrix{})), maxSkew)
 	argSlot := newGuardSlot(t, int(unsafe.Sizeof(trellisArgs{})), maxSkew)
-	scratchSlot := newGuardSlot(t, int(unsafe.Sizeof(trellisScratch{})), maxSkew)
+	scratchSlot := newGuardSlot(t, int(k.size), maxSkew)
 	// place picks the end of the slot or its start, skewed by a random
 	// multiple of align half of the time.
 	place := func(s guardSlot, align int) unsafe.Pointer {
@@ -97,6 +116,11 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 		*costs = e.proba.levelCost[ctype]
 		probas := (*[numBands][numCtx][numProbas]uint8)(place(probaSlot, 1))
 		*probas = e.proba.coeffs[ctype]
+		var ytab *trellisTablesY
+		if hasYTab {
+			ytab = (*trellisTablesY)(place(ytabSlot, 4))
+			*ytab = *e.proba.trellis.of(ctype)
+		}
 		mtx := (*matrix)(place(mtxSlot, 4))
 		*mtx = matrix{}
 		q := rng.Intn(128)
@@ -107,7 +131,7 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 		if !it.trellisSetup(&args, ctype, mtx, lambda) {
 			t.Fatalf("q %d lambda %d: no kernel", q, lambda)
 		}
-		args.costs, args.probas = costs, probas
+		args.costs, args.probas, args.ytab = costs, probas, ytab
 		lanes := 1 + rng.Intn(16)
 		if rng.Intn(4) == 0 {
 			lanes = []int{1, 10, 15, 16}[rng.Intn(4)]
@@ -132,7 +156,7 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 		}
 		a := (*trellisArgs)(place(argSlot, 8))
 		*a = args
-		w := (*trellisScratch)(place(scratchSlot, 8))
+		w := (*trellisScratch)(unsafe.Add(place(scratchSlot, 8), -int(k.off)))
 
 		var nzRef uint32
 		var infoRef [16]uint16
@@ -142,7 +166,7 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 				nzRef |= 1 << uint(m)
 			}
 		}
-		nz := trellisKernel(a, w)
+		nz := k.run(a, w)
 		if nz != nzRef {
 			t.Fatalf("iter %d (type %d, %d lanes, q %d, lambda %d): nz %#x, want %#x", iter, ctype, lanes, q, lambda, nz, nzRef)
 		}

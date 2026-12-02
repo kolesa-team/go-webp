@@ -23,15 +23,7 @@
 
 package vp8enc
 
-import "testing"
-
-// trellisSetting is a kernel setting for the trellis tests: name, how to
-// select it, and whether the trellis kernel runs with it.
-type trellisSetting struct {
-	name   string
-	set    func()
-	kernel bool
-}
+import "unsafe"
 
 // trellisSettings returns the NEON kernels (with trellisModesNEON) and the
 // Go reference.
@@ -45,5 +37,8 @@ func trellisSettings() []trellisSetting {
 // restoreTrellisSetting selects the NEON kernels again.
 func restoreTrellisSetting() { neonEnabled = true }
 
-// useTrellisKernel selects the NEON kernels.
-func useTrellisKernel(tb testing.TB) { neonEnabled = true }
+// trellisKernels returns trellisModesNEON, which uses all of
+// trellisScratch.
+func trellisKernels() []trellisKernelAt {
+	return []trellisKernelAt{{"neon", func() { neonEnabled = true }, trellisModesNEON, 0, unsafe.Sizeof(trellisScratch{})}}
+}

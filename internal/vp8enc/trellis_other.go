@@ -23,15 +23,19 @@
 
 package vp8enc
 
-// trellisScratch, i16Batch and trellisMatrix are the data of the vector
-// trellis, which this build does not have.
+// trellisScratch, i16Batch, trellisMatrix and trellisCostTables are the
+// workspaces and tables of the vector trellis, which this build does not
+// have.
 type (
-	trellisScratch struct{}
-	i16Batch       struct{}
-	trellisMatrix  struct{}
+	trellisScratch    struct{}
+	i16Batch          struct{}
+	trellisMatrix     struct{}
+	trellisCostTables struct{}
 )
 
 func (*trellisMatrix) prepare(*matrix) {}
+
+func (p *encProba) updateTrellisTables() {}
 
 // trellisModes reports that there is no vector trellis: the 10 intra4
 // candidates take trellisQuantizeBlock one by one.

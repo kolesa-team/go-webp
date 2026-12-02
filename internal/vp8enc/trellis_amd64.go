@@ -25,7 +25,7 @@ package vp8enc
 
 import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 
-// trellisMatrix is empty: trellisModesAVX512 reads the matrix itself.
+// trellisMatrix is empty: the amd64 kernels read the matrix themselves.
 type trellisMatrix struct{}
 
 func (*trellisMatrix) prepare(*matrix) {}
@@ -42,7 +42,8 @@ type trellisPos struct {
 	_  [5]uint16
 }
 
-// trellisScratch is the workspace of trellisModesAVX512.
+// trellisScratch is the workspace of the trellis kernels: the fields below
+// are trellisModesAVX512's, y is trellisModesAVX2's.
 type trellisScratch struct {
 	pos     [16]trellisPos
 	stage   [16][16]int16 // the blocks, then their levels
@@ -53,6 +54,7 @@ type trellisScratch struct {
 	first   int64
 	lanes   int64
 	kvalid  int64 // the lanes in use, dword order
+	y       trellisScratchY
 }
 
 // trellisW256 is rdDistoMult*kWeightTrellis, the factors of the distortion
@@ -72,8 +74,16 @@ var trellisW256 = func() (t [16]int64) {
 //go:noescape
 func trellisModesAVX512(a *trellisArgs, w *trellisScratch) uint32
 
-// trellisKernelOn tells whether trellisKernel may run: at the AVX512 level.
-func trellisKernelOn() bool { return x86Level >= cpuinfo.AVX512 }
+// trellisKernelOn tells whether trellisKernel may run: from the AVX2
+// level on.
+func trellisKernelOn() bool { return x86Level >= cpuinfo.AVX2 }
 
-// trellisKernel is trellisModesAVX512.
-func trellisKernel(a *trellisArgs, w *trellisScratch) uint32 { return trellisModesAVX512(a, w) }
+// trellisKernel runs the trellis kernel of the level: trellisModesAVX512
+// at the AVX512 level, trellisModesAVX2 (on its part of w) at the AVX2
+// level.
+func trellisKernel(a *trellisArgs, w *trellisScratch) uint32 {
+	if x86Level >= cpuinfo.AVX512 {
+		return trellisModesAVX512(a, w)
+	}
+	return trellisModesAVX2(a, &w.y)
+}

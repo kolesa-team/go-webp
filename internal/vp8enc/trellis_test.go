@@ -152,8 +152,9 @@ func TestTrellisModesExact(t *testing.T) {
 
 // TestTrellisModesLevels sweeps the coefficient magnitudes around the
 // limits of the kernels (the largest level of their register lookups: 14
-// on arm64, 30 on amd64; levels 66..68, the clamp of the cost tables;
-// 2046..2048, of the fixed costs; the int16 extremes) at each position.
+// on arm64, 4 at the AVX2 level and 30 at the AVX512 level on amd64;
+// levels 66..68, the clamp of the cost tables; 2046..2048, of the fixed
+// costs; the int16 extremes) at each position.
 func TestTrellisModesLevels(t *testing.T) {
 	forEachLevel(t, func(t *testing.T) {
 		rng := rand.New(rand.NewSource(6))
@@ -168,7 +169,7 @@ func TestTrellisModesLevels(t *testing.T) {
 			dqm.lambdaTrellisI4 = max((7*int(dqm.y1.q[1])*int(dqm.y1.q[1]))>>3, 1)
 			qs := int(dqm.y1.q[1])
 			var mags []int
-			for _, l := range []int{0, 1, 2, 3, 13, 14, 15, 16, 29, 30, 31, 32, 65, 66, 67, 68, 69, 2045, 2046, 2047, 2048, 2049} {
+			for _, l := range []int{0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 29, 30, 31, 32, 65, 66, 67, 68, 69, 2045, 2046, 2047, 2048, 2049} {
 				for d := -qs; d <= qs; d += max(qs/3, 1) {
 					mags = append(mags, l*qs+d)
 				}

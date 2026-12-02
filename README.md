@@ -526,8 +526,8 @@ cgo):
 - scaling (`Scale`): libwebp's rescaler and the alpha premultiplication;
 - lossy encoding: forward and inverse DCT, quantization, distortion
   metrics, intra prediction and the analysis histogram, the trellis
-  quantization of method 6 (NEON on arm64, AVX-512 on amd64), and on
-  amd64 also the residual cost estimate of the mode decision;
+  quantization of method 6 (NEON on arm64, AVX2 and AVX-512 on amd64),
+  and on amd64 also the residual cost estimate of the mode decision;
 - lossless encoding: predictor residuals, subtract-green, the entropy
   estimates, the hash-chain match search, the RLE, LZ77 and colour cache
   passes, the histograms and the entropy-coded writer, and on amd64 also
@@ -540,9 +540,9 @@ system saves the vector registers):
 
 | Level | CPUs | What runs at this level |
 |---|---|---|
-| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has only an AVX-512 version: below that level method 6 runs it as Go code |
-| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels |
-| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6); the lossless decoder's palette lookups, with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later); every other kernel runs its AVX2 version, as a wider one is kept only if it makes a whole encode or decode at least 5% faster |
+| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has no SSE4.1 version: at this level method 6 runs it as Go code |
+| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels; the trellis quantization of method 6, 8 blocks at a time |
+| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6), 16 blocks at a time; the lossless decoder's palette lookups, with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later); every other kernel runs its AVX2 version, as a wider one is kept only if it makes a whole encode or decode at least 5% faster |
 
 CPUs without SSE4.1 (or, for the lossy encoder, POPCNT) run the pure Go
 code.

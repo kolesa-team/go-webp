@@ -29,6 +29,39 @@ import (
 	"testing"
 )
 
+// trellisSetting is a kernel setting for the trellis tests: name, how to
+// select it, and whether the trellis kernel runs with it.
+type trellisSetting struct {
+	name   string
+	set    func()
+	kernel bool
+}
+
+// trellisKernelAt is a trellis kernel: its name, how to select it (the
+// setting at which trellisSetup accepts blocks), how to run it, and the
+// part of trellisScratch it uses: size bytes from offset off.
+type trellisKernelAt struct {
+	name      string
+	set       func()
+	run       func(a *trellisArgs, w *trellisScratch) uint32
+	off, size uintptr
+}
+
+// forEachTrellisKernel runs f as a subtest per trellis kernel of the
+// machine (trellisKernels), with the kernel selected.
+func forEachTrellisKernel(t *testing.T, f func(t *testing.T, k trellisKernelAt)) {
+	t.Helper()
+	ks := trellisKernels()
+	if len(ks) == 0 {
+		t.Skip("no trellis kernel")
+	}
+	defer restoreTrellisSetting()
+	for _, k := range ks {
+		k.set()
+		t.Run(k.name, func(t *testing.T) { f(t, k) })
+	}
+}
+
 // TestTrellisModesDispatch checks when the trellis kernel runs: at the
 // kernel settings that have it (trellisSettings) with the encoder's
 // quantizers and lambdas, not with matrices or lambdas outside its exact
@@ -78,13 +111,17 @@ func TestTrellisModesDispatch(t *testing.T) {
 	}
 }
 
-// TestTrellisKernelLanes runs the trellis kernel directly on 1 to 16
+// TestTrellisKernelLanes runs each trellis kernel directly on 1 to 16
 // blocks of both coefficient types (first position 0 and 1), each with its
 // own context, and compares every block with trellisQuantizeBlock; the
-// DC position of typeI16AC blocks must be left alone in both arrays.
+// DC position of typeI16AC blocks must be left alone in both arrays. Some
+// sets have only small levels (the register lookups of trellisModesAVX2
+// at every position), others mix them with large ones.
 func TestTrellisKernelLanes(t *testing.T) {
-	defer restoreTrellisSetting()
-	useTrellisKernel(t)
+	forEachTrellisKernel(t, testTrellisKernelLanes)
+}
+
+func testTrellisKernelLanes(t *testing.T, k trellisKernelAt) {
 	rng := rand.New(rand.NewSource(8))
 	e := new(encoder)
 	var it iterator
@@ -111,8 +148,15 @@ func TestTrellisKernelLanes(t *testing.T) {
 		lanes := 1 + rng.Intn(16)
 		a.lanes = int64(lanes)
 		var ctx, perm [16]int
+		small := rng.Intn(3) == 0
 		for m := 0; m < 16; m++ {
 			fillCoeffs(rng, in[m][:])
+			if small || rng.Intn(4) == 0 { // levels up to 4
+				qs := int(mtx.q[1])
+				for i := range in[m] {
+					in[m][i] = int16(rng.Intn(9*qs+1) - 9*qs/2)
+				}
+			}
 			for i := range out[m] {
 				out[m][i] = int16(rng.Intn(1000))
 			}
@@ -134,7 +178,7 @@ func TestTrellisKernelLanes(t *testing.T) {
 				nzRef |= 1 << uint(m)
 			}
 		}
-		nz := trellisKernel(&a, &w)
+		nz := k.run(&a, &w)
 		if nz != nzRef || in != inRef || out != outRef || !equalPrefix(a.info[:], infoRef[:], lanes) {
 			t.Fatalf("iter %d (type %d, %d lanes, q %d, lambda %d, ctx %v): nz %#x/%#x info %v/%v\nin  %v\nwant %v\nout  %v\nwant %v",
 				iter, ctype, lanes, q, lambda, ctx[:lanes], nz, nzRef, a.info[:lanes], infoRef[:lanes], in, inRef, out, outRef)
@@ -151,7 +195,7 @@ func equalPrefix(a, b []uint16, n int) bool {
 	return true
 }
 
-// TestTrellisKernelMatrixLimits runs the trellis kernel with matrices at
+// TestTrellisKernelMatrixLimits runs each trellis kernel with matrices at
 // the edges of trellisVecOK, which the encoder's own quantizers (q <= 440,
 // sharpen <= 12) never reach: q from 2 to 30000 at each
 // position with iq = 2^17/q, sharpen up to 13000, coefficients at the
@@ -160,8 +204,10 @@ func equalPrefix(a, b []uint16, n int) bool {
 // there, and the levels above 14 take the memory lookups of the NEON
 // kernel.
 func TestTrellisKernelMatrixLimits(t *testing.T) {
-	defer restoreTrellisSetting()
-	useTrellisKernel(t)
+	forEachTrellisKernel(t, testTrellisKernelMatrixLimits)
+}
+
+func testTrellisKernelMatrixLimits(t *testing.T, k trellisKernelAt) {
 	rng := rand.New(rand.NewSource(24))
 	e := new(encoder)
 	var it iterator
@@ -239,7 +285,7 @@ func TestTrellisKernelMatrixLimits(t *testing.T) {
 				nzRef |= 1 << uint(m)
 			}
 		}
-		nz := trellisKernel(&a, &w)
+		nz := k.run(&a, &w)
 		if nz != nzRef || in != inRef || out != outRef || !equalPrefix(a.info[:], infoRef[:], lanes) {
 			for m := 0; m < lanes; m++ {
 				if in[m] != inRef[m] || out[m] != outRef[m] || a.info[m] != infoRef[m] {
@@ -252,7 +298,7 @@ func TestTrellisKernelMatrixLimits(t *testing.T) {
 	}
 }
 
-// FuzzTrellisKernel drives the trellis kernel directly in the shapes of
+// FuzzTrellisKernel drives each trellis kernel directly in the shapes of
 // both callers and beyond: 1 to 16 lanes, both coefficient types (first
 // position 0 or 1), a context per lane, the blocks in any order, the
 // quantizer of any quality index and lambdas up to 2^31-1. Each block is
@@ -262,8 +308,11 @@ func FuzzTrellisKernel(f *testing.F) {
 	f.Add([]byte{0xff, 0x7f, 0, 0x80, 0x01, 0x80}, uint8(16), true, uint32(0x6a5a5a96), uint8(0), uint32(1), int64(2))
 	f.Add([]byte{0x10, 0, 0, 0, 0xf0, 0xff, 0x40, 0x01}, uint8(4), true, uint32(0x24), uint8(127), uint32(math.MaxInt32), int64(3))
 	f.Fuzz(func(t *testing.T, data []byte, lanes uint8, i16 bool, ctxs uint32, q uint8, lambda uint32, seed int64) {
+		ks := trellisKernels()
+		if len(ks) == 0 {
+			t.Skip("no trellis kernel")
+		}
 		defer restoreTrellisSetting()
-		useTrellisKernel(t)
 		rng := rand.New(rand.NewSource(seed))
 		e := new(encoder)
 		var it iterator
@@ -278,6 +327,7 @@ func FuzzTrellisKernel(f *testing.F) {
 			ctype = typeI16AC
 		}
 		lam := int(lambda & math.MaxInt32)
+		ks[0].set()
 		var a trellisArgs
 		if !it.trellisSetup(&a, ctype, &mtx, lam) {
 			t.Fatalf("q %d lambda %d: no kernel", qi, lam)
@@ -300,6 +350,7 @@ func FuzzTrellisKernel(f *testing.F) {
 			ctx[m] = int(ctxs>>(2*m)&3) % 3
 			a.in[m], a.out[m], a.ctx[m] = &in[perm[m]], &out[perm[m]], uint8(ctx[m])
 		}
+		in0, out0 := in, out
 		inRef, outRef := in, out
 		var nzRef uint32
 		var infoRef [16]uint16
@@ -311,10 +362,14 @@ func FuzzTrellisKernel(f *testing.F) {
 			}
 		}
 		var w trellisScratch
-		nz := trellisKernel(&a, &w)
-		if nz != nzRef || in != inRef || out != outRef || !equalPrefix(a.info[:], infoRef[:], n) {
-			t.Fatalf("type %d, %d lanes, q %d, lambda %d, ctx %v: nz %#x/%#x info %v/%v\nin  %v\nwant %v\nout  %v\nwant %v",
-				ctype, n, qi, lam, ctx[:n], nz, nzRef, a.info[:n], infoRef[:n], in, inRef, out, outRef)
+		for _, k := range ks {
+			in, out = in0, out0
+			a.info = [16]uint16{}
+			nz := k.run(&a, &w)
+			if nz != nzRef || in != inRef || out != outRef || !equalPrefix(a.info[:], infoRef[:], n) {
+				t.Fatalf("%s: type %d, %d lanes, q %d, lambda %d, ctx %v: nz %#x/%#x info %v/%v\nin  %v\nwant %v\nout  %v\nwant %v",
+					k.name, ctype, n, qi, lam, ctx[:n], nz, nzRef, a.info[:n], infoRef[:n], in, inRef, out, outRef)
+			}
 		}
 	})
 }

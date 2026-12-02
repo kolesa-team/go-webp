@@ -50,6 +50,18 @@ func (t *trellisMatrix) prepare(m *matrix) {
 	}
 }
 
+// trellisCostTables and trellisTablesY are empty: the tables of
+// trellisModesAVX2 are amd64's, and trellisModesNEON reads the level costs
+// and probabilities of trellisArgs itself.
+type (
+	trellisCostTables struct{}
+	trellisTablesY    struct{}
+)
+
+func (*trellisCostTables) of(int) *trellisTablesY { return nil }
+
+func (p *encProba) updateTrellisTables() {}
+
 // trellisRec is what the forward pass of trellisModesNEON records of one
 // position for the backtracking, one lane per block of the group.
 type trellisRec struct {

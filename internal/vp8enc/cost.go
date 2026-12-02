@@ -74,7 +74,11 @@ type encProba struct {
 	nbSkip       int
 	coeffs       [numTypes][numBands][numCtx][numProbas]uint8
 	stats        [numTypes][numBands][numCtx][numProbas]uint32
-	levelCost    [numTypes][numBands][numCtx]levelCostTable
+	// trellis holds the tables of trellisModesAVX2, derived from levelCost
+	// and coeffs (see calculateLevelCosts); empty in other builds, and not
+	// the last field, so that an empty one takes no room.
+	trellis   trellisCostTables
+	levelCost [numTypes][numBands][numCtx]levelCostTable
 }
 
 func (p *encProba) reset() {
@@ -101,8 +105,18 @@ func variableLevelCost(level int, probas *[numProbas]uint8) int {
 	return cost
 }
 
-// calculateLevelCosts refreshes the level cost tables from the current
-// probabilities.
+// calculateLevelCosts refreshes the level cost tables, and the tables of
+// the vector trellis derived from them, from the current probabilities.
+//
+// trellisModesAVX2 reads the probabilities only through p.trellis, whose
+// end-of-block costs are copied from p.coeffs here, while
+// trellisQuantizeBlock, trellisModesAVX512 and trellisModesNEON read
+// p.coeffs as it is. So p.coeffs must not change between
+// calculateLevelCosts and a trellis call, or the AVX2 level would encode
+// differently from the others: each finalizeTokenProbas that more
+// macroblocks follow is followed by calculateLevelCosts.
+// TestEncodeIdentity, which holds every level to the same hashes, covers
+// the refreshes within a pass, in the wavefront and between passes.
 func (p *encProba) calculateLevelCosts() {
 	if !p.dirty {
 		return
@@ -124,6 +138,7 @@ func (p *encProba) calculateLevelCosts() {
 			}
 		}
 	}
+	p.updateTrellisTables()
 	p.dirty = false
 }
 
