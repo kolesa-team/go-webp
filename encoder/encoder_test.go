@@ -459,8 +459,9 @@ func TestToNRGBAOpaqueRGBACopies(t *testing.T) {
 
 // TestNewEncoderSnapshot checks v1's semantics: NewEncoder takes a snapshot
 // of the source (v1 imported it into a WebPPicture), so changes made to an
-// *image.RGBA, *image.YCbCr or other source between NewEncoder and Encode
-// do not affect the output. An *image.NRGBA is used in place, as in v1.
+// *image.RGBA, *image.YCbCr, *image.NYCbCrA (its alpha samples included)
+// or other source between NewEncoder and Encode do not affect the output.
+// An *image.NRGBA is used in place, as in v1.
 func TestNewEncoderSnapshot(t *testing.T) {
 	const w, h = 48, 40
 	rng := rand.New(rand.NewSource(9))
@@ -483,6 +484,13 @@ func TestNewEncoderSnapshot(t *testing.T) {
 	rng.Read(ycc.Cr)
 	gray := image.NewGray(image.Rect(0, 0, w, h))
 	rng.Read(gray.Pix)
+	nycca := image.NewNYCbCrA(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	rng.Read(nycca.Y)
+	rng.Read(nycca.Cb)
+	rng.Read(nycca.Cr)
+	for i := range nycca.A {
+		nycca.A[i] = [3]byte{0, 0xff, byte(i)}[i/w/8%3] // transparent, opaque and translucent bands
+	}
 
 	sources := []struct {
 		name   string
@@ -493,6 +501,7 @@ func TestNewEncoderSnapshot(t *testing.T) {
 		{"RGBA translucent", translucent, func() { clear(translucent.Pix) }},
 		{"YCbCr", ycc, func() { clear(ycc.Y); clear(ycc.Cb) }},
 		{"Gray", gray, func() { clear(gray.Pix) }},
+		{"NYCbCrA", nycca, func() { clear(nycca.Y); clear(nycca.Cr); clear(nycca.A[:len(nycca.A)/2]) }},
 	}
 	lossy, err := NewLossyEncoderOptions(PresetDefault, 75)
 	if err != nil {
@@ -568,6 +577,8 @@ func snapshotPix(img image.Image) [][]byte {
 		return [][]byte{append([]byte(nil), v.Pix...)}
 	case *image.YCbCr:
 		return [][]byte{append([]byte(nil), v.Y...), append([]byte(nil), v.Cb...), append([]byte(nil), v.Cr...)}
+	case *image.NYCbCrA:
+		return [][]byte{append([]byte(nil), v.Y...), append([]byte(nil), v.Cb...), append([]byte(nil), v.Cr...), append([]byte(nil), v.A...)}
 	}
 	panic("unexpected image type")
 }
@@ -582,6 +593,11 @@ func restorePix(img image.Image, saved [][]byte) {
 		copy(v.Y, saved[0])
 		copy(v.Cb, saved[1])
 		copy(v.Cr, saved[2])
+	case *image.NYCbCrA:
+		copy(v.Y, saved[0])
+		copy(v.Cb, saved[1])
+		copy(v.Cr, saved[2])
+		copy(v.A, saved[3])
 	}
 }
 

@@ -241,7 +241,7 @@ func FromNRGBADithered(img *image.NRGBA, sharpYUV bool, exact bool, dithering fl
 		importRGBA(pix, stride, w, h, hasAlpha, pic, rg)
 	}
 	if hasAlpha && !exact {
-		cleanupTransparentArea(pic, pix[3:], stride)
+		cleanupTransparentArea(pic, pix[3:], stride, 4)
 	}
 	return pic
 }
@@ -362,28 +362,54 @@ func accumulateRGBA(p []byte, rs, w int, withAlpha bool, tmp []int32) {
 // Transparent area cleanup (WebPCleanupTransparentArea on YUV).
 
 // smoothenBlock replaces the luma of transparent pixels by the average of the
-// non-transparent ones. Returns true if the whole block is transparent.
-func smoothenBlock(a []byte, aStride int, yp []byte, yStride, w, h int) bool {
+// non-transparent ones. Returns true if the whole block is transparent. The
+// alpha of pixel (x, y) of the block is a[y*aStride+x*aStep]. The loops
+// have no branch on alpha, which in blocks along the edges of a cutout
+// is 0 or not in no order a branch predictor learns.
+func smoothenBlock(a []byte, aStride, aStep int, yp []byte, yStride, w, h int) bool {
 	sum, count := 0, 0
 	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			if a[y*aStride+4*x] != 0 {
-				count++
-				sum += int(yp[y*yStride+x])
-			}
+		ar, yr := a[y*aStride:], yp[y*yStride:][:w]
+		for x, l := range yr {
+			m := (int(ar[aStep*x]) + 0xff) >> 8 // 1 if the pixel is not transparent, else 0
+			count += m
+			sum += int(l) & -m
 		}
 	}
 	if count > 0 && count < w*h {
 		avg := byte(sum / count)
 		for y := 0; y < h; y++ {
-			for x := 0; x < w; x++ {
-				if a[y*aStride+4*x] == 0 {
-					yp[y*yStride+x] = avg
+			ar, yr := a[y*aStride:], yp[y*yStride:][:w]
+			for x, l := range yr {
+				if ar[aStep*x] == 0 {
+					l = avg
 				}
+				yr[x] = l
 			}
 		}
 	}
 	return count == 0
+}
+
+// smoothenBlock8 is smoothenBlock for an 8x8 block of an alpha plane (one
+// byte per pixel) on 64-bit targets (see wide64). In most blocks either
+// every alpha sample is 0 or none is, and smoothenBlock leaves them as
+// they are: eight 8-byte loads tell them, instead of 64 tests of a sample.
+func smoothenBlock8(a []byte, aStride int, yp []byte, yStride int) bool {
+	const ones, highs = 0x0101010101010101, 0x8080808080808080
+	var set, zero uint64
+	for y := 0; y < 8; y++ {
+		v := binary.LittleEndian.Uint64(a[y*aStride:])
+		set |= v
+		zero |= (v - ones) &^ v & highs // not 0 if a byte of v is 0
+	}
+	if set == 0 {
+		return true
+	}
+	if zero == 0 {
+		return false
+	}
+	return smoothenBlock(a, aStride, 1, yp, yStride, 8, 8)
 }
 
 func flatten(p []byte, v byte, stride, size int) {
@@ -395,9 +421,25 @@ func flatten(p []byte, v byte, stride, size int) {
 	}
 }
 
-// cleanupTransparentArea flattens fully transparent 8x8 blocks. 'a' points
-// to the first alpha sample (4 bytes per pixel, aStride bytes per row).
-func cleanupTransparentArea(pic *Picture, a []byte, aStride int) {
+// CleanupTransparentArea does to p what FromNRGBA does when exact is false
+// and the picture has transparent pixels, for a picture whose alpha is the
+// plane a (one byte per pixel, aStride bytes per row), as libwebp's
+// WebPCleanupTransparentArea does to a YUVA picture: in every 8x8 block
+// of pixels, the luma of the fully transparent pixels becomes the average
+// luma of the others, and the blocks that are fully transparent are
+// flattened (luma and chroma) to the samples of the first one of their
+// run in the row of blocks, which compress better than whatever color
+// they hide. The partial blocks of the right and bottom edges only get
+// their luma averaged.
+func (p *Picture) CleanupTransparentArea(a []byte, aStride int) {
+	cleanupTransparentArea(p, a, aStride, 1)
+}
+
+// cleanupTransparentArea flattens fully transparent 8x8 blocks (see
+// CleanupTransparentArea). The alpha of pixel (x, y) is
+// a[y*aStride+x*aStep]: aStep is 4 for the A bytes of RGBA pixels, 1 for
+// an alpha plane.
+func cleanupTransparentArea(pic *Picture, a []byte, aStride, aStep int) {
 	const size, size2 = 8, 4
 	width, height := pic.Width, pic.Height
 	var values [3]byte
@@ -410,7 +452,13 @@ func cleanupTransparentArea(pic *Picture, a []byte, aStride int) {
 		vp := pic.V[(y>>1)*pic.UVStride:]
 		x := 0
 		for ; x+size <= width; x += size {
-			if smoothenBlock(ap[4*x:], aStride, yp[x:], pic.YStride, size, size) {
+			var transparent bool
+			if aStep == 1 && wide64 {
+				transparent = smoothenBlock8(ap[x:], aStride, yp[x:], pic.YStride)
+			} else {
+				transparent = smoothenBlock(ap[aStep*x:], aStride, aStep, yp[x:], pic.YStride, size, size)
+			}
+			if transparent {
 				if needReset {
 					values[0] = yp[x]
 					values[1] = up[x>>1]
@@ -425,7 +473,7 @@ func cleanupTransparentArea(pic *Picture, a []byte, aStride int) {
 			}
 		}
 		if x < width {
-			smoothenBlock(ap[4*x:], aStride, yp[x:], pic.YStride, width-x, size)
+			smoothenBlock(ap[aStep*x:], aStride, aStep, yp[x:], pic.YStride, width-x, size)
 		}
 	}
 	if y < height {
@@ -434,10 +482,10 @@ func cleanupTransparentArea(pic *Picture, a []byte, aStride int) {
 		yp := pic.Y[y*pic.YStride:]
 		x := 0
 		for ; x+size <= width; x += size {
-			smoothenBlock(ap[4*x:], aStride, yp[x:], pic.YStride, size, sub)
+			smoothenBlock(ap[aStep*x:], aStride, aStep, yp[x:], pic.YStride, size, sub)
 		}
 		if x < width {
-			smoothenBlock(ap[4*x:], aStride, yp[x:], pic.YStride, width-x, sub)
+			smoothenBlock(ap[aStep*x:], aStride, aStep, yp[x:], pic.YStride, width-x, sub)
 		}
 	}
 }
@@ -453,17 +501,35 @@ func cleanupTransparentArea(pic *Picture, a []byte, aStride int) {
 //
 // The returned picture may be pooled: call Release when done with it.
 func FromYCbCr(img *image.YCbCr) *Picture {
-	return fromYCbCr(img, true)
+	return fromYCbCr(img, true, nil, 0)
 }
 
 // SnapshotYCbCr is FromYCbCr with storage that is never pooled: the picture
 // can be kept indefinitely (and encoded several times) without a Release,
 // which is then a no-op.
 func SnapshotYCbCr(img *image.YCbCr) *Picture {
-	return fromYCbCr(img, false)
+	return fromYCbCr(img, false, nil, 0)
 }
 
-func fromYCbCr(img *image.YCbCr, pooled bool) *Picture {
+// FromYCbCrAlpha is FromYCbCr for the Y'CbCr samples of a picture with
+// alpha (an *image.NYCbCrA): a holds the alpha of its pixels, one byte per
+// pixel and aStride bytes per row, from img.Rect.Min. Where a 2x2 block's
+// chroma is averaged from more than one sample (every ratio but 4:2:0, and
+// 4:2:0 at an odd or a negative origin), the samples are weighted by the
+// alpha of the pixels that take them, as libwebp's RGBA import weights
+// the colors of a block's pixels (AccumulateRGBA), whose result FromNRGBA
+// gives: the colors that transparent pixels hide, often a background that
+// was keyed out, then do not tint the visible pixels next to them, and a
+// block whose pixels are all transparent or all opaque keeps the plain
+// average, as in libwebp. A 4:2:0 picture at an even origin that is not
+// negative has one sample per block, which is taken as it is.
+//
+// The returned picture may be pooled: call Release when done with it.
+func FromYCbCrAlpha(img *image.YCbCr, a []byte, aStride int) *Picture {
+	return fromYCbCr(img, true, a, aStride)
+}
+
+func fromYCbCr(img *image.YCbCr, pooled bool, a []byte, aStride int) *Picture {
 	b := img.Rect
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
@@ -490,7 +556,12 @@ func fromYCbCr(img *image.YCbCr, pooled bool) *Picture {
 		}
 	}
 	uvw, uvh := (w+1)>>1, (h+1)>>1
-	if img.SubsampleRatio == image.YCbCrSubsampleRatio420 && b.Min.X&1 == 0 && b.Min.Y&1 == 0 {
+	// A 4:2:0 picture at an even origin has a chroma sample per 2x2 block,
+	// but left of x = 0 or above y = 0, where COffset's division rounds
+	// toward zero, a block's pixels take two: FromYCbCr takes the first
+	// one's, as it did up to v2.0.3, and FromYCbCrAlpha weights both.
+	if img.SubsampleRatio == image.YCbCrSubsampleRatio420 && b.Min.X&1 == 0 && b.Min.Y&1 == 0 &&
+		(a == nil || b.Min.X >= 0 && b.Min.Y >= 0) {
 		for y := 0; y < uvh; y++ {
 			co := img.COffset(b.Min.X, b.Min.Y+2*y)
 			cb := img.Cb[co : co+uvw]
@@ -505,7 +576,24 @@ func fromYCbCr(img *image.YCbCr, pooled bool) *Picture {
 		return pic
 	}
 	averageChroma(pic, img, &chromaLUT)
+	if a != nil {
+		weightChroma(pic, img, a, aStride, &chromaLUT)
+	}
 	return pic
+}
+
+// chromaShift returns log2 of the number of pixels of a row that share a
+// chroma sample of the given ratio, as COffset divides x: 1 for 4:2:2 and
+// 4:2:0, 2 for 4:1:1 and 4:1:0, 0 for the others (the image package takes
+// unknown ratios for 4:4:4).
+func chromaShift(r image.YCbCrSubsampleRatio) uint {
+	switch r {
+	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+		return 1
+	case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+		return 2
+	}
+	return 0
 }
 
 // averageChroma writes to pic the chroma of an *image.YCbCr of any other
@@ -530,13 +618,7 @@ func averageChroma(pic *Picture, img *image.YCbCr, lut *[256]uint8) {
 	b := img.Rect
 	w := b.Dx()
 	uvw, uvh := (w+1)>>1, (b.Dy()+1)>>1
-	var hs uint
-	switch img.SubsampleRatio {
-	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
-		hs = 1
-	case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
-		hs = 2
-	}
+	hs := chromaShift(img.SubsampleRatio)
 	if b.Min.X < 0 && hs > 0 {
 		for y := 0; y < uvh; y++ {
 			y0 := b.Min.Y + 2*y
@@ -569,6 +651,68 @@ func averageChroma(pic *Picture, img *image.YCbCr, lut *[256]uint8) {
 		dv := pic.V[y*pic.UVStride:][:uvw]
 		averageChromaRow(du, cb[o0:][:nc], cb[o1:][:nc], w, hs, phase, lut)
 		averageChromaRow(dv, cr[o0:][:nc], cr[o1:][:nc], w, hs, phase, lut)
+	}
+}
+
+// weightChroma rewrites the chroma that averageChroma wrote to pic for the
+// 2x2 blocks whose pixels are neither all transparent nor all opaque under
+// the alpha a (see FromYCbCrAlpha): lut of the average of the samples of
+// the block's four pixels, weighted by their alpha and rounded. A block in
+// the last column or row of an odd width or height counts that column's
+// or row's pixels twice, as averageChroma does. Equal weights give
+// averageChroma's value, so the blocks that are all transparent or all
+// opaque, which libwebp tells apart too, keep it. The samples are found as
+// averageChroma finds them, and are the ones it read, so that a malformed
+// picture has already panicked there. At 1920x1080 on Apple M5 Pro it
+// adds to the 0.8 ms of FromYCbCr 0.15 ms under opaque alpha, 0.3 ms
+// under a cutout and 1 ms under alpha in runs of 8x8 blocks, a quarter of
+// them with alpha in no order (BenchmarkFromYCbCrAlpha).
+func weightChroma(pic *Picture, img *image.YCbCr, a []byte, aStride int, lut *[256]uint8) {
+	b := img.Rect
+	w, h := b.Dx(), b.Dy()
+	uvw, uvh := (w+1)>>1, (h+1)>>1
+	hs := chromaShift(img.SubsampleRatio)
+	perPixel := b.Min.X < 0 && hs > 0 // see averageChroma
+	phase := b.Min.X & (1<<hs - 1)
+	for y := 0; y < uvh; y++ {
+		r0 := 2 * y
+		r1 := min(r0+1, h-1)
+		a0, a1 := a[r0*aStride:][:w], a[r1*aStride:][:w]
+		o0, o1 := img.COffset(b.Min.X, b.Min.Y+r0), img.COffset(b.Min.X, b.Min.Y+r1)
+		du := pic.U[y*pic.UVStride:][:uvw]
+		dv := pic.V[y*pic.UVStride:][:uvw]
+		for x := 0; x < uvw; x++ {
+			c0 := 2 * x
+			// Most blocks of most pictures are all transparent or all
+			// opaque: tell four of them at a time on 64-bit targets (see
+			// wide64), from 8-byte words of their two rows of alpha.
+			if wide64 && x&3 == 0 && c0+8 <= w {
+				v0 := binary.LittleEndian.Uint64(a0[c0:])
+				if v0 == binary.LittleEndian.Uint64(a1[c0:]) && (v0 == 0 || v0 == math.MaxUint64) {
+					x += 3
+					continue
+				}
+			}
+			c1 := min(c0+1, w-1)
+			w00, w01, w10, w11 := int(a0[c0]), int(a0[c1]), int(a1[c0]), int(a1[c1])
+			t := w00 + w01 + w10 + w11
+			if t == 0 || t == 4*0xff {
+				continue
+			}
+			var i00, i01, i10, i11 int
+			if perPixel {
+				x0, x1, y0, y1 := b.Min.X+c0, b.Min.X+c1, b.Min.Y+r0, b.Min.Y+r1
+				i00, i01 = img.COffset(x0, y0), img.COffset(x1, y0)
+				i10, i11 = img.COffset(x0, y1), img.COffset(x1, y1)
+			} else {
+				j0, j1 := (phase+c0)>>hs, (phase+c1)>>hs
+				i00, i01, i10, i11 = o0+j0, o0+j1, o1+j0, o1+j1
+			}
+			sb := w00*int(img.Cb[i00]) + w01*int(img.Cb[i01]) + w10*int(img.Cb[i10]) + w11*int(img.Cb[i11])
+			sr := w00*int(img.Cr[i00]) + w01*int(img.Cr[i01]) + w10*int(img.Cr[i10]) + w11*int(img.Cr[i11])
+			du[x] = lut[(sb+t>>1)/t]
+			dv[x] = lut[(sr+t>>1)/t]
+		}
 	}
 }
 

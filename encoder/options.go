@@ -129,7 +129,9 @@ type Config struct {
 	// ShowCompressed is accepted for compatibility; it has no effect.
 	ShowCompressed bool
 	// Preprocessing in [0, 7]: bit 0 segment smoothing, bit 1 dithering,
-	// bit 2 sharp YUV conversion (lossy).
+	// bit 2 sharp YUV conversion (lossy). Bits 1 and 2 change the
+	// conversion from RGB, which *image.YCbCr and *image.NYCbCrA sources
+	// skip.
 	Preprocessing int
 	// Partitions is log2 of the number of token partitions in [0, 3]
 	// (lossy). As in libwebp it is ignored (a single partition is written)
@@ -180,11 +182,13 @@ type Config struct {
 	LowMemory bool
 	// NearLossless in [0, 100] enables near-lossless preprocessing (100 = off).
 	NearLossless int
-	// Exact preserves the RGB values under fully transparent pixels.
+	// Exact preserves the RGB values (the Y'CbCr samples of an
+	// *image.NYCbCrA encoded lossy) under fully transparent pixels.
 	Exact bool
 	// UseDeltaPalette is accepted for compatibility; it has no effect.
 	UseDeltaPalette bool
-	// UseSharpYUV uses the slower but sharper RGB->YUV conversion (lossy).
+	// UseSharpYUV uses the slower but sharper RGB->YUV conversion (lossy),
+	// which *image.YCbCr and *image.NYCbCrA sources skip.
 	UseSharpYUV bool
 }
 

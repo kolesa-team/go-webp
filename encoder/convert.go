@@ -25,11 +25,13 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"math"
 	"math/bits"
 	"runtime"
 	"slices"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
 )
 
 // toNRGBA returns src as an *image.NRGBA. An *image.NRGBA is returned as is
@@ -987,6 +989,82 @@ func unpremultiplyPixel(d, s *[4]byte) {
 	d[1] = byte(uint32(s[1]) * uint32(m) >> 16)
 	d[2] = byte(rb >> 48)
 	d[3] = a
+}
+
+// importNYCbCrA converts src for a lossy encode: its Y'CbCr part to the
+// encoder's YUV 4:2:0 picture as vp8enc.FromYCbCr converts an
+// *image.YCbCr, with the chroma averaged under its alpha
+// (vp8enc.FromYCbCrAlpha), and its alpha samples, as they are, to a
+// snapshot plane from planePool (Dx() bytes per row), or to nil if they
+// are all 0xff: the picture is then coded without alpha, as before.
+//
+// Up to v2.0.3 the picture went through an NRGBA snapshot (convertYCbCr),
+// which every Encode converted to YUV again (vp8enc.FromNRGBADithered):
+// two conversions of every pixel, the second one at each encode, and a
+// round trip through RGB that rounded and clamped the colors and averaged
+// the chroma of each 2x2 block again (gamma-compressed) even when src
+// already had one chroma sample per block, as the pictures of
+// DecodeNYCbCrA and golang.org/x/image/webp do. At 1920x1080 on Apple M5
+// Pro the snapshot took 3.2 ms and the conversion of each Encode 8.8 ms
+// (opaque) to 15 ms (alpha in random 8x8 blocks); importNYCbCrA takes 1.2
+// to 3.1 ms, once (BenchmarkNYCbCrAToYUV). The alpha plane, and so the
+// ALPH chunk, is the same as before.
+//
+// The colors under transparent pixels are handled as the RGB path handles
+// them. Without exact, the luma under fully transparent pixels and the
+// fully transparent 8x8 blocks are flattened by the function that
+// FromNRGBADithered calls (libwebp's WebPCleanupTransparentArea works on
+// the YUV and alpha planes whether the picture came as RGBA or as YUVA);
+// with exact, the samples are kept. With or without exact, the RGB path
+// weights the colors of each 2x2 block by its pixels' alpha (libwebp's
+// RGBA import), so that what transparent pixels hide does not tint the
+// visible ones; FromYCbCrAlpha weights the chroma samples of a block the
+// same way where it has more than one: for every ratio but 4:2:0, and for
+// a 4:2:0 picture at an odd origin, such as a sub-image of a decoded one
+// (or a negative one). A 4:2:0 picture at the origin, as DecodeNYCbCrA
+// and golang.org/x/image/webp return, has one sample per block, which is
+// taken as it is, as libwebp takes the chroma of a YUVA picture.
+func importNYCbCrA(src *image.NYCbCrA, exact bool) (*vp8enc.Picture, []byte) {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	// The rows of alpha samples are sliced as convertYCbCr slices them, so
+	// that a malformed picture (an A plane too short or missing) panics as
+	// it did when it was converted to NRGBA.
+	opaque := true
+	for y := range h {
+		if !opaqueAlpha(src.A[y*src.AStride : y*src.AStride+w]) {
+			opaque = false
+			break
+		}
+	}
+	if opaque {
+		return vp8enc.FromYCbCr(&src.YCbCr), nil
+	}
+	plane := planePool.Get(w * h)
+	for y := range h {
+		copy(plane[y*w:y*w+w], src.A[y*src.AStride:y*src.AStride+w])
+	}
+	pic := vp8enc.FromYCbCrAlpha(&src.YCbCr, plane, w)
+	if !exact {
+		pic.CleanupTransparentArea(plane, w)
+	}
+	return pic, plane
+}
+
+// opaqueAlpha reports whether every alpha sample of a is 0xff, eight at a
+// time on 64-bit targets (see wide64).
+func opaqueAlpha(a []byte) bool {
+	for wide64 && len(a) >= 8 {
+		if binary.LittleEndian.Uint64(a) != math.MaxUint64 {
+			return false
+		}
+		a = a[8:]
+	}
+	for _, v := range a {
+		if v != 0xff {
+			return false
+		}
+	}
+	return true
 }
 
 // hasTransparency reports whether any pixel of img has alpha below 255

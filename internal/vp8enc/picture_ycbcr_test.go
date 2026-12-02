@@ -24,7 +24,9 @@ package vp8enc
 import (
 	"fmt"
 	"image"
+	"math"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -253,6 +255,156 @@ func TestFromYCbCrMalformed(t *testing.T) {
 	}
 }
 
+// fromYCbCrAlphaRef is FromYCbCrAlpha written pixel by pixel: the luma
+// of fromYCbCrV203, and for each 2x2 block the average of the chroma
+// samples that COffset finds for its four pixels (a block in the last
+// column or row of an odd width or height counting that column's or row's
+// pixels twice), weighted by their alpha, rounded, or with equal weights
+// if the alpha is all 0. That is the weighting of libwebp's
+// AccumulateRGBA, which keeps the plain average for blocks that are all
+// opaque too: equal weights give it. Where the four pixels take one
+// sample, as in a 4:2:0 picture at an even origin that is not negative,
+// the block takes that sample.
+func fromYCbCrAlphaRef(img *image.YCbCr, a []byte, aStride int) *Picture {
+	pic := fromYCbCrV203(img)
+	b := img.Rect
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return pic
+	}
+	alpha := func(x, y int) int { return int(a[(y-b.Min.Y)*aStride+x-b.Min.X]) }
+	var lut [256]uint8
+	for v := range lut {
+		lut[v] = uint8(clipInt(128+((v-128)*57600+(1<<15))>>16, 0, 255))
+	}
+	for y := 0; y < (b.Dy()+1)/2; y++ {
+		y0 := b.Min.Y + 2*y
+		y1 := min(y0+1, b.Max.Y-1)
+		for x := 0; x < (b.Dx()+1)/2; x++ {
+			x0 := b.Min.X + 2*x
+			x1 := min(x0+1, b.Max.X-1)
+			var t, sb, sr int
+			for _, p := range [4]image.Point{{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}} {
+				w, o := alpha(p.X, p.Y), img.COffset(p.X, p.Y)
+				t += w
+				sb += w * int(img.Cb[o])
+				sr += w * int(img.Cr[o])
+			}
+			if t == 0 {
+				for _, p := range [4]image.Point{{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}} {
+					o := img.COffset(p.X, p.Y)
+					t++
+					sb += int(img.Cb[o])
+					sr += int(img.Cr[o])
+				}
+			}
+			pic.U[y*pic.UVStride+x] = lut[(sb+t/2)/t]
+			pic.V[y*pic.UVStride+x] = lut[(sr+t/2)/t]
+		}
+	}
+	return pic
+}
+
+// checkFromYCbCrAlpha converts a random *image.YCbCr of bounds r under a
+// random alpha plane of the given pattern (see randomAlpha), and random
+// sub-images of it under the same plane, with FromYCbCrAlpha, and
+// compares the pictures with fromYCbCrAlphaRef's. The alpha plane must
+// not be written.
+func checkFromYCbCrAlpha(t *testing.T, ratio image.YCbCrSubsampleRatio, r image.Rectangle, pattern string, rnd *rand.Rand) {
+	t.Helper()
+	ycc := image.NewYCbCr(r, ratio)
+	for _, p := range [][]byte{ycc.Y, ycc.Cb, ycc.Cr} {
+		rnd.Read(p)
+		for range len(p) / 4 {
+			p[rnd.Intn(len(p))] = [2]byte{0, 0xff}[rnd.Intn(2)]
+		}
+	}
+	aStride := r.Dx() + rnd.Intn(3)*3
+	plane := make([]byte, r.Dy()*aStride)
+	rnd.Read(plane) // the padding holds anything
+	randomAlpha(plane, r.Dx(), r.Dy(), aStride, pattern, rnd)
+	planeCopy := slices.Clone(plane)
+	srcs := []*image.YCbCr{ycc}
+	if ycc.COffset(r.Max.X-1, r.Max.Y-1) < len(ycc.Cb) { // see checkFromYCbCr
+		for range 4 {
+			x0, y0 := r.Min.X+rnd.Intn(r.Dx()), r.Min.Y+rnd.Intn(r.Dy())
+			s := image.Rect(x0, y0, x0+1+rnd.Intn(r.Max.X-x0), y0+1+rnd.Intn(r.Max.Y-y0))
+			srcs = append(srcs, ycc.SubImage(s).(*image.YCbCr))
+		}
+	}
+	for _, src := range srcs {
+		a := plane[(src.Rect.Min.Y-r.Min.Y)*aStride+src.Rect.Min.X-r.Min.X:]
+		want, wantPanic := tryConvert(func(img *image.YCbCr) *Picture { return fromYCbCrAlphaRef(img, a, aStride) }, src)
+		got, gotPanic := tryConvert(func(img *image.YCbCr) *Picture { return FromYCbCrAlpha(img, a, aStride) }, src)
+		name := fmt.Sprintf("%v (in %v), ratio %v, alpha %s", src.Rect, r, ratio, pattern)
+		if gotPanic != wantPanic {
+			t.Fatalf("%s: panics %t, the reference %t", name, gotPanic, wantPanic)
+		}
+		if gotPanic {
+			continue
+		}
+		if err := samePicture(got, want); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got.Release()
+		if !slices.Equal(plane, planeCopy) {
+			t.Fatalf("%s: FromYCbCrAlpha wrote to the alpha plane", name)
+		}
+	}
+}
+
+// TestFromYCbCrAlpha checks FromYCbCrAlpha against fromYCbCrAlphaRef for
+// every subsampling ratio and alpha pattern, at the origins and sizes of
+// TestFromYCbCrV203 (odd, negative, sub-images) and at sizes of a few
+// 8-pixel words, which the word test of weightChroma reads, with their
+// tails.
+func TestFromYCbCrAlpha(t *testing.T) {
+	rects := []image.Rectangle{
+		image.Rect(0, 0, 1, 1),
+		image.Rect(0, 0, 2, 2),
+		image.Rect(0, 0, 37, 23),
+		image.Rect(0, 0, 64, 16),
+		image.Rect(0, 0, 47, 9),
+		image.Rect(3, 5, 20, 17),
+		image.Rect(1, 1, 2, 9),
+		image.Rect(5, 2, 13, 3),
+		image.Rect(2, 3, 41, 30),
+		image.Rect(-7, -3, 12, 10),
+		image.Rect(-9, -5, -1, -2),
+		image.Rect(-4, 2, 4, 5),
+		image.Rect(-2, -6, 31, 7),
+		image.Rect(-17, 1, 30, 6),
+	}
+	rnd := rand.New(rand.NewSource(1))
+	n := 30
+	if testing.Short() {
+		n = 6
+	}
+	for range n {
+		x, y := rnd.Intn(19)-9, rnd.Intn(19)-9
+		rects = append(rects, image.Rect(x, y, x+1+rnd.Intn(70), y+1+rnd.Intn(14)))
+	}
+	for _, ratio := range ycbcrRatios {
+		for _, r := range rects {
+			for _, p := range alphaPatterns {
+				checkFromYCbCrAlpha(t, ratio, r, p, rnd)
+			}
+		}
+	}
+}
+
+// FuzzFromYCbCrAlpha is TestFromYCbCrAlpha for any geometry, samples and
+// alpha pattern.
+func FuzzFromYCbCrAlpha(f *testing.F) {
+	f.Add(uint8(0), int8(3), int8(-1), uint8(17), uint8(5), uint8(0), int64(1))
+	f.Add(uint8(1), int8(-6), int8(7), uint8(33), uint8(4), uint8(2), int64(2))
+	f.Add(uint8(2), int8(1), int8(1), uint8(40), uint8(3), uint8(3), int64(3))
+	f.Add(uint8(4), int8(-9), int8(2), uint8(70), uint8(9), uint8(1), int64(4))
+	f.Fuzz(func(t *testing.T, ratio uint8, x, y int8, w, h, pattern uint8, seed int64) {
+		r := image.Rect(int(x), int(y), int(x)+1+int(w%96), int(y)+1+int(h%24))
+		checkFromYCbCrAlpha(t, ycbcrRatios[int(ratio)%len(ycbcrRatios)], r, alphaPatterns[int(pattern)%len(alphaPatterns)], rand.New(rand.NewSource(seed)))
+	})
+}
+
 // TestAverageKernels compares the functions that average a row of blocks,
 // on 64-bit targets both their word loops and the loops that 32-bit
 // targets run alone, with the average of each block's samples, through an
@@ -327,6 +479,50 @@ func TestAverageKernels(t *testing.T) {
 				s0[i], s1[i] = q[i&1], q[2+i&1]
 			}
 			check(n, s0, s1)
+		}
+	}
+}
+
+// BenchmarkFromYCbCrAlpha times FromYCbCrAlpha and FromYCbCr on a
+// 1920x1080 *image.YCbCr whose chroma is averaged (4:4:4 at the origin,
+// 4:2:0 at an odd one), under alpha that is opaque, a cutout (an ellipse
+// with a soft edge, transparent around it) or in runs of 8x8 blocks of
+// every kind, a quarter of them with alpha in no order.
+func BenchmarkFromYCbCrAlpha(b *testing.B) {
+	const w, h = 1920, 1080
+	rnd := rand.New(rand.NewSource(1))
+	for _, c := range []struct {
+		ratio  image.YCbCrSubsampleRatio
+		origin image.Point
+	}{{image.YCbCrSubsampleRatio444, image.Point{}}, {image.YCbCrSubsampleRatio420, image.Point{3, 1}}} {
+		r := image.Rect(0, 0, w, h).Add(c.origin)
+		ycc := image.NewYCbCr(r, c.ratio)
+		for _, p := range [][]byte{ycc.Y, ycc.Cb, ycc.Cr} {
+			rnd.Read(p)
+		}
+		name := fmt.Sprintf("%v/%d,%d", c.ratio, c.origin.X, c.origin.Y)
+		b.Run(name+"/FromYCbCr", func(b *testing.B) {
+			for b.Loop() {
+				FromYCbCr(ycc).Release()
+			}
+		})
+		for _, pattern := range []string{"opaque", "cutout", "runs"} {
+			plane := make([]byte, w*h)
+			if pattern == "cutout" {
+				for y := range h {
+					for x := range w {
+						dx, dy := float64(x-w/2)/(w*0.4), float64(y-h/2)/(h*0.4)
+						plane[y*w+x] = uint8(min(max((1-math.Sqrt(dx*dx+dy*dy))*255*16, 0), 255))
+					}
+				}
+			} else {
+				randomAlpha(plane, w, h, w, pattern, rnd)
+			}
+			b.Run(name+"/"+pattern, func(b *testing.B) {
+				for b.Loop() {
+					FromYCbCrAlpha(ycc, plane, w).Release()
+				}
+			})
 		}
 	}
 }

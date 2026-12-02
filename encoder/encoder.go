@@ -55,10 +55,14 @@ type Encoder struct {
 	// its pixels too): changes made to any other source after NewEncoder
 	// do not affect Encode.
 	img *image.NRGBA
-	// pic is set instead of img for *image.YCbCr sources encoded lossy:
-	// they are converted in NewEncoder straight to the encoder's YUV 4:2:0
-	// (cheaper than going through NRGBA).
+	// pic is set instead of img for *image.YCbCr and *image.NYCbCrA
+	// sources encoded lossy: they are converted in NewEncoder straight to
+	// the encoder's YUV 4:2:0 (cheaper than going through NRGBA, which
+	// Encode would convert to YUV every time; see importNYCbCrA).
 	pic *vp8enc.Picture
+	// alpha is the snapshot of an *image.NYCbCrA's alpha plane that goes
+	// with pic, Dx() bytes per row; nil if every sample is 0xff.
+	alpha []byte
 	// src is set instead of img for the source of a lossless one-shot
 	// encode (webp.Encode, webp.EncodeContext; see oneshot.Source) that is
 	// not an *image.NRGBA: the encode converts it a row at a time straight
@@ -73,9 +77,10 @@ type Encoder struct {
 	// which therefore waits for the encodes in progress.
 	mu       sync.RWMutex
 	released bool
-	// snap is the pooled storage of the snapshot (img's pixels or pic), if
-	// any. Release hands it back to the pools; if Release is never called,
-	// it is ordinary garbage once the Encoder is unreachable.
+	// snap is the pooled storage of the snapshot (img's pixels, or pic and
+	// its alpha plane), if any. Release hands it back to the pools; if
+	// Release is never called, it is ordinary garbage once the Encoder is
+	// unreachable.
 	snap *snapshot
 }
 
@@ -95,8 +100,9 @@ type Encoder struct {
 // Without the net, a snapshot that is not released is collected like any
 // other memory, as v1's were.
 type snapshot struct {
-	pix []byte          // storage of Encoder.img, from pooledNRGBA
-	pic *vp8enc.Picture // Encoder.pic, from vp8enc.FromYCbCr
+	pix   []byte          // storage of Encoder.img, from pooledNRGBA
+	pic   *vp8enc.Picture // Encoder.pic, from vp8enc.FromYCbCr
+	alpha []byte          // Encoder.alpha, from planePool
 }
 
 func (s *snapshot) release() {
@@ -104,6 +110,8 @@ func (s *snapshot) release() {
 	s.pix = nil
 	s.pic.Release()
 	s.pic = nil
+	planePool.Put(s.alpha)
+	s.alpha = nil
 	snapshotsReleased.Add(1)
 }
 
@@ -144,6 +152,9 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	} else if ycc, ok := src.(*image.YCbCr); ok && !config.Lossless {
 		e.pic = vp8enc.FromYCbCr(ycc)
 		s.pic = e.pic
+	} else if nycca, ok := src.(*image.NYCbCrA); ok && !config.Lossless {
+		e.pic, e.alpha = importNYCbCrA(nycca, config.Exact)
+		s.pic, s.alpha = e.pic, e.alpha
 	} else if oneShot && config.Lossless {
 		e.src = src
 	} else {
@@ -218,7 +229,7 @@ func (e *Encoder) Release() {
 		e.snap.release()
 		e.snap = nil
 	}
-	e.img, e.pic, e.src = nil, nil, nil
+	e.img, e.pic, e.alpha, e.src = nil, nil, nil, nil
 }
 
 // encode returns the WebP file. interrupt, if not nil, is polled by the
@@ -346,38 +357,49 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 	// after room for the RIFF and chunk headers, which are then filled in
 	// place instead of copying the payload into a new buffer.
 	headroom := container.LossyHeaderSize
+	var (
+		src      alphaSource // the alpha samples, if any is below 0xff
+		hasAlpha bool
+	)
+	if e.pic != nil {
+		if e.alpha != nil {
+			src, hasAlpha = alphaSource{plane: e.alpha, w: e.bounds.Dx(), h: e.bounds.Dy()}, true
+		}
+	} else if hasTransparency(e.img) {
+		src, hasAlpha = nrgbaAlpha(e.img), true
+	}
+	var at *alphaTask
+	if hasAlpha {
+		headroom = 0
+		if c.ThreadLevel {
+			// Like libwebp's alpha worker (thread_level > 0), code the
+			// alpha plane concurrently with the VP8 frame when a helper
+			// goroutine is available.
+			at = startAlpha(src, c, interrupt)
+		}
+		if at != nil {
+			// Joins the helper on every return path, panics included.
+			defer at.cancel()
+		} else if alph, err = alphaEncode(src, c, interrupt); err != nil {
+			return nil, err
+		}
+	}
 	if e.pic != nil {
 		payload, err = vp8Encode(e.pic, &cfg, headroom)
 	} else {
-		var at *alphaTask
-		if hasTransparency(e.img) {
-			headroom = 0
-			if c.ThreadLevel {
-				// Like libwebp's alpha worker (thread_level > 0), code the
-				// alpha plane concurrently with the VP8 frame when a helper
-				// goroutine is available.
-				at = startAlpha(e.img, c, interrupt)
-			}
-			if at != nil {
-				// Joins the helper on every return path, panics included.
-				defer at.cancel()
-			} else if alph, err = alphaEncode(e.img, c, interrupt); err != nil {
-				return nil, err
-			}
-		}
 		dithering := vp8enc.DitheringFor(&vp8enc.Config{Quality: c.Quality, Preprocessing: c.Preprocessing})
 		pic := vp8enc.FromNRGBADithered(e.img, c.UseSharpYUV || c.Preprocessing&4 != 0, c.Exact, dithering)
 		payload, err = vp8Encode(pic, &cfg, headroom)
 		pic.Release()
-		if at != nil {
-			// The sequential order codes the alpha plane first, so its
-			// errors take precedence, except an interruption caused by the
-			// failure of the VP8 frame.
-			var aerr error
-			alph, aerr = at.wait(err != nil)
-			if aerr != nil && (err == nil || !interrupted(aerr)) {
-				return nil, aerr
-			}
+	}
+	if at != nil {
+		// The sequential order codes the alpha plane first, so its errors
+		// take precedence, except an interruption caused by the failure of
+		// the VP8 frame.
+		var aerr error
+		alph, aerr = at.wait(err != nil)
+		if aerr != nil && (err == nil || !interrupted(aerr)) {
+			return nil, aerr
 		}
 	}
 	if err != nil {

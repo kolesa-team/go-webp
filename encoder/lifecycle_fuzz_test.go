@@ -41,7 +41,7 @@ const (
 	opGC                    // runtime.GC, then let the finalizers run
 	opDrop                  // drop the slot's Encoder unreleased, make a new one
 	opGOMAXPROCS            // runtime.GOMAXPROCS(1 + op/lifecycleOps/2%8)
-	opScribble              // take snapshot-sized buffers from the pool, overwrite and keep them
+	opScribble              // take snapshot-sized buffers from the pools, overwrite and keep them
 	lifecycleOps
 )
 
@@ -172,15 +172,17 @@ func FuzzEncoderLifecycle(f *testing.F) {
 			case opGOMAXPROCS:
 				runtime.GOMAXPROCS(1 + int(op/lifecycleOps/2)%8)
 			case opScribble:
-				// Buffers of the snapshots' size taken from the pool and
+				// Buffers of the snapshots' size taken from the pools and
 				// never handed back: one that a live Encoder still uses
-				// would change its next encode.
+				// would change its next encode. The alpha planes of
+				// *image.NYCbCrA snapshots come from planePool.
 				for range 4 {
-					p := pixPool.Get(4 * W * H)
-					for j := range p {
-						p[j] = 0xa5
+					for _, p := range [][]byte{pixPool.Get(4 * W * H), planePool.Get(W * H)} {
+						for j := range p {
+							p[j] = 0xa5
+						}
+						held = append(held, p)
 					}
-					held = append(held, p)
 				}
 			}
 		}

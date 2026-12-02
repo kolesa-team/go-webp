@@ -59,16 +59,31 @@ var (
 	alphaEncode = encodeAlpha
 )
 
-// planePool holds the alpha planes (one byte per pixel) of encodeAlpha. It
-// is a bufpool pool rather than a sync.Pool: the planes of large pictures
-// (6 MB for 3000x2000) then survive the garbage collections that run while
-// the VP8 frame is being encoded.
+// planePool holds the alpha planes (one byte per pixel) of encodeAlpha and
+// the alpha snapshots of *image.NYCbCrA sources. It is a bufpool pool
+// rather than a sync.Pool: the planes of large pictures (6 MB for
+// 3000x2000) then survive the garbage collections that run while the VP8
+// frame is being encoded.
 var planePool bufpool.Pool[byte]
 
-// encodeAlpha returns the ALPH chunk payload (header byte included) of img's
-// alpha channel, following libwebp's EncodeAlpha. interrupt, if not nil, is
-// polled between the passes; the encode stops when it returns true.
-func encodeAlpha(img *image.NRGBA, c *Config, interrupt func() bool) ([]byte, error) {
+// alphaSource holds the alpha samples of a w x h picture for encodeAlpha:
+// the A bytes of img, or, if img is nil, plane, w bytes per row (the
+// snapshot that NewEncoder takes of an *image.NYCbCrA's alpha).
+type alphaSource struct {
+	img   *image.NRGBA
+	plane []byte
+	w, h  int
+}
+
+// nrgbaAlpha returns the alpha samples of img.
+func nrgbaAlpha(img *image.NRGBA) alphaSource {
+	return alphaSource{img: img, w: img.Rect.Dx(), h: img.Rect.Dy()}
+}
+
+// encodeAlpha returns the ALPH chunk payload (header byte included) of the
+// alpha samples src, following libwebp's EncodeAlpha. interrupt, if not
+// nil, is polled between the passes; the encode stops when it returns true.
+func encodeAlpha(src alphaSource, c *Config, interrupt func() bool) ([]byte, error) {
 	method := c.AlphaCompression
 	if method > alpha.CompressionLossless {
 		return nil, errors.New("invalid alpha compression method")
@@ -80,15 +95,20 @@ func encodeAlpha(img *image.NRGBA, c *Config, interrupt func() bool) ([]byte, er
 		filter = alpha.FilterNone
 	}
 
-	w, h := img.Rect.Dx(), img.Rect.Dy()
+	w, h := src.w, src.h
+	// The plane is quantized and filtered in place: work on a copy.
 	plane := planePool.Get(w * h)
 	defer planePool.Put(plane)
-	for y := 0; y < h; y++ {
-		row := img.Pix[img.PixOffset(img.Rect.Min.X, img.Rect.Min.Y+y):][:4*w]
-		dst := plane[y*w : y*w+w]
-		for x := range dst {
-			dst[x] = row[4*x+3]
+	if img := src.img; img != nil {
+		for y := 0; y < h; y++ {
+			row := img.Pix[img.PixOffset(img.Rect.Min.X, img.Rect.Min.Y+y):][:4*w]
+			dst := plane[y*w : y*w+w]
+			for x := range dst {
+				dst[x] = row[4*x+3]
+			}
 		}
+	} else {
+		copy(plane, src.plane[:w*h])
 	}
 
 	reduceLevels := quality < 100
@@ -192,22 +212,22 @@ type alphaTask struct {
 	alph []byte // the result, written by the helper
 }
 
-// startAlpha starts coding img's alpha plane on a helper goroutine, like
-// libwebp's alpha worker. It returns nil, and the caller must call
+// startAlpha starts coding the alpha samples src on a helper goroutine,
+// like libwebp's alpha worker. It returns nil, and the caller must call
 // encodeAlpha itself, when that is not worth it (raw or small alpha planes)
 // or when the helper budget is exhausted. Otherwise the caller must call
 // cancel (deferred) and, to get the result, wait.
-func startAlpha(img *image.NRGBA, c *Config, interrupt func() bool) *alphaTask {
+func startAlpha(src alphaSource, c *Config, interrupt func() bool) *alphaTask {
 	// Raw alpha is a copy and a filter: not worth a goroutine. Invalid
 	// methods are reported by the sequential path, which checks them first.
-	if c.AlphaCompression != alpha.CompressionLossless || img.Rect.Dx()*img.Rect.Dy() < minParallelAlphaPixels {
+	if c.AlphaCompression != alpha.CompressionLossless || src.w*src.h < minParallelAlphaPixels {
 		return nil
 	}
 	t := &alphaTask{}
 	stop := func() bool { return t.stop.Load() || interrupt != nil && interrupt() }
 	t.task = workers.Spawn(func() error {
 		var err error
-		t.alph, err = alphaEncode(img, c, stop)
+		t.alph, err = alphaEncode(src, c, stop)
 		return err
 	})
 	if t.task == nil {

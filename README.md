@@ -230,6 +230,13 @@ pixel; all 0xff for an opaque picture).
 - Lossless pictures and animations, and pictures with alpha for
   `DecodeYCbCr`, are refused with `VP8_STATUS_UNSUPPORTED_FEATURE`: check
   `GetFeatures()` first.
+- A lossy encode of the result (`webp.Encode`, `encoder.NewEncoder`) takes
+  the planes without a conversion to RGB (see [Migrating from
+  v1](#migrating-from-v1)) but reads them, like the `image` package, as
+  full-range Y'CbCr: the colors come out in a narrower range (black as 16,
+  white as 235; a photo loses about 14% of its contrast), as they did
+  through RGB before. To re-encode a picture without that loss, decode it
+  to `*image.NRGBA`.
 
 #### Cancellation
 In an `http.Handler`, with a deadline for the whole request:
@@ -562,16 +569,35 @@ Other differences worth knowing:
 - `*image.YCbCr` sources (e.g. from `image/jpeg`) are encoded lossy directly
   from their Y'CbCr planes (rescaled from full to studio range) instead of
   going through RGB like v1, so the encoded result is slightly different
-  from v1's for the same JPEG. `*image.RGBA`, `*image.RGBA64`,
+  from v1's for the same JPEG. Since v2.1.0 so are `*image.NYCbCrA` sources
+  (from `DecodeNYCbCrA`, or `golang.org/x/image/webp` for lossy pictures
+  with alpha), with their alpha plane coded as it is: their VP8 data
+  differs from v2.0.x's, while their alpha data and lossless encodes do
+  not change. At the same size, the files are closer to the source's
+  Y'CbCr samples than v2.0.x's and about as close to its RGB colors
+  (on lossy files decoded with `DecodeNYCbCrA`, crops of them, and 4:4:4
+  and 4:2:2 pictures: 0.3% to 4.4% smaller at equal Y' PSNR, 1% smaller
+  to 2.5% larger at equal RGB PSNR, as for opaque pictures).
+  `Options.UseSharpYuv` and the flags 2 and 4 of `Preprocessing`
+  (dithered and sharp conversion from RGB) do not apply to these two
+  types, as in libwebp for YUV input. Transparent areas are handled as
+  for RGB sources: unless `Exact` is set, what fully transparent pixels
+  hide is flattened (libwebp's `WebPCleanupTransparentArea`), and, with or
+  without `Exact`, where the chroma of a 2x2 block of pixels is averaged
+  from several samples (ratios other than 4:2:0, and 4:2:0 sub-images at
+  an odd origin) the samples are weighted by the pixels' alpha, so that
+  hidden colors do not tint the visible pixels next to them. The
+  averaging is done on the Y'CbCr samples, as for `*image.YCbCr`, not on
+  linear RGB as v2.0.x did. `*image.RGBA`, `*image.RGBA64`,
   `*image.NRGBA64`, `*image.Gray`, `*image.Gray16`, `*image.Alpha`,
-  `*image.Alpha16`, `*image.CMYK`, `*image.Paletted` and `*image.NYCbCrA`
-  sources are converted without the generic per-pixel path (`At` and
-  `color.NRGBAModel`, up to two allocations per pixel), which
-  `*image.Uniform`, `image.Rectangle` and images of other packages still
-  take. An `*image.NRGBA64` gives the same pixels as through that path,
-  whose colors are premultiplied by alpha and divided back: translucent
-  colors lose precision at low alpha, and transparent ones become black
-  even with `Options.Exact`.
+  `*image.Alpha16`, `*image.CMYK`, `*image.Paletted` and, for lossless,
+  `*image.NYCbCrA` sources are converted without the generic per-pixel
+  path (`At` and `color.NRGBAModel`, up to two allocations per pixel),
+  which `*image.Uniform`, `image.Rectangle` and images of other packages
+  still take. An `*image.NRGBA64` gives the same pixels as through that
+  path, whose colors are premultiplied by alpha and divided back:
+  translucent colors lose precision at low alpha, and transparent ones
+  become black even with `Options.Exact`.
 - As in v1, `encoder.NewEncoder` takes a snapshot of the source: changing the
   pixels of the source after `NewEncoder` does not change what `Encode`
   writes, except for an `*image.NRGBA`, which (as in v1) is used in place
