@@ -453,6 +453,11 @@ var smallSink atomic.Pointer[*byte]
 // GOMAXPROCS grows back (Go 1.27): a hook armed with AddCleanup stopped for
 // good in about one round in five here.
 func TestTrimAfterGOMAXPROCSDecrease(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		// The allocating goroutines below never block, and wasm, on one
+		// thread without preemption, would never run the test again.
+		t.Skip("wasm runs on one thread without preemption")
+	}
 	fresh(t, DefaultLimit, 0)
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
 	defer debug.SetGCPercent(debug.SetGCPercent(10)) // a sweep is usually in progress

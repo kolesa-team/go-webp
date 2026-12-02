@@ -95,6 +95,9 @@ func TestSpawnPanicIsRecoveredAndReraised(t *testing.T) {
 }
 
 func TestDefaultBudgetFollowsGOMAXPROCS(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("wasm runs on one thread: GOMAXPROCS is always 1")
+	}
 	defer SetLimitForTest(SetLimitForTest(0)) // default budget
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	// GOMAXPROCS=1 gives a budget of 0: everything runs inline.

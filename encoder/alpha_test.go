@@ -773,6 +773,9 @@ func TestAlphaPairLateStart(t *testing.T) {
 // *image.NYCbCrA, coded from its snapshot (see alphaSource), takes the same
 // path.
 func TestAlphaPairWaitsForFrame(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("wasm runs on one thread: GOMAXPROCS is always 1")
+	}
 	checkNoLeak(t)
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(8))
 	defer func() { alphaCandidateHook = nil }()

@@ -121,17 +121,28 @@ func onHelperGoroutine() bool {
 	return bytes.Contains(buf[:n], []byte("internal/workers.(*Task).run"))
 }
 
+// numGoroutine is runtime.NumGoroutine without the goroutine that the
+// js/wasm runtime starts, and keeps, to wait for events from JavaScript.
+func numGoroutine() int {
+	n := runtime.NumGoroutine()
+	if runtime.GOOS != "js" {
+		return n
+	}
+	buf := make([]byte, 1<<20)
+	return n - bytes.Count(buf[:runtime.Stack(buf, true)], []byte("\nruntime.handleEvent()"))
+}
+
 // checkNoLeak fails if the number of goroutines does not come back to its
 // value at the start of the test.
 func checkNoLeak(t *testing.T) {
 	t.Helper()
-	before := runtime.NumGoroutine()
+	before := numGoroutine()
 	t.Cleanup(func() {
 		deadline := time.Now().Add(5 * time.Second)
-		for runtime.NumGoroutine() > before {
+		for numGoroutine() > before {
 			if time.Now().After(deadline) {
 				buf := make([]byte, 1<<20)
-				t.Fatalf("goroutine leak: %d > %d\n%s", runtime.NumGoroutine(), before, buf[:runtime.Stack(buf, true)])
+				t.Fatalf("goroutine leak: %d > %d\n%s", numGoroutine(), before, buf[:runtime.Stack(buf, true)])
 			}
 			time.Sleep(time.Millisecond)
 		}

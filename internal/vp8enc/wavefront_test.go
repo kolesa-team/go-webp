@@ -216,6 +216,9 @@ func TestWavefrontGOMAXPROCS(t *testing.T) {
 // on how many rows at once (the cases hold with the vector kernels and
 // with the Go reference ones).
 func TestWavefrontWorkers(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("wasm runs on one thread: GOMAXPROCS is always 1")
+	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(16))
 	defer activeEncodes.Store(activeEncodes.Load())
 	activeEncodes.Store(1)
