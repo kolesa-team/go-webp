@@ -206,6 +206,98 @@ func TestHashChainRunStripes(t *testing.T) {
 	}
 }
 
+// hcRangeBoth runs the searches from hi down to stop, with the extensions
+// bounded below by lo and the searched positions marked, as fillStripes
+// does, with runGo and with run at every level, and fails if the matches,
+// the marks or the positions returned differ (1 <= stop, hi <= size-2).
+func hcRangeBoth(t *testing.T, argb []uint32, xsize, quality int, lowEffort bool, hi, lo, stop int) {
+	t.Helper()
+	size := len(argb)
+	chain := make([]uint32, size)
+	buildChain(argb, chain)
+	search := func(useGo bool) ([]uint32, []uint64, int, int) {
+		ol := make([]uint32, size)
+		for k := range ol {
+			ol[k] = 0xdeadbeef
+		}
+		marks := make([]uint64, (size+63)/64)
+		s := hcSearcher{argb: argb, ol: ol, chain: chain, xsize: xsize, size: size,
+			iterMax: maxItersForQuality(quality), window: windowSizeForHashChain(quality, xsize), lowEffort: lowEffort}
+		var last, next int
+		if useGo {
+			last, next = s.runGo(hi, lo, stop, marks)
+		} else {
+			last, next = s.run(hi, lo, stop, marks)
+		}
+		return ol, marks, last, next
+	}
+	want, wm, wl, wn := search(true)
+	atEveryLevel(func(l cpuinfo.Level) {
+		got, gm, gl, gn := search(false)
+		if gl != wl || gn != wn || !slices.Equal(gm, wm) {
+			t.Fatalf("level %v size %d xsize %d q %d low %v hi %d lo %d stop %d: last, next %d, %d, want %d, %d (marks equal: %v)", l, size, xsize, quality, lowEffort, hi, lo, stop, gl, gn, wl, wn, slices.Equal(gm, wm))
+		}
+		if !slices.Equal(got, want) {
+			i := 0
+			for got[i] == want[i] {
+				i++
+			}
+			t.Fatalf("level %v size %d xsize %d q %d low %v hi %d lo %d stop %d: ol[%d] = %#x, want %#x", l, size, xsize, quality, lowEffort, hi, lo, stop, i, got[i], want[i])
+		}
+	})
+}
+
+// TestHashChainRunExtension checks the extension of the matches to the
+// left (16 positions at a time in hcRunAVX512) on periodic pictures: long
+// matches at distances 1 to 40, the length cap (4095) and the limit of
+// 4095 positions past it at distances other than 1, with a few changed
+// pixels that stop an extension at every offset of a block, and pictures
+// short enough for every partial block at the start. Each picture is
+// searched whole, and from a random hi down to a random stop with the
+// extensions bounded below by a random lo (as fillStripes searches), where
+// the lower bound of an extension block is lo.
+func TestHashChainRunExtension(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	iters := 160
+	if testing.Short() {
+		iters = 40
+	}
+	for i := 0; i < iters; i++ {
+		period := 1 + rng.Intn(40)
+		n := 3 + rng.Intn(30000)
+		if i%4 == 0 {
+			n = 3 + rng.Intn(80)
+		}
+		pat := make([]uint32, period)
+		for k := range pat {
+			pat[k] = uint32(rng.Intn(3))
+		}
+		argb := make([]uint32, n)
+		for k := range argb {
+			argb[k] = pat[k%period]
+		}
+		for k := rng.Intn(4) * (n / 64); k > 0; k-- {
+			argb[rng.Intn(n)] = 7
+		}
+		xsize := []int{1, period, 1 + rng.Intn(300)}[rng.Intn(3)]
+		q := []int{0, 50, 75, 100}[rng.Intn(4)]
+		low := rng.Intn(2) == 0
+		hcBoth(t, argb, xsize, q, low, 0)
+		if n >= 4 {
+			hi := n - 2
+			if rng.Intn(2) == 0 {
+				hi = 1 + rng.Intn(n-2)
+			}
+			lo := rng.Intn(hi + 1)
+			stop := max(lo, 1)
+			if rng.Intn(2) == 0 {
+				stop += rng.Intn(hi - stop + 1)
+			}
+			hcRangeBoth(t, argb, xsize, q, low, hi, lo, stop)
+		}
+	}
+}
+
 // TestHashChainRunPhoto checks the photo at the qualities of the lossless
 // levels.
 func TestHashChainRunPhoto(t *testing.T) {
@@ -264,6 +356,37 @@ func TestBackwardRefsRleLevels(t *testing.T) {
 			n = 1 + rng.Intn(20)
 		}
 		rleBoth(t, randHashImage(rng, n, xsize), xsize, []int{0, 1, 7, n}[rng.Intn(4)])
+	}
+}
+
+// TestBackwardRefsRleWindows runs the parse on every length up to 130
+// (every tail of the 32-position windows of rleAVX512, and the windows
+// that follow a copy ending in the previous one), rows shorter and longer
+// than a window, starts at every offset of a cache line and every capacity
+// up to the parse length (the room can end in a run of literals or before
+// a copy), on images of few values (many neighbors equal, matches starting
+// at every position of a window) with runs of every length (copies that
+// end inside a window, at its end, or cross several).
+func TestBackwardRefsRleWindows(t *testing.T) {
+	rng := rand.New(rand.NewSource(15))
+	for n := 1; n <= 130; n++ {
+		for _, xsize := range []int{1, 2, 3, 5, 17, 31, 32, 33, 64} {
+			off := rng.Intn(16)
+			buf := make([]uint32, off+n)
+			argb := buf[off:]
+			k := 1 + rng.Intn(3)
+			runs := 1 + rng.Intn(40)
+			for i := range argb {
+				argb[i] = uint32(rng.Intn(k))
+				if i > 0 && rng.Intn(runs) != 0 {
+					argb[i] = argb[i-1]
+				}
+				if rng.Intn(4) == 0 && i >= xsize {
+					argb[i] = argb[i-xsize]
+				}
+			}
+			rleBoth(t, argb, xsize, rng.Intn(n+1))
+		}
 	}
 }
 

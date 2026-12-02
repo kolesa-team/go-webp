@@ -29,13 +29,15 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
-// SSE4.1 and AVX2 implementations of the kernel entry points, written in
-// dsp_amd64.s. The wrappers below check every bound before calling the
-// assembly, which then reads and writes exactly the elements the Go
-// reference touches (no read past the end of a slice: the tails are
-// handled by an overlapping last block or by the Go code). All kernels are
-// bit-exact with the Go reference, so the encoded bytes do not depend on
-// the machine.
+// SSE4.1, AVX2 and AVX-512 implementations of the kernel entry points,
+// written in dsp_amd64.s and dsp_avx512_amd64.s. The wrappers below check
+// every bound before calling the assembly, which then reads and writes
+// exactly the elements the Go reference touches (no access past the end of
+// a slice: the tails are handled by an overlapping last block, by the Go
+// code, or, in the AVX-512 kernels, by masked loads and stores, whose
+// masked-off lanes are not accessed even when their addresses lie outside
+// the slice). All kernels are bit-exact with the Go reference, so the
+// encoded bytes do not depend on the machine.
 
 // x86Level selects the kernels: the highest level of this machine, lowered
 // by the tests to run every level against the Go reference.
@@ -55,10 +57,11 @@ var x86Level = cpuinfo.Max
 // ordinary images, and the extra calls cost nothing measurable. (Variables
 // for the tests.)
 var (
-	// hcChunk is the most positions one hcRunSSE41 call searches.
+	// hcChunk is the most positions one hcRunSSE41 or hcRunAVX512 call
+	// searches.
 	hcChunk = 1024
-	// refsChunk is the most references one call of rleSSE41, addRefsSSE41,
-	// addTileRefsSSE41 or writeImageDataSSE41 takes.
+	// refsChunk is the most references one call of rleSSE41, rleAVX512,
+	// addRefsSSE41, addTileRefsSSE41 or writeImageDataSSE41 takes.
 	refsChunk = 4096
 	// cacheChunk is the most references one cacheCountsSSE41 call counts
 	// (a copy inserts up to 4096 pixels into every cache).
@@ -69,13 +72,18 @@ var (
 )
 
 // maxKernelLevel is the highest level with kernels of its own: the levels
-// above it run its kernels.
-const maxKernelLevel = cpuinfo.AVX2
+// above it run its kernels. (The AVX512 level has two, hcRunAVX512 and
+// rleAVX512; its other kernels are those of the levels below.)
+const maxKernelLevel = cpuinfo.AVX512
 
-// hcRunChunk is hcRunSSE41 behind a preemption point (see hcChunk).
+// hcRunChunk is hcRunSSE41, or hcRunAVX512 at the AVX512 level, behind a
+// preemption point (see hcChunk).
 //
 //go:noinline
 func hcRunChunk(s *hcSearcher, hi, lo, stop int, marks *uint64) (last, next int) {
+	if x86Level >= cpuinfo.AVX512 {
+		return hcRunAVX512(s, hi, lo, stop, marks, hcPrefetch)
+	}
 	return hcRunSSE41(s, hi, lo, stop, marks, hcPrefetch)
 }
 
@@ -87,10 +95,14 @@ func cacheCountsChunk(argb *uint32, npix int, refs *pixOrCopy, nrefs, maxBits in
 	return cacheCountsSSE41(argb, npix, refs, nrefs, maxBits, h)
 }
 
-// rleChunk is rleSSE41 behind a preemption point (see hcChunk).
+// rleChunk is rleSSE41, or rleAVX512 at the AVX512 level, behind a
+// preemption point (see hcChunk).
 //
 //go:noinline
 func rleChunk(argb *uint32, n, xsize, i int, refs *pixOrCopy, room int) (count, next int) {
+	if x86Level >= cpuinfo.AVX512 {
+		return rleAVX512(argb, n, xsize, i, refs, room)
+	}
 	return rleSSE41(argb, n, xsize, i, refs, room)
 }
 
@@ -136,16 +148,21 @@ func combinedShannonEntropy(x, y *[256]int32, acc *accEntropy) float64 {
 //go:noescape
 func hcRunSSE41(s *hcSearcher, hi, lo, stop int, marks *uint64, pf int) (last, next int)
 
-// hcPrefetch is how many searches ahead hcRunSSE41 prefetches the first
+//go:noescape
+func hcRunAVX512(s *hcSearcher, hi, lo, stop int, marks *uint64, pf int) (last, next int)
+
+// hcPrefetch is how many searches ahead the kernel prefetches the first
 // node of the hash chain (a variable for the benchmarks; 0: none). (4: -2%
 // at level 6 on the photo, 8 and 16 less; the chains are short, 1.8 links
 // per search at level 0 and 4.9 at level 6 on the photo.)
 var hcPrefetch = 4
 
 // run is runGo: the kernel runs the same searches and extensions, with the
-// match lengths compared 4 pixels at a time, and prefetches the pixels and
-// the next link of the first chain node of the search hcPrefetch positions
-// below (the searches go down by one position most of the time).
+// match lengths compared 4 pixels at a time (hcRunSSE41) or 16 at a time
+// and the extensions done 16 positions at a time (hcRunAVX512), and
+// prefetches the pixels and the next link of the first chain node of the
+// search hcPrefetch positions below (the searches go down by one position
+// most of the time).
 //
 // The kernel trusts the chain (buildChain): every link from a position is
 // -1 or a lower position, as are the links of the positions it searches.
@@ -238,10 +255,16 @@ func bestCacheBits(argb []uint32, quality int, refs []pixOrCopy, maxBits int, sc
 //go:noescape
 func rleSSE41(argb *uint32, n, xsize, i int, refs *pixOrCopy, room int) (count, next int)
 
+//go:noescape
+func rleAVX512(argb *uint32, n, xsize, i int, refs *pixOrCopy, room int) (count, next int)
+
 // backwardRefsRle is backwardRefsRleGo: the kernel parses from position i
 // until the end or until refs is full (the buffer then grows as in the Go
-// code), with a pixel equal to neither its left nor its top neighbor taken
-// as a literal at once and the match lengths compared 4 pixels at a time.
+// code). rleSSE41 takes a pixel equal to neither its left nor its top
+// neighbor as a literal at once and compares the match lengths 4 pixels at
+// a time; rleAVX512 finds the matches of 32 positions at once from masks of
+// the pixels equal to their neighbors, writes the literals before each
+// with masked stores, and measures the matches from the same masks.
 func backwardRefsRle(xsize, n int, argb []uint32, refs []pixOrCopy) []pixOrCopy {
 	if x86Level < cpuinfo.SSE41 || n < 1 || xsize < 1 {
 		return backwardRefsRleGo(xsize, n, argb, refs)

@@ -294,7 +294,9 @@ func TestKernelChunks(t *testing.T) {
 	}{
 		{"HashChainRunLevels", TestHashChainRunLevels},
 		{"HashChainRunStripes", TestHashChainRunStripes},
+		{"HashChainRunExtension", TestHashChainRunExtension},
 		{"BackwardRefsRleLevels", TestBackwardRefsRleLevels},
+		{"BackwardRefsRleWindows", TestBackwardRefsRleWindows},
 		{"BestCacheBitsLevels", TestBestCacheBitsLevels},
 		{"BestCacheBitsBadRefs", TestBestCacheBitsBadRefs},
 		{"SubtractGreenLevels", TestSubtractGreenLevels},
