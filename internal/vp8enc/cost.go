@@ -195,31 +195,36 @@ func (p *encProba) residualCostGo(ctx0 int, res *residual) int {
 	t := &costs[n][ctx0]
 	coeffs := res.coeffs
 	last := res.last
-	// The signs, magnitudes and contexts of the levels are data dependent:
-	// select with min() and masks rather than branch (levelCost, with the
-	// variable part clamped at maxVariableLevel, and ctx = min(level, 2)).
+	// Each level costs levelCost (the variable part clamped at
+	// maxVariableLevel) and picks the table of the next one by its context
+	// min(|level|, 2). The contexts follow the data, and a mispredicted
+	// branch costs more than the rest of an iteration, so they are summed
+	// from two comparisons (CSET or SETcc, no branch): with min() or an if
+	// the compiler branches, as it makes no conditional select for a value
+	// that goes into a load address (golang.org/issue/26306).
+	// min(v, maxVariableLevel) branches too, but levels above 67 are rare
+	// enough for it to be predicted.
 	for ; n < last; n++ {
 		v := absLevel(coeffs[n&15])
 		cost += int(levelFixedCosts[v&maxLevel]) + int(t[min(v, maxVariableLevel)])
-		t = &costs[encBands[(n+1)&15]&7][min(v, 2)]
+		t = &costs[encBands[(n+1)&15]&7][b2i(v != 0)+b2i(v > 1)]
 	}
 	// Last coefficient is always non-zero
 	v := absLevel(coeffs[n&15])
 	cost += int(levelFixedCosts[v&maxLevel]) + int(t[min(v, maxVariableLevel)])
 	if n < 15 {
-		ctx := 2
-		if v == 1 {
-			ctx = 1
-		}
+		ctx := 1 + b2i(v != 1) // 1 if v == 1, else 2
 		cost += bitCost(0, prob[encBands[n+1]&7][ctx][0])
 	}
 	return cost
 }
 
 // absLevel returns |v| (at most 32768) without a data-dependent branch.
+// It works on int, which the load already sign-extends to, as int32 would
+// cost two more sign extensions per level on 64-bit targets.
 func absLevel(v int16) uint {
-	a := int32(v)
-	m := a >> 31
+	a := int(v)
+	m := a >> 15 // 0 or -1, the sign of v
 	return uint((a ^ m) - m)
 }
 
