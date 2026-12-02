@@ -23,11 +23,11 @@
 
 #include "textflag.h"
 
-// SSE4.1 and AVX2 YUV->RGBA conversion with libwebp's fancy upsampler,
-// adapted from libwebp (BSD-3-Clause) src/dsp/upsampling_sse2.c
-// (UPSAMPLE_32PIXELS, GET_M) and src/dsp/yuv_sse2.c
-// (ConvertYUV444ToRGB_SSE2, PackAndStore4_SSE2), bit-exact with the Go
-// code in yuv.go (yuvPix, upsampleUV, sampleRowGo).
+// SSE4.1, AVX2 and AVX-512 YUV->RGBA conversion with libwebp's fancy
+// upsampler, adapted from libwebp (BSD-3-Clause)
+// src/dsp/upsampling_sse2.c (UPSAMPLE_32PIXELS, GET_M) and
+// src/dsp/yuv_sse2.c (ConvertYUV444ToRGB_SSE2, PackAndStore4_SSE2),
+// bit-exact with the Go code in yuv.go (yuvPix, upsampleUV, sampleRowGo).
 //
 // The conversion works on 16-bit lanes holding sample<<8 (the byte
 // unpacked into the high half of a word), so that PMULHUW by a 14-bit
@@ -42,7 +42,8 @@
 // VP8Clip8.
 //
 // The SSE4.1 kernels use legacy SSE encodings only; the AVX2 ones use VEX
-// encodings only and end with VZEROUPPER.
+// encodings only and the AVX-512 one (at the end) EVEX and VEX encodings,
+// the last two ending with VZEROUPPER.
 
 DATA yuvK19077<>+0(SB)/8, $0x4A854A854A854A85
 DATA yuvK19077<>+8(SB)/8, $0x4A854A854A854A85
@@ -566,5 +567,240 @@ saloop:
 	JMP saloop
 
 sadone:
+	VZEROUPPER
+	RET
+
+// ---- AVX-512 (VBMI) ---------------------------------------------------------
+//
+// upsampleRowsAVX2 on zmm registers: 64 pixels of each row per block. The
+// unpacks and packs of the conversion work within 128-bit lanes, so that
+// STORE64_Z's interleave of R, G, B and A gives pixels 4L..4L+3 of lane L
+// from bytes 16L..16L+3 of its inputs, 16+4L.. from 16L+4.., and so on.
+// Instead of reordering the four results, the inputs are put in that order
+// to begin with: byte p of the luma, chroma and alpha vectors holds pixel
+// 16*((p%16)/4) + 4*(p/16) + p%4 of the block (yuvZPerm), which the
+// VPERMB of the luma and alpha rows and the VPERMI2B that interleave the
+// upsampled chroma (yuvZU, yuvZV) do at no extra cost, and the four results
+// hold pixels 0-15, 16-31, 32-47 and 48-63.
+
+// yuvZPerm: VPERMB indices of that order.
+DATA yuvZPerm<>+0(SB)/8, $0x1312111003020100
+DATA yuvZPerm<>+8(SB)/8, $0x3332313023222120
+DATA yuvZPerm<>+16(SB)/8, $0x1716151407060504
+DATA yuvZPerm<>+24(SB)/8, $0x3736353427262524
+DATA yuvZPerm<>+32(SB)/8, $0x1b1a19180b0a0908
+DATA yuvZPerm<>+40(SB)/8, $0x3b3a39382b2a2928
+DATA yuvZPerm<>+48(SB)/8, $0x1f1e1d1c0f0e0d0c
+DATA yuvZPerm<>+56(SB)/8, $0x3f3e3d3c2f2e2d2c
+GLOBL yuvZPerm<>(SB), RODATA|NOPTR, $64
+
+// yuvZU and yuvZV: VPERMI2B indices interleaving the upsampled samples of
+// the even pixels (first table) and of the odd ones (second table), U in
+// the low and V in the high half of each, in that order.
+DATA yuvZU<>+0(SB)/8, $0x4909480841014000
+DATA yuvZU<>+8(SB)/8, $0x5919581851115010
+DATA yuvZU<>+16(SB)/8, $0x4b0b4a0a43034202
+DATA yuvZU<>+24(SB)/8, $0x5b1b5a1a53135212
+DATA yuvZU<>+32(SB)/8, $0x4d0d4c0c45054404
+DATA yuvZU<>+40(SB)/8, $0x5d1d5c1c55155414
+DATA yuvZU<>+48(SB)/8, $0x4f0f4e0e47074606
+DATA yuvZU<>+56(SB)/8, $0x5f1f5e1e57175616
+GLOBL yuvZU<>(SB), RODATA|NOPTR, $64
+
+DATA yuvZV<>+0(SB)/8, $0x6929682861216020
+DATA yuvZV<>+8(SB)/8, $0x7939783871317030
+DATA yuvZV<>+16(SB)/8, $0x6b2b6a2a63236222
+DATA yuvZV<>+24(SB)/8, $0x7b3b7a3a73337232
+DATA yuvZV<>+32(SB)/8, $0x6d2d6c2c65256424
+DATA yuvZV<>+40(SB)/8, $0x7d3d7c3c75357434
+DATA yuvZV<>+48(SB)/8, $0x6f2f6e2e67276626
+DATA yuvZV<>+56(SB)/8, $0x7f3f7e3e77377636
+GLOBL yuvZV<>(SB), RODATA|NOPTR, $64
+
+// CONV32_Z is CONV16_AVX on 32 pixels, the constants in Z16-Z24.
+#define CONV32_Z(YW, UW, VW, RW, TW) \
+	VPMULHUW Z16, YW, YW \
+	VPMULHUW Z17, VW, RW \
+	VPADDW YW, RW, RW \
+	VPSUBW Z18, RW, RW \
+	VPMULHUW Z19, UW, TW \
+	VPMULHUW Z21, VW, VW \
+	VPADDW VW, TW, TW \
+	VPMULHUW Z22, UW, UW \
+	VPADDUSW YW, UW, UW \
+	VPSUBUSW Z23, UW, UW \
+	VPADDW Z24, YW, YW \
+	VPSUBW TW, YW, YW \
+	VPSRAW $6, RW, RW \
+	VPSRAW $6, YW, YW \
+	VPSRLW $6, UW, UW
+
+// CONV64_Z is CONV32_AVX on 64 pixels: luma Z8, chroma UT, VT, giving R,
+// G, B bytes in Z6, Z0, Z2 (the order of the inputs). Z15 must be zero.
+// Clobbers Z0-Z8.
+#define CONV64_Z(UT, VT) \
+	VPUNPCKLBW Z8, Z15, Z0 \
+	VPUNPCKHBW Z8, Z15, Z1 \
+	VPUNPCKLBW UT, Z15, Z2 \
+	VPUNPCKHBW UT, Z15, Z3 \
+	VPUNPCKLBW VT, Z15, Z4 \
+	VPUNPCKHBW VT, Z15, Z5 \
+	CONV32_Z(Z0, Z2, Z4, Z6, Z7) \
+	CONV32_Z(Z1, Z3, Z5, Z8, Z7) \
+	VPACKUSWB Z8, Z6, Z6 \
+	VPACKUSWB Z1, Z0, Z0 \
+	VPACKUSWB Z3, Z2, Z2
+
+// ALPHA64_Z loads the 64 alpha bytes at (R12)(CX*1), in yuvZPerm order,
+// into Z9, or 0xff (Z28) when R12 is nil.
+#define ALPHA64_Z \
+	VMOVDQU64 Z28, Z9 \
+	TESTQ R12, R12 \
+	JZ 2(PC) \
+	VPERMB (R12)(CX*1), Z27, Z9
+
+// STORE64_Z interleaves R (Z6), G (Z0), B (Z2) and A (Z9) into 64 RGBA
+// pixels at (R11)(CX*4). Clobbers Z0-Z7.
+#define STORE64_Z \
+	VPUNPCKLBW Z0, Z6, Z1 \
+	VPUNPCKHBW Z0, Z6, Z3 \
+	VPUNPCKLBW Z9, Z2, Z4 \
+	VPUNPCKHBW Z9, Z2, Z5 \
+	VPUNPCKLWD Z4, Z1, Z0 \
+	VPUNPCKHWD Z4, Z1, Z6 \
+	VPUNPCKLWD Z5, Z3, Z2 \
+	VPUNPCKHWD Z5, Z3, Z7 \
+	VMOVDQU64 Z0, (R11)(CX*4) \
+	VMOVDQU64 Z6, 64(R11)(CX*4) \
+	VMOVDQU64 Z2, 128(R11)(CX*4) \
+	VMOVDQU64 Z7, 192(R11)(CX*4)
+
+// UPS64_Z is UPS32_AVX on 32 chroma samples (33 read) of U (low halves)
+// and V (high halves): from R10 (top U), R13 (top V), R11 (cur U) and DX
+// (cur V). Leaves the 64 upsampled samples, in yuvZPerm order, of the top
+// row in Z10 (U) and Z11 (V) and of the bottom row in Z12 (U) and Z13 (V).
+// Z14 holds 0x01 bytes, Z25/Z26 yuvZU/yuvZV. Clobbers Z0-Z9.
+#define UPS64_Z \
+	VMOVDQU (R10), Y0 \
+	VINSERTI64X4 $1, (R13), Z0, Z0 \
+	VMOVDQU 1(R10), Y1 \
+	VINSERTI64X4 $1, 1(R13), Z1, Z1 \
+	VMOVDQU (R11), Y2 \
+	VINSERTI64X4 $1, (DX), Z2, Z2 \
+	VMOVDQU 1(R11), Y3 \
+	VINSERTI64X4 $1, 1(DX), Z3, Z3 \
+	VPAVGB Z3, Z0, Z4 \
+	VPAVGB Z2, Z1, Z5 \
+	VPXORQ Z5, Z4, Z6 \
+	VPXORQ Z3, Z0, Z7 \
+	VPXORQ Z2, Z1, Z8 \
+	VPORQ Z8, Z7, Z9 \
+	VPORQ Z6, Z9, Z9 \
+	VPANDQ Z14, Z9, Z9 \
+	VPAVGB Z5, Z4, Z10 \
+	VPSUBB Z9, Z10, Z10 \
+	VPANDQ Z6, Z8, Z8 \
+	VPXORQ Z5, Z10, Z11 \
+	VPORQ Z11, Z8, Z8 \
+	VPANDQ Z14, Z8, Z8 \
+	VPAVGB Z5, Z10, Z5 \
+	VPSUBB Z8, Z5, Z5 \
+	VPANDQ Z6, Z7, Z7 \
+	VPXORQ Z4, Z10, Z11 \
+	VPORQ Z11, Z7, Z7 \
+	VPANDQ Z14, Z7, Z7 \
+	VPAVGB Z4, Z10, Z4 \
+	VPSUBB Z7, Z4, Z4 \
+	VPAVGB Z5, Z0, Z0 \
+	VPAVGB Z4, Z1, Z1 \
+	VPAVGB Z4, Z2, Z2 \
+	VPAVGB Z5, Z3, Z3 \
+	VMOVDQU64 Z25, Z10 \
+	VPERMI2B Z1, Z0, Z10 \
+	VMOVDQU64 Z26, Z11 \
+	VPERMI2B Z1, Z0, Z11 \
+	VMOVDQU64 Z25, Z12 \
+	VPERMI2B Z3, Z2, Z12 \
+	VMOVDQU64 Z26, Z13 \
+	VPERMI2B Z3, Z2, Z13
+
+// func upsampleRowsAVX512(topY, botY, topU, topV, curU, curV, topDst, botDst, topA, botA *byte, uvW int)
+//
+// upsampleRowsAVX2 with blocks of 64 pixels: blocks start at chroma index
+// j = 0, 32, 64, ..., the last one at uvW-33 (uvW >= 33), possibly
+// overlapping the previous one.
+//
+// Registers: SI/DI/R8/R9 topU/topV/curU/curV, BX last block start, AX
+// block start j, CX = 2j+1, R10/R11/R12 luma/output/alpha row (R10, R13,
+// R11, DX chroma pointers while upsampling). Z14 = 0x01 bytes, Z15 = 0,
+// Z16-Z19, Z21-Z24 the conversion constants, Z25/Z26 yuvZU/yuvZV, Z27
+// yuvZPerm, Z28 = 0xff bytes.
+TEXT ·upsampleRowsAVX512(SB), NOSPLIT, $0-88
+	MOVQ topU+16(FP), SI
+	MOVQ topV+24(FP), DI
+	MOVQ curU+32(FP), R8
+	MOVQ curV+40(FP), R9
+	MOVQ uvW+80(FP), BX
+	SUBQ $33, BX
+	MOVL $0x01010101, AX
+	VPBROADCASTD AX, Z14
+	VPXORQ Z15, Z15, Z15
+	MOVL $19077, AX
+	VPBROADCASTW AX, Z16
+	MOVL $26149, AX
+	VPBROADCASTW AX, Z17
+	MOVL $14234, AX
+	VPBROADCASTW AX, Z18
+	MOVL $6419, AX
+	VPBROADCASTW AX, Z19
+	MOVL $13320, AX
+	VPBROADCASTW AX, Z21
+	MOVL $33050, AX
+	VPBROADCASTW AX, Z22
+	MOVL $17685, AX
+	VPBROADCASTW AX, Z23
+	MOVL $8708, AX
+	VPBROADCASTW AX, Z24
+	VMOVDQU64 yuvZU<>(SB), Z25
+	VMOVDQU64 yuvZV<>(SB), Z26
+	VMOVDQU64 yuvZPerm<>(SB), Z27
+	VPTERNLOGD $0xff, Z28, Z28, Z28
+	XORQ AX, AX
+
+zblock:
+	CMPQ AX, BX
+	CMOVQGT BX, AX // clamp the last block to uvW-33
+	LEAQ (SI)(AX*1), R10
+	LEAQ (DI)(AX*1), R13
+	LEAQ (R8)(AX*1), R11
+	LEAQ (R9)(AX*1), DX
+	UPS64_Z
+	LEAQ 1(AX)(AX*1), CX
+
+	MOVQ topY+0(FP), R10
+	MOVQ topDst+48(FP), R11
+	MOVQ topA+64(FP), R12
+	VPERMB (R10)(CX*1), Z27, Z8
+	CONV64_Z(Z10, Z11)
+	ALPHA64_Z
+	STORE64_Z
+
+	MOVQ botY+8(FP), R10
+	TESTQ R10, R10
+	JZ znext
+	MOVQ botDst+56(FP), R11
+	MOVQ botA+72(FP), R12
+	VPERMB (R10)(CX*1), Z27, Z8
+	CONV64_Z(Z12, Z13)
+	ALPHA64_Z
+	STORE64_Z
+
+znext:
+	CMPQ AX, BX
+	JEQ zdone
+	ADDQ $32, AX
+	JMP zblock
+
+zdone:
 	VZEROUPPER
 	RET

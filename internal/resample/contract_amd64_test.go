@@ -24,6 +24,7 @@
 package resample
 
 import (
+	"encoding/binary"
 	"math/rand"
 	"slices"
 	"testing"
@@ -187,6 +188,126 @@ func TestShrinkKernelsContract(t *testing.T) {
 				freeSrc()
 			}
 		})
+	}
+}
+
+// TestShrink4Z16Contract runs shrink4Z16VBMI on records built from
+// arbitrary column tables (spans of 1 to maxShrink4W16Span pixels, any
+// weights, 1 to 48 pixels: every length of the last, partial record) over
+// source rows of exactly the spans' length, so that the last records
+// always read the copy of the end of the row, and over rows with up to 40
+// pixels more. The row, the copy, frow, acc and the records each end at an
+// inaccessible page (or the row starts after one).
+func TestShrink4Z16Contract(t *testing.T) {
+	if cpuinfo.Max < cpuinfo.AVX512 || !cpuinfo.X86.HasAVX512VBMI {
+		t.Skip("no AVX-512 VBMI")
+	}
+	tab := z16Tabs()
+	rnd := rand.New(rand.NewSource(34))
+	for it := 0; it < contractIters(); it++ {
+		n := 1 + rnd.Intn(48)
+		c, _, sum := contractShrinkCols(rnd, n, maxShrink4W16Span)
+		cols, freeCols := guardedWords(t, len(c), false)
+		copy(cols, c)
+		sw := sum
+		if it%2 == 0 {
+			sw += rnd.Intn(41)
+		}
+		src, freeSrc := guardedBytes(t, 4*sw, it%3 == 0)
+		copy(src, randomPixels(rnd, 4*sw))
+		rec, freeRec := guardedBytes(t, (n+3)/4*shrink4Z16RecordSize, false)
+		for i := range rec {
+			rec[i] = byte(rnd.Intn(256))
+		}
+		inside, tailAt := buildShrink4Z16Records(rec, cols, sw)
+		if inside > n/4 || tailAt > 4*sw || 4*sw-tailAt > z16TailMax {
+			t.Fatalf("%d pixels of %d: %d records inside, tail at %d", n, sw, inside, tailAt)
+		}
+		tail, freeTail := guardedBytes(t, z16TailSize, false)
+		for i := range tail {
+			tail[i] = byte(rnd.Intn(256))
+		}
+		copy(tail, src[tailAt:])
+		xSub, fx := contractWord(rnd), contractWord(rnd)
+		rows := newContractRows(t, rnd, 4*n)
+		rows.run(t, "shrink4Z16VBMI", func(frow, acc []uint32) {
+			var ap *uint32
+			if acc != nil {
+				ap = &acc[0]
+			}
+			shrink4Z16VBMI(&frow[0], ap, &src[0], &tail[0], &rec[0], inside, n, xSub, fx, tab)
+		}, func(frow, acc []uint32) {
+			shrinkRow4Go(frow, acc, src, cols, xSub, fx, [4]uint32{})
+		})
+		rows.free()
+		freeTail()
+		freeRec()
+		freeSrc()
+		freeCols()
+	}
+}
+
+// TestShrink4Z16Tail checks the bound on the end of the row that
+// shrink4Z16VBMI reads from a copy, for every geometry whose spans are at
+// most 16 pixels long, up to 600 pixels wide.
+func TestShrink4Z16Tail(t *testing.T) {
+	for sw := 1; sw <= 600; sw++ {
+		for dw := (sw + 15) / 16; dw <= sw; dw++ {
+			var rs Rescaler
+			rs.xAdd, rs.xSub, rs.srcWidth, rs.dstWidth = sw, dw, sw, dw
+			rs.cols = make([]uint32, 2*dw)
+			rs.initCols()
+			nmax := 0
+			for x := 0; x < dw; x++ {
+				nmax = max(nmax, int(rs.cols[2*x]))
+			}
+			if nmax > maxShrink4W16Span {
+				continue
+			}
+			rec := make([]byte, (dw+3)/4*shrink4Z16RecordSize)
+			_, tailAt := buildShrink4Z16Records(rec, rs.cols, sw)
+			if 4*sw-tailAt > 4*64 {
+				t.Fatalf("%d -> %d: the last %d bytes of the row are read from the copy", sw, dw, 4*sw-tailAt)
+			}
+		}
+	}
+}
+
+// TestZ16Tables checks the lookup tables of shrink4Z16VBMI against their
+// definition: for every pair of span lengths, the permutations of a region
+// of distinct bytes put each channel of each pixel of the spans in its
+// group, zero elsewhere, and the last pixels in their lanes.
+func TestZ16Tables(t *testing.T) {
+	tab := z16Tabs()
+	for k0 := 1; k0 <= 16; k0++ {
+		for k1 := 1; k1 <= 16; k1++ {
+			e := tab[z16PairOffset(k0, k1):][:z16PairSize]
+			k := [2]int{k0, k1}
+			for half := 0; half < 2; half++ {
+				m := binary.LittleEndian.Uint64(e[192+8*half:])
+				for i := 0; i < 64; i++ {
+					g, j := i/8, 8*half+i%8
+					sp, c := g/4, g%4
+					keep := j < k[sp]
+					if got := m>>i&1 == 1; got != keep {
+						t.Fatalf("%d, %d: mask bit %d of half %d is %v", k0, k1, i, half, got)
+					}
+					if want := 4*(sp*k0+j) + c; keep && int(e[64*half+i]&127) != want {
+						t.Fatalf("%d, %d: byte %d of half %d takes %d, want %d", k0, k1, i, half, e[64*half+i]&127, want)
+					}
+				}
+			}
+			for lane := 0; lane < 16; lane++ {
+				sp, c := lane%8/4, lane%4
+				want := 4*(k0-1) + c
+				if sp == 1 {
+					want = 4*(k0+k1-1) + c
+				}
+				if got := int(e[128+4*lane] & 127); got != want {
+					t.Fatalf("%d, %d: last pixel lane %d takes %d, want %d", k0, k1, lane, got, want)
+				}
+			}
+		}
 	}
 }
 

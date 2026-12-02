@@ -37,6 +37,11 @@ import (
 // it.
 var yuvLevel = cpuinfo.Max
 
+// yuvVBMI enables the AVX-512 fancy upsampler, which needs AVX512-VBMI
+// (VPERMB, VPERMI2B), at yuvLevel AVX512; tests also run that level
+// without it. Other builds ignore it.
+var yuvVBMI = cpuinfo.X86.HasAVX512VBMI
+
 // clipY is libwebp's VP8Clip8 for a 14-bit fixed point value v:
 // clamp(v >> 6, 0, 255). Out-of-range values are rare, so the branch is
 // cheaper than unconditional clamping.

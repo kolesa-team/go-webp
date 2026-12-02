@@ -22,45 +22,74 @@
 package vp8
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
-// withLevels runs fn as a subtest once per SIMD level this machine
-// supports (cpuinfo.Levels), with *lvl set to that level, and restores
-// *lvl afterwards. lvl is the selector of the kernels under test
-// (yuvLevel, filterLevel). On non-x86 machines only the "go" level exists
-// and the selector is ignored, so fn runs once on the platform's kernels.
+// testLevel is one configuration of a kernel selector: a level and, for
+// yuvLevel at AVX512, whether the kernels needing AVX512-VBMI may run.
+type testLevel struct {
+	name  string
+	level cpuinfo.Level
+	vbmi  bool
+}
+
+// testLevels returns the configurations of the selector lvl: every level
+// this machine supports (cpuinfo.Levels) and, for yuvLevel on a machine
+// with AVX512-VBMI, the AVX512 level once more without it.
+func testLevels(lvl *cpuinfo.Level) []testLevel {
+	var ls []testLevel
+	for _, l := range cpuinfo.Levels() {
+		ls = append(ls, testLevel{l.String(), l, cpuinfo.X86.HasAVX512VBMI})
+	}
+	if lvl == &yuvLevel && cpuinfo.X86.HasAVX512VBMI {
+		ls = append(ls, testLevel{"avx512-novbmi", cpuinfo.AVX512, false})
+	}
+	return ls
+}
+
+// set selects l on lvl and returns a function restoring the previous
+// configuration.
+func (l testLevel) set(lvl *cpuinfo.Level) (restore func()) {
+	level, vbmi := *lvl, yuvVBMI
+	*lvl = l.level
+	if lvl == &yuvLevel {
+		yuvVBMI = l.vbmi
+	}
+	return func() { *lvl, yuvVBMI = level, vbmi }
+}
+
+// withLevels runs fn as a subtest once per configuration of the selector
+// lvl (testLevels: yuvLevel, filterLevel), and restores it afterwards. On
+// non-x86 machines only the "go" level exists and the selector is ignored,
+// so fn runs once on the platform's kernels.
 func withLevels(t *testing.T, lvl *cpuinfo.Level, fn func(t *testing.T)) {
 	t.Helper()
-	saved := *lvl
-	defer func() { *lvl = saved }()
-	for _, l := range cpuinfo.Levels() {
-		*lvl = l
-		t.Run(l.String(), fn)
+	for _, l := range testLevels(lvl) {
+		restore := l.set(lvl)
+		t.Run(l.name, fn)
+		restore()
 	}
 }
 
-// forLevels calls fn once per supported level with *lvl set to it, for
-// fuzz targets (which cannot start subtests); fn gets the level name for
-// its failure messages.
+// forLevels calls fn once per configuration of lvl, for fuzz targets
+// (which cannot start subtests); fn gets the configuration's name for its
+// failure messages.
 func forLevels(lvl *cpuinfo.Level, fn func(level string)) {
-	saved := *lvl
-	defer func() { *lvl = saved }()
-	for _, l := range cpuinfo.Levels() {
-		*lvl = l
-		fn(l.String())
+	for _, l := range testLevels(lvl) {
+		func() {
+			defer l.set(lvl)()
+			fn(l.name)
+		}()
 	}
 }
 
-// benchLevels runs fn as a sub-benchmark per supported level.
+// benchLevels runs fn as a sub-benchmark per configuration of lvl.
 func benchLevels(b *testing.B, lvl *cpuinfo.Level, fn func(b *testing.B)) {
-	saved := *lvl
-	defer func() { *lvl = saved }()
-	for _, l := range cpuinfo.Levels() {
-		*lvl = l
-		b.Run(fmt.Sprint(l), fn)
+	for _, l := range testLevels(lvl) {
+		restore := l.set(lvl)
+		b.Run(l.name, fn)
+		restore()
 	}
 }

@@ -25,18 +25,33 @@ package resample
 
 import (
 	"encoding/binary"
+	"sync"
 	"unsafe"
 
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
-// SSE4.1 and AVX2 kernels (rescaler_amd64.s), bit-exact with the Go ones.
-// The level is picked at run time: x86Level (the machine's best level;
-// tests lower it to run every level against the Go kernels). A rescaler
-// records the level it was initialized with, so that its kernels and its
-// record tables always agree. The AVX512 level runs the AVX2 kernels: zmm
-// forms of the windowed 4-channel shrink (four destination pixels per
-// step) measured 6-7% slower than AVX2 on Zen 4.
+// SSE4.1, AVX2 and AVX-512 kernels (rescaler_amd64.s), bit-exact with the
+// Go ones. The level is picked at run time: x86Level (the machine's best
+// level; tests lower it to run every level against the Go kernels). A
+// rescaler records the level it was initialized with, so that its kernels
+// and its record tables always agree. The AVX512 level has one kernel of
+// its own, the 4-channel shrink of spans of up to 16 pixels
+// (shrink4Z16VBMI), which needs AVX512-VBMI too; everything else, and that
+// shrink without VBMI, runs the AVX2 kernels (wider forms of the other
+// kernels would not show in a whole decode: see the AVX-512 notes in
+// rescaler_amd64.s).
+//
+// shrink4Z16VBMI runs on every CPU with AVX512-VBMI but has only been
+// measured on Zen 5 (EPYC 4345P, full-width 512-bit units): 221 ns per
+// 3000 -> 320 row against 332-334 ns for shrink4W16AVX2 (-34%), and 8.7-9.2%
+// off a lossless 3000x2000 decode scaled to 320x240. It has not been
+// measured on Zen 4, which runs a 512-bit op as two 256-bit halves, nor on
+// Intel CPUs. On Zen 4c (EPYC 8024P) earlier zmm forms of the windowed
+// shrink (four destination pixels per step) measured 6-7% slower than
+// AVX2, and one of them, re-built on Zen 5 (one 64-byte window per span,
+// VPERMI2B transpose and VPSADBW), took 27% less time than AVX2 there; so
+// this kernel may be slower than AVX2 on Zen 4 too.
 //
 // The Go wrappers below check every length the assembly relies on; the
 // column-table invariants they depend on (spans of at least one pixel that
@@ -46,6 +61,10 @@ import (
 
 // x86Level is the SIMD level of the kernels.
 var x86Level = cpuinfo.Max
+
+// x86VBMI enables shrink4Z16VBMI, which needs AVX512-VBMI (VPERMI2B), at
+// x86Level AVX512. A variable for tests.
+var x86VBMI = cpuinfo.X86.HasAVX512VBMI
 
 // Kernel selection, see initArch.
 const (
@@ -58,6 +77,7 @@ const (
 	kindShrink1S
 	kindExpand1
 	kindExpand4
+	kindShrink4Z16
 )
 
 const (
@@ -80,6 +100,16 @@ const (
 	// expand1RecordSize is the record size, in bytes, of the 1-channel
 	// expansion per 8 destination pixels (see buildExpand1Records).
 	expand1RecordSize = 96
+	// shrink4Z16RecordSize is the record size, in bytes, of the AVX-512
+	// 4-channel shrink per 4 destination pixels (see
+	// buildShrink4Z16Records).
+	shrink4Z16RecordSize = 32
+	// z16TailMax is the longest end of a source row, in bytes, whose
+	// regions shrink4Z16VBMI reads from a copy (see
+	// buildShrink4Z16Records); the copy has room for a whole region after
+	// it, z16TailSize bytes in all.
+	z16TailMax  = 4 * 96
+	z16TailSize = z16TailMax + 128
 )
 
 // archState records which assembly kernel a rescaler uses and how far:
@@ -90,15 +120,25 @@ type archState struct {
 	level   cpuinfo.Level
 	asmOuts int
 	asmSrc  int
-	records []byte // kindShrink1P/S, kindExpand1: one record per 8 destination pixels
+	records []byte // kindShrink1P/S, kindExpand1: one record per 8 destination pixels; kindShrink4Z16: per 4
+	// kindShrink4Z16: the leading records whose 4 pixels exist and whose
+	// regions are inside the row, the offset in the row from which the
+	// regions of the others are read from tail (a copy), and the tables.
+	inside int
+	tailAt int
+	tail   []byte
+	z16    *z16Tables
 }
 
 // archTableSize is the room for the record tables, in uint32 cells.
 func archTableSize(dstWidth, numChannels int) int {
-	if numChannels != 1 {
-		return 0
+	switch {
+	case numChannels == 1:
+		return dstWidth / 8 * shrink1SRecordSize / 4
+	case numChannels == 4 && x86Level >= cpuinfo.AVX512 && x86VBMI:
+		return ((dstWidth+3)/4*shrink4Z16RecordSize + z16TailSize) / 4
 	}
-	return dstWidth / 8 * shrink1SRecordSize / 4
+	return 0
 }
 
 // initArch picks the kernel for r's geometry at the current x86Level; tab
@@ -147,6 +187,9 @@ func (r *Rescaler) initArch(tab []uint32) {
 		// The windowed kernels do pairs of destination pixels and read
 		// 8 or 16 pixels from each span start.
 		switch {
+		case lvl >= cpuinfo.AVX512 && x86VBMI && nmax <= maxShrink4W16Span && r.initShrink4Z16Records(tab):
+			// Records of four destination pixels, the whole row.
+			return
 		case lvl >= cpuinfo.AVX2 && nmax <= maxShrink4W8Span:
 			a.kind = kindShrink4W8
 			a.asmOuts, a.asmSrc = lead(8)
@@ -273,6 +316,150 @@ func buildShrink1SRecords(rec []byte, cols []uint32, srcWidth int) {
 	}
 }
 
+// initShrink4Z16Records builds the records of shrink4Z16VBMI for the whole
+// row, one per 4 destination pixels (the last one possibly partial), and
+// sets the kernel up; it reports whether it did, which it always does when
+// the spans tile the row (as the column table's do).
+func (r *Rescaler) initShrink4Z16Records(tab []uint32) bool {
+	a := &r.arch
+	n := (r.dstWidth + 3) / 4 * shrink4Z16RecordSize
+	if 4*len(tab) < n+z16TailSize {
+		panic("resample: short record table")
+	}
+	b := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(tab))), n+z16TailSize)
+	inside, tailAt := buildShrink4Z16Records(b[:n], r.cols[:2*r.dstWidth], r.srcWidth)
+	if 4*r.srcWidth-tailAt > z16TailMax {
+		return false
+	}
+	a.kind = kindShrink4Z16
+	a.records, a.tail = b[:n:n], b[n:]
+	a.inside, a.tailAt = inside, tailAt
+	a.asmOuts, a.asmSrc = r.dstWidth, r.srcWidth
+	a.z16 = z16Tabs()
+	return true
+}
+
+// buildShrink4Z16Records fills one 32-byte record per 4 destination pixels
+// of cols (spans of 1 to 16 pixels of a 4-channel source row of srcWidth
+// pixels). The 4 pixels make two pairs, A (pixels 0, 1) and B (2, 3); the
+// spans of a pair are read as one 128-byte region from the start of its
+// first span, and permuted by the entry of z16Tables for their lengths:
+//
+//	[ 0: 8) the byte offsets of the regions of pairs A and B
+//	[ 8:16) the byte offsets of the entries of pairs A and B in z16Tables
+//	[16:32) the 4 na
+//
+// The pixels past the end of cols, in the last record, count as spans of
+// one pixel starting at the end of the spans, with na 0.
+//
+// It returns the number of leading records whose 4 pixels exist and whose
+// regions are inside the row, whose region offsets are offsets in the row,
+// and the byte offset in the row of the first region of the other records
+// (4*srcWidth if there are none), from which their region offsets count:
+// the kernel reads their regions from a copy of the end of the row, so
+// that it never reads past the row. (Masked loads would not fault there,
+// but on Zen 5 a masked load whose left-out bytes reach into a page that
+// is not mapped yet is slow every time: a 1024 -> 300 row ending at a page
+// end took 2.8 times as long as other rows.) When the spans tile the row,
+// that end is under 64 pixels long: the first record left has a region
+// that starts in the last 32 pixels, or is a partial quad of at most 3
+// spans.
+func buildShrink4Z16Records(rec []byte, cols []uint32, srcWidth int) (inside, tailAt int) {
+	n := len(cols) / 2
+	quads := (n + 3) / 4
+	inside = quads
+	start := 0
+	for q := 0; q < quads; q++ {
+		r := rec[q*shrink4Z16RecordSize : (q+1)*shrink4Z16RecordSize]
+		var k [4]int
+		for j := range k {
+			x := 4*q + j
+			k[j] = 1
+			var na uint32
+			if x < n {
+				k[j], na = int(cols[2*x]), cols[2*x+1]
+			}
+			if j%2 == 0 {
+				binary.LittleEndian.PutUint32(r[2*j:], uint32(4*start))
+				if start+32 > srcWidth {
+					inside = min(inside, q)
+				}
+			}
+			binary.LittleEndian.PutUint32(r[16+4*j:], na)
+			if x < n {
+				start += k[j]
+			}
+		}
+		if 4*q+4 > n {
+			inside = min(inside, q)
+		}
+		binary.LittleEndian.PutUint32(r[8:], uint32(z16PairOffset(k[0], k[1])))
+		binary.LittleEndian.PutUint32(r[12:], uint32(z16PairOffset(k[2], k[3])))
+	}
+	tailAt = 4 * srcWidth
+	if inside < quads {
+		tailAt = int(binary.LittleEndian.Uint32(rec[inside*shrink4Z16RecordSize:]))
+	}
+	for q := inside; q < quads; q++ {
+		r := rec[q*shrink4Z16RecordSize:]
+		for p := 0; p < 2; p++ {
+			binary.LittleEndian.PutUint32(r[4*p:], binary.LittleEndian.Uint32(r[4*p:])-uint32(tailAt))
+		}
+	}
+	return inside, tailAt
+}
+
+// z16Tables are the lookup tables of shrink4Z16VBMI: an entry of
+// z16PairSize bytes for each pair of span lengths k0, k1 (1 to 16), at
+// z16PairOffset(k0, k1):
+//
+//	[  0:128) VPERMI2B indices taking pixels 0-7 (the first 64 bytes),
+//	          then 8-15, of both spans from their 128-byte region: byte
+//	          8g+j (g = 4s+c) selects channel c of pixel j (or 8+j) of
+//	          span s
+//	[128:192) VPERMI2B indices of the last pixels of the spans: 32-bit
+//	          lane 4s+c, and 8+4s+c, holds in its low byte the position of
+//	          channel c of the last pixel of span s in the region
+//	[192:208) the zeroing masks of the permutations of pixels 0-7 and of
+//	          pixels 8-15: per span, 32 bits (the low half for the first
+//	          span) keeping the first min(k, 8), then k-8, bytes of each
+//	          of its four 8-byte channel groups
+type z16Tables [16 * 16 * z16PairSize]byte
+
+const z16PairSize = 256
+
+// z16PairOffset returns the offset of the entry for spans of k0 and k1
+// pixels.
+func z16PairOffset(k0, k1 int) int { return ((k0-1)*16 + k1 - 1) * z16PairSize }
+
+// z16Tabs builds the tables on first use (only machines with AVX512-VBMI
+// need them).
+var z16Tabs = sync.OnceValue(func() *z16Tables {
+	t := new(z16Tables)
+	group := func(k int) uint64 { return (uint64(1)<<max(min(k, 8), 0) - 1) * 0x01010101 }
+	for k0 := 1; k0 <= 16; k0++ {
+		for k1 := 1; k1 <= 16; k1++ {
+			e := t[z16PairOffset(k0, k1):][:z16PairSize]
+			for half := 0; half < 2; half++ {
+				for i := 0; i < 64; i++ {
+					g, j := i/8, i%8
+					s, c := g/4, g%4
+					e[64*half+i] = byte(4*(s*k0+8*half+j) + c)
+				}
+			}
+			for c := 0; c < 4; c++ {
+				for h := 0; h < 2; h++ {
+					e[128+4*(8*h+c)] = byte(4*(k0-1) + c)
+					e[128+4*(8*h+4+c)] = byte(4*(k0+k1-1) + c)
+				}
+			}
+			binary.LittleEndian.PutUint64(e[192:], group(k0)|group(k1)<<32)
+			binary.LittleEndian.PutUint64(e[200:], group(k0-8)|group(k1-8)<<32)
+		}
+	}
+	return t
+})
+
 // initExpand1Records builds the records of the 1-channel expansion kernels
 // for every whole block of 8 destination pixels.
 func (r *Rescaler) initExpand1Records(tab []uint32) {
@@ -317,7 +504,7 @@ func buildExpand1Records(rec []byte, cols []uint32, srcWidth int) {
 
 func (r *Rescaler) shrinkRow(src []byte, acc []uint32) {
 	switch r.arch.kind {
-	case kindShrink4, kindShrink4W8, kindShrink4W16:
+	case kindShrink4, kindShrink4W8, kindShrink4W16, kindShrink4Z16:
 		r.shrinkRow4(src, acc)
 	case kindShrink1, kindShrink1P, kindShrink1S:
 		r.shrinkRow1(src, acc)
@@ -352,7 +539,8 @@ func (r *Rescaler) shrinkRow4(src []byte, acc []uint32) {
 	// The last span the kernel handles starts at most at pixel
 	// srcWidth-4 (16-byte loads), srcWidth-8 (W8, 32-byte loads) or
 	// srcWidth-16 (W16, two 32-byte loads), see initArch; all other reads
-	// are inside the spans, src[:4*s].
+	// are inside the spans, src[:4*s]. The AVX-512 kernel reads whole
+	// regions inside src or inside a copy of its end (below).
 	src, frow, acc, ap := r.asmRows(src, acc)
 	cols := r.cols[:2*r.dstWidth]
 	switch r.arch.kind {
@@ -365,6 +553,19 @@ func (r *Rescaler) shrinkRow4(src []byte, acc []uint32) {
 		} else {
 			shrink4W16AVX2(&frow[0], ap, &src[0], &cols[0], n/2, xSub, fx)
 		}
+	case kindShrink4Z16:
+		// The records hold whole regions inside src for the first a.inside
+		// records and, for the others, whole regions inside the copy of
+		// src[a.tailAt:] in a.tail, and entry offsets inside z16Tables
+		// (buildShrink4Z16Records, initShrink4Z16Records); the kernel masks
+		// the stores of the last record at n pixels.
+		a := &r.arch
+		if n != r.dstWidth || len(a.records) != (n+3)/4*shrink4Z16RecordSize || a.inside > n/4 ||
+			len(a.tail) != z16TailSize || len(src)-a.tailAt > z16TailMax || a.z16 == nil {
+			panic("resample: bad record table")
+		}
+		copy(a.tail, src[a.tailAt:])
+		shrink4Z16VBMI(&frow[0], ap, &src[0], &a.tail[0], &a.records[0], a.inside, n, xSub, fx, a.z16)
 	default:
 		shrinkRow4SSE41(&frow[0], ap, &src[0], &cols[0], n, xSub, fx)
 	}
@@ -451,6 +652,15 @@ func shrink4W8AVX2(frow, acc *uint32, src *byte, cols *uint32, pairs int, xSub, 
 
 //go:noescape
 func shrink4W16AVX2(frow, acc *uint32, src *byte, cols *uint32, pairs int, xSub, fx uint32)
+
+// shrink4Z16VBMI imports destination pixels [0, n) of a 4-channel shrink
+// from the (n+3)/4 records at rec (see buildShrink4Z16Records): the first
+// inside ones with their regions in the source row at src, the others with
+// their regions in tail and their stores masked at n pixels. It reads 128
+// bytes at each region offset. tab is z16Tabs().
+//
+//go:noescape
+func shrink4Z16VBMI(frow, acc *uint32, src, tail *byte, rec *byte, inside, n int, xSub, fx uint32, tab *z16Tables)
 
 // shrinkRow1SSE41 is shrinkRow4SSE41 for 1 channel and spans of any
 // length: every span must start at least 16 bytes before the end of src.
