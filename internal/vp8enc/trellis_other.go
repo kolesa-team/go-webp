@@ -19,16 +19,19 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//go:build !amd64 || purego
+//go:build !(amd64 || arm64) || purego
 
 package vp8enc
 
-// trellisScratch and i16Batch are the workspaces of the vector trellis,
-// which this build does not have.
+// trellisScratch, i16Batch and trellisMatrix are the data of the vector
+// trellis, which this build does not have.
 type (
 	trellisScratch struct{}
 	i16Batch       struct{}
+	trellisMatrix  struct{}
 )
+
+func (*trellisMatrix) prepare(*matrix) {}
 
 // trellisModes reports that there is no vector trellis: the 10 intra4
 // candidates take trellisQuantizeBlock one by one.

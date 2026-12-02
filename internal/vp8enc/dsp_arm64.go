@@ -27,7 +27,8 @@ package vp8enc
 // written in dsp_arm64.s. The wrappers below check every bound before
 // calling the assembly, which then reads and writes exactly the bytes the
 // reference implementation touches. All kernels are bit-exact with the Go
-// reference code, so the encoder output does not depend on the build.
+// reference code, so the encoder output does not depend on the build. The
+// trellis quantization of method 6 has its own kernel (trellis_arm64.s).
 
 // vecKernels tells the mode search to call the batched entry points (one
 // call per macroblock or per intra4 sub-block) rather than loop over the

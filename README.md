@@ -525,8 +525,9 @@ cgo):
   unfilters;
 - scaling (`Scale`): libwebp's rescaler and the alpha premultiplication;
 - lossy encoding: forward and inverse DCT, quantization, distortion
-  metrics, intra prediction and the analysis histogram, and on amd64 also
-  the residual cost estimate of the mode decision;
+  metrics, intra prediction and the analysis histogram, the trellis
+  quantization of method 6 (NEON on arm64, AVX-512 on amd64), and on
+  amd64 also the residual cost estimate of the mode decision;
 - lossless encoding: predictor residuals, subtract-green, the entropy
   estimates, the hash-chain match search, the RLE, LZ77 and colour cache
   passes, the histograms and the entropy-coded writer, and on amd64 also
@@ -539,9 +540,9 @@ system saves the vector registers):
 
 | Level | CPUs | What runs at this level |
 |---|---|---|
-| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel |
+| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has only an AVX-512 version: below that level method 6 runs it as Go code |
 | AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels |
-| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossless decoder's palette lookups, with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later); every other kernel runs its AVX2 version, as wider ones were not at least 10% faster |
+| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6); the lossless decoder's palette lookups, with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later); every other kernel runs its AVX2 version, as a wider one is kept only if it makes a whole encode or decode at least 5% faster |
 
 CPUs without SSE4.1 (or, for the lossy encoder, POPCNT) run the pure Go
 code.
@@ -826,8 +827,10 @@ complexes with a 16 MB L3 cache each, SMT off, `performance` frequency
 governor), 62 GiB RAM, Ubuntu 24.04 (Linux 6.8), Go 1.27.1, linux/amd64,
 libwebp 1.6.0 built from source; measured on 2026-11-19 with nothing else
 running, the same method and the same `benchmarks/run.sh` as above. The
-CPU has AVX-512 with VBMI, so v2 runs its AVX-512 level, which for every
-kernel but the lossless decoder's palette lookups is the AVX2 code.
+CPU has AVX-512 with VBMI, so v2 runs its AVX-512 level. In the version
+measured here that level ran the AVX2 code for every kernel but the
+lossless decoder's palette lookups (the trellis quantization of method 6
+has had an AVX-512 kernel since).
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (assembly) |
 |---|---|---|---|

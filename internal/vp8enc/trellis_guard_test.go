@@ -19,7 +19,7 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//go:build (darwin || linux) && !purego
+//go:build (amd64 || arm64) && (darwin || linux) && !purego
 
 package vp8enc
 
@@ -28,8 +28,6 @@ import (
 	"math/rand"
 	"testing"
 	"unsafe"
-
-	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
 // guardSlot is room for one object of size bytes next to a guard page
@@ -42,23 +40,21 @@ func newGuardSlot(tb testing.TB, size, maxSkew int) guardSlot {
 	return guardSlot{guarded(tb, size, 0, true), guarded(tb, size+maxSkew, 0, false)}
 }
 
-// TestTrellisKernelGuardPages runs trellisModesAVX512 with everything it
+// TestTrellisKernelGuardPages runs the trellis kernel with everything it
 // follows a pointer to next to an inaccessible page: the block and the
 // levels of every lane, the cost and probability tables of the
 // coefficient type, the matrix, the arguments and the scratch area. Each
 // either ends exactly at a guard page or starts right after one, skewed
 // by a random multiple of its alignment, so a load past the end of a
-// table (a gather whose clamp is off by one, the 64-byte VPERMI2W loads of
-// the context tables) or a block faults instead of reading the memory next
-// to it. The results are compared with trellisQuantizeBlock. The kernel's
+// table (a gather or a memory lookup whose clamp is off by one, the
+// 64-byte VPERMI2W loads of the AVX-512 kernel or the 32-byte loads of
+// the NEON kernel from the context tables) or a block faults instead of
+// reading the memory next to it. The results are compared with trellisQuantizeBlock. The kernel's
 // global tables (levelFixedCosts, kZigzag, encBands, entropyCost) stay
 // where the linker put them; TestTrellisModesLevels checks their clamps.
 func TestTrellisKernelGuardPages(t *testing.T) {
-	if x86MaxLevel < cpuinfo.AVX512 {
-		t.Skip("no AVX512 level")
-	}
-	defer func() { x86Level = x86MaxLevel }()
-	x86Level = cpuinfo.AVX512
+	defer restoreTrellisSetting()
+	useTrellisKernel(t)
 	rng := rand.New(rand.NewSource(23))
 	e := new(encoder)
 	var it iterator
@@ -120,7 +116,7 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 		var ctx [16]int
 		for m := 0; m < lanes; m++ {
 			fillCoeffs(rng, inRef[m][:])
-			if rng.Intn(8) == 0 { // large levels: the gathers and their clamps
+			if rng.Intn(8) == 0 { // large levels: the memory lookups and their clamps
 				for i := range inRef[m] {
 					inRef[m][i] = int16(rng.Intn(65536) - 32768)
 				}
@@ -146,7 +142,7 @@ func TestTrellisKernelGuardPages(t *testing.T) {
 				nzRef |= 1 << uint(m)
 			}
 		}
-		nz := trellisModesAVX512(a, w)
+		nz := trellisKernel(a, w)
 		if nz != nzRef {
 			t.Fatalf("iter %d (type %d, %d lanes, q %d, lambda %d): nz %#x, want %#x", iter, ctype, lanes, q, lambda, nz, nzRef)
 		}

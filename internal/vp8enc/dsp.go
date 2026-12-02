@@ -649,7 +649,11 @@ type matrix struct {
 	// trellisOK is set when the vector trellis (trellisModes) computes
 	// the distortion terms of trellisQuantizeBlock exactly in 32 bits
 	// (see trellisVecOK); trellisTQ is then the largest |coefficient|
-	// that does not extend the trellis (isqrt(q[1]*q[1]/4)).
+	// that does not extend the trellis (isqrt(q[1]*q[1]/4)). trellis is
+	// what the trellis kernel of the architecture keeps of the matrix, if
+	// anything (see trellisMatrix.prepare; not the last field, so that an
+	// empty one takes no room).
+	trellis   trellisMatrix
 	trellisOK bool
 	trellisTQ uint16
 }
@@ -672,6 +676,7 @@ func (m *matrix) prepareVec() {
 		}
 	}
 	m.trellisOK, m.trellisTQ = trellisVecOK(m)
+	m.trellis.prepare(m)
 }
 
 // trellisVecOK tells whether a vector trellis working on 32-bit lanes
