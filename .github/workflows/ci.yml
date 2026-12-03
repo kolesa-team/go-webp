@@ -284,6 +284,9 @@ jobs:
       # Same scope as "make interop": the internal packages have interop
       # tests too.
       - run: go test -tags interop -run Interop ./...
+      # And the pure Go code, which the other tests compare each kernel
+      # with.
+      - run: go test -tags interop,purego -run Interop ./...
 
   interop-arm64:
     # The same conformance tests on native linux/arm64, where the NEON
@@ -310,3 +313,6 @@ jobs:
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
       - run: dwebp -version && cwebp -version
       - run: go test -tags interop -run Interop ./...
+      # And the pure Go code, which the other tests compare each kernel
+      # with.
+      - run: go test -tags interop,purego -run Interop ./...
