@@ -618,10 +618,15 @@ Other differences worth knowing:
   to 2.5% larger at equal RGB PSNR, as for opaque pictures).
   `Options.UseSharpYuv` and the flags 2 and 4 of `Preprocessing`
   (dithered and sharp conversion from RGB) do not apply to these two
-  types, as in libwebp for YUV input. Transparent areas are handled as
-  for RGB sources: unless `Exact` is set, what fully transparent pixels
-  hide is flattened (libwebp's `WebPCleanupTransparentArea`), and, with or
-  without `Exact`, where the chroma of a 2x2 block of pixels is averaged
+  types, as in libwebp for YUV input; `PresetPhoto`, which sets the
+  flag 2, therefore no longer dithers `*image.NYCbCrA` pictures as v2.0.x
+  did. To keep that conversion, convert the picture to `*image.NRGBA`
+  first, as v2.0.x did: `color.YCbCrToRGB` of each pixel's samples, with
+  its alpha sample as is (`draw.Draw` and `At` go through premultiplied
+  colors, see below). Transparent areas are handled as for RGB sources:
+  unless `Exact` is set, what fully transparent pixels hide is flattened
+  (libwebp's `WebPCleanupTransparentArea`), and, with or without `Exact`,
+  where the chroma of a 2x2 block of pixels is averaged
   from several samples (ratios other than 4:2:0, and 4:2:0 sub-images at
   an odd origin) the samples are weighted by the pixels' alpha, so that
   hidden colors do not tint the visible pixels next to them. The

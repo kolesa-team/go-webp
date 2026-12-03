@@ -131,7 +131,11 @@ type Config struct {
 	// Preprocessing in [0, 7]: bit 0 segment smoothing, bit 1 dithering,
 	// bit 2 sharp YUV conversion (lossy). Bits 1 and 2 change the
 	// conversion from RGB, which *image.YCbCr and *image.NYCbCrA sources
-	// skip.
+	// skip, also with PresetPhoto, which sets bit 1 (up to v2.0.3, an
+	// *image.NYCbCrA went through RGB and was dithered). To have them
+	// apply, convert the picture to *image.NRGBA first; v2.0.3 converted
+	// each pixel with color.YCbCrToRGB and kept its alpha sample as is,
+	// while draw.Draw and At go through premultiplied colors.
 	Preprocessing int
 	// Partitions is log2 of the number of token partitions in [0, 3]
 	// (lossy). As in libwebp it is ignored (a single partition is written)
@@ -196,7 +200,8 @@ type Config struct {
 	// UseDeltaPalette is accepted for compatibility; it has no effect.
 	UseDeltaPalette bool
 	// UseSharpYUV uses the slower but sharper RGB->YUV conversion (lossy),
-	// which *image.YCbCr and *image.NYCbCrA sources skip.
+	// which *image.YCbCr and *image.NYCbCrA sources skip (see
+	// Preprocessing).
 	UseSharpYUV bool
 }
 
