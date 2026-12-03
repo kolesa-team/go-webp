@@ -256,6 +256,57 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 	}
 }
 
+// TestNewDecoderBytesOverlap checks DecodeInto and DecodeIntoContext into
+// a dst whose memory overlaps the data of NewDecoderBytes, as when one
+// buffer holds both: data is left as it was, so that the next decode of it
+// works too, and the bytes of dst before data are used when they are
+// enough (keeping the capacity of dst), a new buffer otherwise.
+func TestNewDecoderBytesOverlap(t *testing.T) {
+	for _, name := range []string{"m4_q75.webp", "100x150_lossless.webp", "100x150_lossy.webp", "webp-logo-lossy.webp", "webp-logo-lossless.webp"} {
+		data := readFile(t, name)
+		want := decode(t, data, nil)
+		n := len(want.Pix)
+		for _, layout := range []struct {
+			in, dst int // offsets in the buffer
+			reuse   bool
+		}{
+			{0, 0, false}, {0, len(data) / 2, false}, {0, len(data) - 1, false}, // dst starts inside data
+			{n / 2, 0, false},    // data starts inside the 4*w*h bytes of dst
+			{n, 0, true},         // data in the capacity of dst, past its 4*w*h bytes
+			{0, len(data), true}, // dst right after data
+		} {
+			buf := make([]byte, layout.in+len(data)+n)
+			in := buf[layout.in : layout.in+len(data)]
+			copy(in, data)
+			d, err := NewDecoderBytes(in, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, decodeInto := range []func(*image.NRGBA) (*image.NRGBA, error){
+				d.DecodeInto,
+				func(dst *image.NRGBA) (*image.NRGBA, error) { return d.DecodeIntoContext(context.Background(), dst) },
+			} {
+				dst := &image.NRGBA{Pix: buf[layout.dst:layout.dst]}
+				got, err := decodeInto(dst)
+				msg := fmt.Sprintf("%s, data at %d, dst at %d, call %d", name, layout.in, layout.dst, i)
+				if err != nil {
+					t.Fatalf("%s: %v", msg, err)
+				}
+				if got != dst || !bytes.Equal(dst.Pix, want.Pix) || dst.Rect != want.Rect || dst.Stride != want.Stride {
+					t.Fatalf("%s: wrong picture", msg)
+				}
+				if !bytes.Equal(in, data) {
+					t.Fatalf("%s: the input was overwritten", msg)
+				}
+				reused := &dst.Pix[0] == &buf[layout.dst] && cap(dst.Pix) == len(buf)-layout.dst
+				if reused != layout.reuse {
+					t.Fatalf("%s: dst reused in place %v, want %v", msg, reused, layout.reuse)
+				}
+			}
+		}
+	}
+}
+
 // TestNewDecoderBytesShared decodes the same input with several Decoders on
 // several goroutines at once, as a server decoding pictures from a cache
 // would: they only read it (go test -race -tags purego also sees the

@@ -89,7 +89,17 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 		ctx, r = cr.Ctx, cr.R
 	}
 	data, invalid, err := readAll(ctx, r)
+	if err == nil {
+		d, err = newDecoder(data, invalid, options)
+	}
 	if err != nil {
+		// The Read that ended the input (with io.EOF, another error of r,
+		// or bytes that show it invalid) may have raced with ctx: once ctx
+		// is done, its error is the one returned, as readAll would have
+		// returned it before that Read.
+		if cerr := canceled(ctx); cerr != nil {
+			err = cerr
+		}
 		if _, ok := err.(*abortError); ok {
 			// Cancelled while reading: report it like a decode cancelled
 			// later on.
@@ -97,7 +107,7 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 		}
 		return nil, err
 	}
-	return newDecoder(data, invalid, options)
+	return d, nil
 }
 
 // NewDecoderBytes is NewDecoder for a picture already in memory. It checks
@@ -110,7 +120,9 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 // again on every decode (Decode, DecodeInto, DecodeYCbCr and their
 // variants), so data must not be modified while the Decoder is in use,
 // until the last of these calls has returned; a change during a call is
-// also a data race. Several Decoders may read the same data at once, on any
+// also a data race. DecodeInto does not write to data either when its dst
+// shares memory with it: only the bytes of dst.Pix before data are used,
+// and a new buffer is allocated if they are too few. Several Decoders may read the same data at once, on any
 // goroutines. Once they are done, data may be reused, for example for the
 // next picture: decoded images never share memory with data, and nothing
 // but the Decoders refer to it.
@@ -209,23 +221,26 @@ func readAll(ctx context.Context, r io.Reader) (data []byte, invalid, err error)
 		return nil, nil, err
 	}
 	riff := string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "WEBP"
+	riffSize := binary.LittleEndian.Uint32(hdr[4:])
 	hint, size := 0, 0
 	switch {
 	case file:
 		hint, size = n, n+1
 	case riff:
-		hint = int(min(int64(binary.LittleEndian.Uint32(hdr[4:]))+8, maxHint))
+		hint = int(min(int64(riffSize)+8, maxHint))
 		fallthrough
 	default:
 		size = min(max(hint, riffHeaderSize), initialReadSize) + 1
 	}
-	// In a RIFF file chunks follow: the RIFF header alone could only show
-	// a broken RIFF size, so the checks start after the next Read. Any
-	// other header may show at once that the input is not WebP (a JPEG, a
-	// PNG), and is checked before the buffer is allocated, unless it is
-	// the whole input (see readFull).
+	// In a RIFF file chunks follow: a RIFF header whose size is in range
+	// shows nothing more, so the checks start after the next Read. A RIFF
+	// size out of range is checked at once, like any other header, which
+	// may show that the input is not WebP (a JPEG, a PNG): before the
+	// buffer is allocated, unless it is the whole input (see readFull). A
+	// RIFF size out of range fails GetFeatures whatever follows, also when
+	// these 12 bytes are the whole input.
 	check := 2 * riffHeaderSize
-	if !riff && hint != riffHeaderSize {
+	if riff && !container.ValidRIFFSize(riffSize) || !riff && hint != riffHeaderSize {
 		_, done, ferr := container.GetFeaturesPrefix(hdr[:])
 		switch {
 		case !done:
@@ -285,6 +300,10 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 			nb := make([]byte, len(b), max(want, len(b)+512))
 			copy(nb, b)
 			b = nb
+			// The allocation may have taken a while.
+			if err := canceled(ctx); err != nil {
+				return b, nil, err
+			}
 		}
 		m, err := r.Read(b[len(b):cap(b)])
 		b = b[:len(b)+m]

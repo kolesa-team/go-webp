@@ -188,7 +188,9 @@ decode like `Decode`, but into `dst`:
 - `dst` is raw memory: its previous `Rect` and `Stride` are ignored. When
   `cap(dst.Pix) >= 4*w*h` for the output size `w`x`h` (after crop and
   scale), the pixels are written in place, with no allocation and no
-  clearing; otherwise a new buffer is allocated.
+  clearing; otherwise a new buffer is allocated. When `dst.Pix` shares
+  memory with the `data` of `NewDecoderBytes`, only its bytes before
+  `data` count, so that `data` is never written to.
 - On success `dst.Rect` is `(0,0)-(w,h)`, `dst.Stride` is `4*w`, the
   capacity of a reused buffer is kept, and the returned image is `dst`
   itself. A nil `dst` behaves like `Decode`.
@@ -248,8 +250,9 @@ defer cancel()
 // ends a Read that waits for a client that stopped sending.
 http.NewResponseController(w).SetReadDeadline(deadline)
 img, err := webp.DecodeContext(ctx, req.Body, nil)
-// errors.Is(err, context.DeadlineExceeded) once the deadline has passed
-// (os.ErrDeadlineExceeded if it ended a Read of the body)
+// errors.Is(err, context.DeadlineExceeded) once the deadline has passed,
+// or os.ErrDeadlineExceeded if the read deadline ended a Read of the body
+// before ctx was done
 err = webp.EncodeContext(ctx, w, img, options)
 ```
 

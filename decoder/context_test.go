@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/ctxio"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
@@ -365,6 +366,45 @@ func (f *finishReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+var (
+	errReset = errors.New("connection reset")
+	// errNone makes endReader return no error.
+	errNone = errors.New("no error")
+)
+
+// endReader reads r, cut bytes at most. The Read that reaches cut finishes
+// ctx with context.Canceled and returns its bytes with err (ctx.Err() if
+// err is nil, no error if it is errNone). It counts the Reads made after
+// that one.
+type endReader struct {
+	r    io.Reader
+	ctx  *doneCtx
+	cut  int
+	err  error
+	n    int
+	late int
+}
+
+func (e *endReader) Read(p []byte) (int, error) {
+	if e.ctx.Err() != nil {
+		e.late++
+		return 0, io.EOF
+	}
+	n, _ := e.r.Read(p[:min(len(p), e.cut-e.n)])
+	e.n += n
+	if e.n < e.cut {
+		return n, nil
+	}
+	e.ctx.finish(context.Canceled)
+	switch e.err {
+	case nil:
+		return n, e.ctx.Err()
+	case errNone:
+		return n, nil
+	}
+	return n, e.err
+}
+
 // lenReader is a Reader with the Len method of l.
 type lenReader struct {
 	io.Reader
@@ -405,6 +445,44 @@ func TestNewDecoderContextRead(t *testing.T) {
 					t.Errorf("%s: %d Reads after the context was done", msg, f.late)
 				}
 			}
+		}
+	}
+
+	// The Read that is cut short by ctx also ends the input: it returns
+	// its bytes with io.EOF, io.ErrUnexpectedEOF, an error of its own or
+	// the error of ctx, or with no error but bytes that show the input
+	// invalid. NewDecoder returns the error of a cancelled decode all the
+	// same, or, when the bytes read pass its checks (a cut in the frame
+	// data, with io.EOF), a Decoder whose decode returns it.
+	broken := bytes.Clone(data[:64])
+	copy(broken[12:], "VP8 \x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	if _, done, ferr := container.GetFeaturesPrefix(broken[:40]); !done || ferr == nil {
+		t.Fatalf("the broken input is not rejected by its first 40 bytes: %v, %v", done, ferr)
+	}
+	for _, tc := range []struct {
+		in  []byte
+		cut int
+		err error
+	}{
+		{data, 6, io.EOF}, {data, 6, io.ErrUnexpectedEOF}, {data, 6, errReset}, {data, 6, nil},
+		{data, 12, io.EOF}, {data, 12, errReset}, {data, 12, nil},
+		{data, 20, io.EOF}, {data, 20, io.ErrUnexpectedEOF}, {data, 20, errReset}, {data, 20, nil},
+		{data, 2000, io.EOF}, {data, 2000, errReset}, {data, 2000, nil},
+		{broken, 40, errNone},
+	} {
+		ctx := newDoneCtx()
+		e := &endReader{r: bytes.NewReader(tc.in), ctx: ctx, cut: tc.cut, err: tc.err}
+		d, err := NewDecoder(&ctxio.Reader{Ctx: ctx, R: e}, nil)
+		msg := fmt.Sprintf("%d bytes then %v", tc.cut, tc.err)
+		if d != nil {
+			if tc.err != io.EOF {
+				t.Fatalf("%s: got a decoder", msg)
+			}
+			_, err = d.DecodeIntoContext(ctx, nil)
+		}
+		checkAbort(t, err, context.Canceled, msg)
+		if e.late != 0 {
+			t.Errorf("%s: %d Reads after the context was done", msg, e.late)
 		}
 	}
 

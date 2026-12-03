@@ -35,7 +35,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"testing/iotest"
 
@@ -70,24 +69,28 @@ func TestReadAllPresized(t *testing.T) {
 			t.Errorf("%s: cap %d, want <= %d", name, cap(b), 2*len(data)+1)
 		}
 	}
-	// Short inputs are read as is, a non-WebP one up to its 12-byte header.
-	for _, in := range [][]byte{nil, []byte("RIFF"), []byte("RIFF\x04\x00\x00\x00WEBP")} {
+	// Short inputs are read as is; a non-WebP one, or one whose RIFF size is
+	// out of range, up to its 12-byte header.
+	for _, in := range [][]byte{nil, []byte("RIFF"), []byte("RIFF\x0c\x00\x00\x00WEBP")} {
 		b, invalid, err := readAll(nil, struct{ io.Reader }{bytes.NewReader(in)})
 		if err != nil || invalid != nil || !bytes.Equal(b, in) {
 			t.Errorf("readAll(%q) = %q, %v, %v", in, b, invalid, err)
 		}
 	}
-	in := []byte("not a webp file at all")
-	b, invalid, err := readAll(nil, struct{ io.Reader }{bytes.NewReader(in)})
-	if err != nil || status.CodeOf(invalid) != utils.Vp8StatusBitstreamError || !bytes.Equal(b, in[:12]) {
-		t.Errorf("readAll(%q) = %q, %v, %v; want the first 12 bytes and a bitstream error", in, b, invalid, err)
+	for _, in := range [][]byte{[]byte("not a webp file at all"), []byte("RIFF\x04\x00\x00\x00WEBP"), []byte("RIFF\x04\x00\x00\x00WEBPVP8 ")} {
+		b, invalid, err := readAll(nil, struct{ io.Reader }{bytes.NewReader(in)})
+		if err != nil || status.CodeOf(invalid) != utils.Vp8StatusBitstreamError || !bytes.Equal(b, in[:12]) {
+			t.Errorf("readAll(%q) = %q, %v, %v; want the first 12 bytes and a bitstream error", in, b, invalid, err)
+		}
 	}
 }
 
 // TestReadAllLyingHeader checks that a tiny input whose RIFF header claims a
 // huge size does not trigger a large allocation (it used to cost 64 MB).
+// The size is in range (a size out of range is rejected at once), so the
+// input is read whole.
 func TestReadAllLyingHeader(t *testing.T) {
-	in := []byte("RIFF\xff\xff\xff\xffWEBPVP8 ")
+	in := []byte("RIFF\xf0\xff\xff\xffWEBPVP8 ")
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	for i := 0; i < 10; i++ {
@@ -508,7 +511,8 @@ func TestNewDecoderStopsEarly(t *testing.T) {
 // NewDecoder reads and allocates: the 12-byte header, not the 456 KB file.
 func TestNewDecoderRejectsNonWebP(t *testing.T) {
 	in := streamCorpus(t)
-	for _, name := range []string{"source.jpg", "png", "gif", "text", "wav", "riffsize0x0", "riffsize0x3"} {
+	for _, name := range []string{"source.jpg", "png", "gif", "text", "wav",
+		"riffsize0x0", "riffsize0x3", "riffsize0x4", "riffsize0xb", "riffsize0xfffffff7", "riffsize0xffffffff"} {
 		data := in[name]
 		for _, sr := range streamReaders(data, 1) {
 			if sr.kind == "known" {
@@ -518,12 +522,7 @@ func TestNewDecoderRejectsNonWebP(t *testing.T) {
 			if status.CodeOf(err) != utils.Vp8StatusBitstreamError {
 				t.Fatalf("%s, %s reader: error %v, want a bitstream error", name, sr.kind, err)
 			}
-			limit := 12
-			if strings.HasPrefix(name, "riff") || name == "wav" {
-				// The checks of a RIFF file start after the next Read.
-				limit = 1024
-			}
-			if n := sr.count.n; n > limit {
+			if n, limit := sr.count.n, 12; n > limit {
 				t.Errorf("%s, %s reader: read %d of %d bytes, want <= %d", name, sr.kind, n, len(data), limit)
 			}
 		}
@@ -585,7 +584,8 @@ func TestNewDecoderFile(t *testing.T) {
 	}
 	t.Logf("%d of %d files read in part", early, len(in))
 
-	for _, key := range []string{"source.jpg", "logo.jpg", "png", "gif", "text"} {
+	for _, key := range []string{"source.jpg", "logo.jpg", "png", "gif", "text",
+		"riffsize0x0", "riffsize0xb", "riffsize0xfffffff7", "riffsize0xffffffff"} {
 		f := open(in[key])
 		_, err := NewDecoder(f, nil)
 		off, _ := f.Seek(0, io.SeekCurrent)
