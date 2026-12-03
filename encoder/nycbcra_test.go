@@ -537,7 +537,7 @@ func TestNYCbCrALossless(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewEncoder: %v", err)
 				}
-				if e.pic != nil || e.alpha != nil {
+				if e.pic != nil || e.snap != nil && e.snap.alpha != nil {
 					t.Fatalf("%v alpha %s: the lossless encoder took the YUV snapshot", ratio, p)
 				}
 				var got bytes.Buffer

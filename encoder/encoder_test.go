@@ -41,6 +41,13 @@ import (
 // tests check the structure of the output instead; pixel round trips are
 // tested in package webp.
 
+// Encoder values have been comparable since v2.0.0: a slice, map or func
+// field would break code that compares them with == or uses them as map
+// keys. Fields of those kinds go in the snapshot, behind a pointer.
+func assertComparable[T comparable]() {}
+
+var _ = assertComparable[Encoder]
+
 func TestNewEncoder(t *testing.T) {
 	t.Run("encode nrgba image with lossy preset", func(t *testing.T) {
 		out := &bytes.Buffer{}

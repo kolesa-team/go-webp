@@ -58,11 +58,9 @@ type Encoder struct {
 	// pic is set instead of img for *image.YCbCr and *image.NYCbCrA
 	// sources encoded lossy: they are converted in NewEncoder straight to
 	// the encoder's YUV 4:2:0 (cheaper than going through NRGBA, which
-	// Encode would convert to YUV every time; see importNYCbCrA).
+	// Encode would convert to YUV every time; see importNYCbCrA). The
+	// alpha plane of an *image.NYCbCrA, if any, is in snap.
 	pic *vp8enc.Picture
-	// alpha is the snapshot of an *image.NYCbCrA's alpha plane that goes
-	// with pic, Dx() bytes per row; nil if every sample is 0xff.
-	alpha []byte
 	// src is set instead of img for the source of a lossless one-shot
 	// encode (webp.Encode, webp.EncodeContext; see oneshot.Source) that is
 	// not an *image.NRGBA: the encode converts it a row at a time straight
@@ -80,7 +78,9 @@ type Encoder struct {
 	// snap is the pooled storage of the snapshot (img's pixels, or pic and
 	// its alpha plane), if any. Release hands it back to the pools; if
 	// Release is never called, it is ordinary garbage once the Encoder is
-	// unreachable.
+	// unreachable. Slices live here, behind a pointer, and not in the
+	// Encoder itself, so that Encoder values stay comparable, as they were
+	// up to v2.0.3.
 	snap *snapshot
 }
 
@@ -100,9 +100,12 @@ type Encoder struct {
 // Without the net, a snapshot that is not released is collected like any
 // other memory, as v1's were.
 type snapshot struct {
-	pix   []byte          // storage of Encoder.img, from pooledNRGBA
-	pic   *vp8enc.Picture // Encoder.pic, from vp8enc.FromYCbCr
-	alpha []byte          // Encoder.alpha, from planePool
+	pix []byte          // storage of Encoder.img, from pooledNRGBA
+	pic *vp8enc.Picture // Encoder.pic, from vp8enc.FromYCbCr
+	// alpha is the snapshot of an *image.NYCbCrA's alpha plane that goes
+	// with pic, Dx() bytes per row, from planePool; nil if every sample is
+	// 0xff.
+	alpha []byte
 }
 
 func (s *snapshot) release() {
@@ -153,8 +156,8 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 		e.pic = vp8enc.FromYCbCr(ycc)
 		s.pic = e.pic
 	} else if nycca, ok := src.(*image.NYCbCrA); ok && !config.Lossless {
-		e.pic, e.alpha = importNYCbCrA(nycca, config.Exact)
-		s.pic, s.alpha = e.pic, e.alpha
+		e.pic, s.alpha = importNYCbCrA(nycca, config.Exact)
+		s.pic = e.pic
 	} else if oneShot && config.Lossless {
 		e.src = src
 	} else {
@@ -229,7 +232,7 @@ func (e *Encoder) Release() {
 		e.snap.release()
 		e.snap = nil
 	}
-	e.img, e.pic, e.alpha, e.src = nil, nil, nil, nil
+	e.img, e.pic, e.src = nil, nil, nil
 }
 
 // encode returns the WebP file. interrupt, if not nil, is polled by the
@@ -362,8 +365,9 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 		hasAlpha bool
 	)
 	if e.pic != nil {
-		if e.alpha != nil {
-			src, hasAlpha = alphaSource{plane: e.alpha, w: e.bounds.Dx(), h: e.bounds.Dy()}, true
+		// e.snap holds e.pic, so it is set too.
+		if a := e.snap.alpha; a != nil {
+			src, hasAlpha = alphaSource{plane: a, w: e.bounds.Dx(), h: e.bounds.Dy()}, true
 		}
 	} else if hasTransparency(e.img) {
 		src, hasAlpha = nrgbaAlpha(e.img), true
