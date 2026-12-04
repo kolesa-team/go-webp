@@ -184,7 +184,7 @@ func TestSubtractGreenLevels(t *testing.T) {
 		if l == cpuinfo.Go {
 			continue
 		}
-		t.Run("triples/"+l.String(), func(t *testing.T) {
+		t.Run("triples/"+levelName(l), func(t *testing.T) {
 			defer setLevel(l)()
 			subGreenBoth(t, p, 3)
 		})
@@ -297,7 +297,7 @@ func TestAddRefsBadRefs(t *testing.T) {
 				s.init(1, 4)
 				defer func() {
 					if recover() == nil && (raw || bad.mode() != modeCopy || bad.val != 0) {
-						t.Errorf("level %v raw %v ref %v: no panic", l, raw, bad)
+						t.Errorf("level %s raw %v ref %v: no panic", levelName(l), raw, bad)
 					}
 				}()
 				if raw {
@@ -333,7 +333,7 @@ func FuzzAddRefs(f *testing.F) {
 				s.addRefs(&s.h[0], refs, 1+int(w)%512)
 			}
 			if !slices.Equal(s.h[0].d, sg.h[0].d) {
-				t.Fatalf("level %v: histograms differ", l)
+				t.Fatalf("level %s: histograms differ", levelName(l))
 			}
 		})
 	})
@@ -359,7 +359,7 @@ func tileBoth(t *testing.T, rng *rand.Rand, refs []pixOrCopy, w, h, hb, cacheBit
 		copy(s.data, start)
 		s.addTileRefs(refs, w, hb, hx)
 		if !slices.Equal(s.data, sg.data) {
-			t.Fatalf("level %v (w %d h %d hb %d, %d refs, cache %d): histograms differ", l, w, h, hb, len(refs), cacheBits)
+			t.Fatalf("level %s (w %d h %d hb %d, %d refs, cache %d): histograms differ", levelName(l), w, h, hb, len(refs), cacheBits)
 		}
 	})
 }
@@ -406,7 +406,7 @@ func TestAddTileRefsBadRefs(t *testing.T) {
 		atEveryLevel(func(l cpuinfo.Level) {
 			defer func() {
 				if recover() == nil {
-					t.Errorf("level %v case %d: no panic", l, k)
+					t.Errorf("level %s case %d: no panic", levelName(l), k)
 				}
 			}()
 			hx := subSampleSize(w, hb)
@@ -464,8 +464,8 @@ func writeBoth(t *testing.T, w int, refs []pixOrCopy, hb int, symbols []uint16, 
 		ba := bitWriter{buf: append(make([]byte, 0, pre+room), start...), acc: acc, nbits: uint(nbits)}
 		writeImageData(&ba, w, refs, hb, symbols, codes)
 		if !bytes.Equal(ba.buf, bg.buf) || ba.acc != bg.acc || ba.nbits != bg.nbits {
-			t.Fatalf("level %v (w %d, %d refs, hb %d, %d groups, pre %d, nbits %d, room %d): writers differ (len %d/%d, acc %x/%x, nbits %d/%d)",
-				l, w, len(refs), hb, len(codes)/5, pre, nbits, room, len(ba.buf), len(bg.buf), ba.acc, bg.acc, ba.nbits, bg.nbits)
+			t.Fatalf("level %s (w %d, %d refs, hb %d, %d groups, pre %d, nbits %d, room %d): writers differ (len %d/%d, acc %x/%x, nbits %d/%d)",
+				levelName(l), w, len(refs), hb, len(codes)/5, pre, nbits, room, len(ba.buf), len(bg.buf), ba.acc, bg.acc, ba.nbits, bg.nbits)
 		}
 	})
 }
@@ -534,7 +534,7 @@ func TestWriteImageDataBadRefs(t *testing.T) {
 		atEveryLevel(func(l cpuinfo.Level) {
 			defer func() {
 				if recover() == nil {
-					t.Errorf("level %v case %d: no panic", l, k)
+					t.Errorf("level %s case %d: no panic", levelName(l), k)
 				}
 			}()
 			var bw bitWriter
@@ -603,7 +603,7 @@ func BenchmarkStreamKernels(b *testing.B) {
 	s.init(1, 0)
 	bw := bitWriter{buf: make([]byte, 0, 4*len(argb))}
 	for _, l := range testLevels() {
-		b.Run(fmt.Sprintf("nrgba/%v", l), func(b *testing.B) {
+		b.Run(fmt.Sprintf("nrgba/%s", levelName(l)), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				for y := 0; y < len(argb); y += w {
@@ -611,20 +611,20 @@ func BenchmarkStreamKernels(b *testing.B) {
 				}
 			}
 		})
-		b.Run(fmt.Sprintf("subGreen/%v", l), func(b *testing.B) {
+		b.Run(fmt.Sprintf("subGreen/%s", levelName(l)), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				subtractGreen(dst)
 			}
 		})
-		b.Run(fmt.Sprintf("addRefs/%v", l), func(b *testing.B) {
+		b.Run(fmt.Sprintf("addRefs/%s", levelName(l)), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				s.clear(&s.h[0])
 				s.addRefs(&s.h[0], refs, w)
 			}
 		})
-		b.Run(fmt.Sprintf("tiles/%v", l), func(b *testing.B) {
+		b.Run(fmt.Sprintf("tiles/%s", levelName(l)), func(b *testing.B) {
 			defer setLevel(l)()
 			hb := 7
 			hx := subSampleSize(w, hb)
@@ -635,7 +635,7 @@ func BenchmarkStreamKernels(b *testing.B) {
 				ts.addTileRefs(refs, w, hb, hx)
 			}
 		})
-		b.Run(fmt.Sprintf("write/%v", l), func(b *testing.B) {
+		b.Run(fmt.Sprintf("write/%s", levelName(l)), func(b *testing.B) {
 			defer setLevel(l)()
 			for i := 0; i < b.N; i++ {
 				bw.reset()

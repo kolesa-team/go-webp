@@ -49,8 +49,12 @@ type Config struct {
 	// UseDeltaPalette is accepted for compatibility with libwebp and ignored
 	// (it is an experimental libwebp option).
 	UseDeltaPalette bool
-	// LowMemory reduces peak memory (smaller LZ77 window, fewer candidate
-	// encodings kept in memory) at some cost in size.
+	// LowMemory lowers the peak memory where the encoder would hold more
+	// than one candidate at a time, at some cost in speed or size: no
+	// trial parse without color cache (tryNoCache: two more reference
+	// buffers), no box parse (a second match table) and no ThreadLevel. It
+	// also caps the LZ77 window at 65536 pixels, which saves no memory and
+	// can make the output larger.
 	LowMemory bool
 	// ThreadLevel allows helper goroutines from the process-wide budget of
 	// internal/workers (see parallel.go): candidate encodings are evaluated
@@ -63,11 +67,14 @@ type Config struct {
 	// 3 graph). With 3 (graph), palette images additionally try the
 	// palette+spatial combination.
 	ImageHint int
-	// Interrupt, if not nil, is polled between the major passes of the
-	// encode; when it returns true, the encode stops and returns
-	// ErrInterrupted. It must be safe for concurrent use and, once it has
-	// returned true, keep doing so.
+	// Interrupt, if not nil, is polled every 16 rows while the picture is
+	// read in and between the major passes of the encode; when it returns
+	// true, the encode stops and returns ErrInterrupted. It must be safe
+	// for concurrent use and, once it has returned true, keep doing so.
 	Interrupt func() bool
+
+	// pairGate and stageGate are AlphaEncoder.PairGate and StageGate.
+	pairGate, stageGate func() bool
 }
 
 // ErrInterrupted is returned when Config.Interrupt (or
@@ -122,6 +129,8 @@ type params struct {
 	// opaque: every pixel has alpha 0xff (see predictorImage).
 	opaque       bool
 	parallel     bool
+	pairGate     func() bool // Config.pairGate (when parallel)
+	stageGate    func() bool // Config.stageGate (when parallel)
 	paletteSorts [2][]uint32
 	interrupt    func() bool // Config.Interrupt
 }
@@ -167,9 +176,6 @@ func Encode(img *image.NRGBA, cfg *Config) ([]byte, error) {
 // least one byte of spare capacity, so that a container header (and a
 // padding byte) can be added without copying the payload.
 func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, error) {
-	if headroom < 0 {
-		headroom = 0
-	}
 	if img == nil {
 		return nil, errNilImage
 	}
@@ -180,6 +186,31 @@ func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, er
 	}
 	if img.Stride < 4*w || len(img.Pix) < (h-1)*img.Stride+4*w {
 		return nil, errPixels
+	}
+	return encodeRows(w, h, func(y int) []byte {
+		return img.Pix[y*img.Stride : y*img.Stride+4*w]
+	}, cfg, headroom)
+}
+
+// EncodeRowsWithHeadroom is EncodeWithHeadroom for a w x h picture that the
+// caller converts a row at a time instead of passing an *image.NRGBA:
+// rowAt(y) returns row y of the picture as non-premultiplied RGBA (at
+// least 4*w bytes, laid out as in an *image.NRGBA), for every y from 0 to
+// h-1 in order, unless Config.Interrupt stops the encode first; the row
+// is not used after the next call. Each row goes from there straight into
+// the encoder's working image, so that a picture of another type is
+// encoded without a full-size NRGBA copy (4 bytes per pixel).
+func EncodeRowsWithHeadroom(w, h int, rowAt func(y int) []byte, cfg *Config, headroom int) ([]byte, error) {
+	if w < 1 || h < 1 || w > maxDim || h > maxDim {
+		return nil, errDimensions
+	}
+	return encodeRows(w, h, rowAt, cfg, headroom)
+}
+
+// encodeRows is EncodeRowsWithHeadroom with valid dimensions.
+func encodeRows(w, h int, rowAt func(y int) []byte, cfg *Config, headroom int) ([]byte, error) {
+	if headroom < 0 {
+		headroom = 0
 	}
 	if cfg == nil {
 		cfg = &Config{Quality: 75, Method: 4, NearLossless: 100}
@@ -192,12 +223,24 @@ func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, er
 	hasAlpha, transparent := false, false
 	var colors colorSet
 	for y := 0; y < h; y++ {
-		src := img.Pix[y*img.Stride : y*img.Stride+4*w]
+		// rowAt may convert a picture of another type (the one-shot encode
+		// of package encoder), which takes a few hundred milliseconds for a
+		// 12 MP *image.YCbCr on a loaded machine: Interrupt is polled every
+		// 16 rows, as the lossy encoder polls once per macroblock row, and
+		// once more after the last row, so that a canceled encode does not
+		// first finish the conversion.
+		if y%16 == 0 && cfg.Interrupt != nil && cfg.Interrupt() {
+			return nil, ErrInterrupted
+		}
+		src := rowAt(y)
 		dst := argb[y*w : (y+1)*w]
 		a, t := nrgbaRow(dst, src, cfg.Exact)
 		hasAlpha = hasAlpha || a
 		transparent = transparent || t
 		colors.add(dst) // (a no-op past 256 colors)
+	}
+	if cfg.Interrupt != nil && cfg.Interrupt() {
+		return nil, ErrInterrupted
 	}
 	var palBuf [maxPaletteSize]uint32
 	info := imageInfo{known: true, transparent: transparent, opaque: !hasAlpha, palette: colors.palette(palBuf[:0])}
@@ -222,7 +265,7 @@ func EncodeWithHeadroom(img *image.NRGBA, cfg *Config, headroom int) ([]byte, er
 // 4*len(dst) bytes) to ARGB into dst, with the fully transparent pixels
 // zeroed unless exact, and reports whether a pixel is not opaque and
 // whether one is fully transparent. It is the Go reference of nrgbaRow
-// (dsp_amd64.go, dsp_generic.go).
+// (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func nrgbaRowGo(dst []uint32, src []byte, exact bool) (hasAlpha, transparent bool) {
 	src = src[:4*len(dst)]
 	for x := range dst {
@@ -259,13 +302,30 @@ func EncodeAlpha(plane []byte, width, height, stride int, method int, quality fl
 // filterings of one image) with one set of working buffers, so that only
 // the first plane pays for allocating them. The zero value is ready to use;
 // Release must be called when done. An AlphaEncoder is not safe for
-// concurrent use.
+// concurrent use: concurrent encodes need one AlphaEncoder each (and hold
+// one working set each).
 type AlphaEncoder struct {
 	sc    *scratch
 	argb  []uint32
 	spare []byte // output buffer for the next encodeStream
 	// Interrupt is Config.Interrupt for Encode.
 	Interrupt func() bool
+	// ThreadLevel is Config.ThreadLevel for Encode: the match search, the
+	// predictor search and the histogram remap of large planes are split
+	// among helpers, and at the brute-force level (method 6, quality 100)
+	// two candidate configurations are encoded at a time. The output does
+	// not depend on it.
+	ThreadLevel bool
+	// PairGate and StageGate, if not nil, are called (with ThreadLevel)
+	// before a helper goroutine would be started, on top of the budget
+	// check: PairGate for the second candidate configuration in flight,
+	// StageGate for the helpers of the parallel stages. When the gate
+	// returns false the helper is not started: the configurations try
+	// again each time the encode starts one, and a stage held back runs
+	// its sequential version. They let the alpha plane of a lossy encode
+	// leave the budget to the VP8 frame coded alongside. They must be safe
+	// for concurrent use.
+	PairGate, StageGate func() bool
 }
 
 // Encode is EncodeAlpha using the encoder's buffers.
@@ -309,7 +369,7 @@ func (a *AlphaEncoder) Encode(plane []byte, width, height, stride int, method in
 	if a.sc == nil {
 		a.sc = getScratch(n)
 	}
-	cfg := &Config{Quality: q, Method: method, Exact: true, NearLossless: 100, Interrupt: a.Interrupt}
+	cfg := &Config{Quality: q, Method: method, Exact: true, NearLossless: 100, ThreadLevel: a.ThreadLevel, Interrupt: a.Interrupt, pairGate: a.PairGate, stageGate: a.StageGate}
 	out, spare := encodeARGB(argb, width, height, cfg, true, 0, a.sc, a.spare, &info)
 	a.spare = spare
 	if cfg.Interrupt != nil && cfg.Interrupt() {
@@ -412,6 +472,9 @@ func encodeARGB(argb []uint32, w, h int, cfg *Config, useCache bool, prefix int,
 		useCache:  useCache,
 		parallel:  cfg.ThreadLevel && !cfg.LowMemory,
 		interrupt: cfg.Interrupt,
+	}
+	if p.parallel {
+		p.pairGate, p.stageGate = cfg.pairGate, cfg.stageGate
 	}
 	n := w * h
 	var palette []uint32
@@ -626,6 +689,7 @@ const streamHeadroom = 16 << 10
 func encodeStream(src []uint32, mutable bool, w, h int, p *params, cc crunchConfig, prefix int, sc *scratch, buf []byte) []byte {
 	sc.noteSize(w * h)
 	sc.interrupt = p.interrupt
+	sc.crew.gate = p.stageGate
 	// The output is written straight into the returned buffer (no final
 	// copy). It is first sized for the transforms (small sub-images), then
 	// grown once to the size estimate of the main image before writing it
@@ -1161,8 +1225,30 @@ func writeMainImage(bw *bitWriter, w, h int, p *params, c refsCandidate, sc *scr
 	}
 }
 
+// imgWriter is the state of the writeImageData kernels (dsp_write_amd64.go,
+// dsp_arm64.go): the bit writer, the position in the image and the current
+// tile and its codes (g, the 5 codes of the tile's histogram group), with
+// the image constants.
+type imgWriter struct {
+	buf          *byte // the bit writer's buffer, from its start
+	pos, limit   int   // its length; no reference is written past limit
+	acc, nbits   uint64
+	x, y         int
+	tileX, tileY int
+	g            *huffCode
+	w, hb        int
+	tileMask     int
+	hx           int
+	symbols      *uint16
+	nsym         int
+	codes        *huffCode
+	ngroups      int
+	len0, len4   int // the entries every group has in its codes 0 and 4
+	err          int
+}
+
 // writeImageDataGo writes the entropy-coded pixels. It is the Go reference
-// of writeImageData (dsp_amd64.go, dsp_generic.go).
+// of writeImageData (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func writeImageDataGo(bw *bitWriter, w int, refs []pixOrCopy, histoBits int, symbols []uint16, codes []huffCode) {
 	x, y := 0, 0
 	tileMask := 0

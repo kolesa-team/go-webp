@@ -24,11 +24,13 @@ package encoder
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"image/color/palette"
 	"math"
 	"math/rand"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +58,15 @@ type lifecycleSource struct {
 	src  image.Image
 	o    *Options
 	copy bool // NewEncoder copies or converts the pixels
+
+	// build, if not nil, makes src when the rows of the source run, and
+	// src is collected after them. The 16-bit, CMYK and alpha pictures,
+	// rows added after v2.0.3, are made this way: kept live for every row
+	// (68 MB at 1920x1080, next to the 38 MB of the others), they would
+	// raise the heap goal of the other rows and so their peak-heap-MiB
+	// (from 55 to 111-127 MiB for 1920x1080/RGBA/NewEncoder-unreleased),
+	// which is compared across releases.
+	build func() image.Image
 }
 
 // lifecycleSources returns the source kinds NewEncoder handles differently,
@@ -63,10 +74,15 @@ type lifecycleSource struct {
 // place, an *image.YCbCr encoded lossy goes straight to YUV, every other
 // source is converted into a pooled NRGBA snapshot. The pictures are
 // smooth gradients with some noise, at the origin, as decoders return
-// them (an *image.RGBA opaque, as png.Decode gives for RGB files). The last
-// two rows are the slow cases: an *image.RGBA with translucent pixels
-// (each one unpremultiplied) and an *image.YCbCr whose origin is odd (the
-// generic chroma path).
+// them (an *image.RGBA opaque, as png.Decode gives for RGB files; an
+// *image.RGBA64, *image.NRGBA64 and *image.Gray16 opaque too, as it gives
+// for 16-bit files, with noise in the low bytes; an *image.CMYK as
+// jpeg.Decode gives for Adobe CMYK files). The last three rows are the
+// slow cases: an *image.RGBA and an *image.NRGBA64 (a 16-bit PNG with
+// alpha) with translucent pixels (each one divided by its alpha) and an
+// *image.YCbCr whose origin is odd (the generic chroma path). The 16-bit,
+// CMYK and alpha pictures are made from the others when their rows run
+// (see lifecycleSource.build).
 func lifecycleSources(b *testing.B, w, h int) []lifecycleSource {
 	oo := lossyLossless(b)
 	lossy, lossless := oo[0], oo[1]
@@ -96,15 +112,71 @@ func lifecycleSources(b *testing.B, w, h int) []lifecycleSource {
 			pal.Pix[y*pal.Stride+x] = px(x, y, 2) % uint8(len(palette.WebSafe))
 		}
 	}
+
+	// The pictures built for their own rows, from nrgba and gray (at the
+	// origin, so that their Pix are those of the whole picture): 16-bit
+	// samples get the 8-bit ones as high bytes and random low bytes (from
+	// sources of their own, which leave the pictures above as they were).
+	noisy16 := func(hi []uint8) []uint8 {
+		pix := make([]uint8, 2*len(hi))
+		rand.New(rand.NewSource(2)).Read(pix)
+		for i, v := range hi {
+			pix[2*i] = v
+		}
+		return pix
+	}
+	rgba16 := func(translucent bool) []uint8 {
+		pix := noisy16(nrgba.Pix)
+		rnd := rand.New(rand.NewSource(3))
+		for i := 6; i < len(pix); i += 8 {
+			if translucent {
+				pix[i] = uint8(rnd.Intn(256)) // alpha's low byte is random already
+			} else {
+				pix[i+1] = 0xff // opaque: 0xffff
+			}
+		}
+		return pix
+	}
+	cmyk := func() image.Image {
+		m := image.NewCMYK(r)
+		for i := 0; i < len(m.Pix); i += 4 {
+			p := m.Pix[i : i+4 : i+4]
+			p[0], p[1], p[2], p[3] = color.RGBToCMYK(nrgba.Pix[i], nrgba.Pix[i+1], nrgba.Pix[i+2])
+		}
+		return m
+	}
+	built := func(name string, build func() image.Image) lifecycleSource {
+		return lifecycleSource{name: name, o: lossy, copy: true, build: build}
+	}
+
 	return []lifecycleSource{
-		{"NRGBA", nrgba, lossy, false},
-		{"RGBA", rgba, lossy, true},
-		{"Gray", gray, lossy, true},
-		{"YCbCr-lossy", smoothYCbCr(r, px), lossy, true},
-		{"YCbCr-lossless", smoothYCbCr(r, px), lossless, true},
-		{"Paletted", pal, lossy, true},
-		{"RGBA-translucent", translucent, lossy, true},
-		{"YCbCr-lossy-odd-origin", smoothYCbCr(r.Add(image.Pt(3, 1)), px), lossy, true},
+		{"NRGBA", nrgba, lossy, false, nil},
+		{"RGBA", rgba, lossy, true, nil},
+		{"Gray", gray, lossy, true, nil},
+		{"YCbCr-lossy", smoothYCbCr(r, px), lossy, true, nil},
+		{"YCbCr-lossless", smoothYCbCr(r, px), lossless, true, nil},
+		{"Paletted", pal, lossy, true, nil},
+		built("RGBA64", func() image.Image {
+			return &image.RGBA64{Pix: rgba16(false), Stride: 8 * w, Rect: r}
+		}),
+		built("NRGBA64", func() image.Image {
+			return &image.NRGBA64{Pix: rgba16(false), Stride: 8 * w, Rect: r}
+		}),
+		built("Gray16", func() image.Image {
+			return &image.Gray16{Pix: noisy16(gray.Pix), Stride: 2 * w, Rect: r}
+		}),
+		built("CMYK", cmyk),
+		built("Alpha", func() image.Image {
+			return &image.Alpha{Pix: slices.Clone(gray.Pix), Stride: w, Rect: r}
+		}),
+		built("Alpha16", func() image.Image {
+			return &image.Alpha16{Pix: noisy16(gray.Pix), Stride: 2 * w, Rect: r}
+		}),
+		{"RGBA-translucent", translucent, lossy, true, nil},
+		built("NRGBA64-translucent", func() image.Image {
+			return &image.NRGBA64{Pix: rgba16(true), Stride: 8 * w, Rect: r}
+		}),
+		{"YCbCr-lossy-odd-origin", smoothYCbCr(r.Add(image.Pt(3, 1)), px), lossy, true, nil},
 	}
 }
 
@@ -124,6 +196,9 @@ func BenchmarkLifecycle(b *testing.B) {
 	defer pinGC()()
 	for _, sz := range lifecycleSizes {
 		for _, c := range lifecycleSources(b, sz.X, sz.Y) {
+			if c.build != nil {
+				c.src = c.build() // collected after the rows of c
+			}
 			name := fmt.Sprintf("%dx%d/%s", sz.X, sz.Y, c.name)
 			var bytes int64 // copied or converted per NewEncoder
 			if c.copy {

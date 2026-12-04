@@ -57,6 +57,7 @@ package vp8enc
 
 import (
 	"errors"
+	"sync/atomic"
 
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
@@ -115,6 +116,11 @@ type Config struct {
 	// it returns true, Encode stops and returns ErrInterrupted. It must be
 	// safe for concurrent use and, once it has returned true, keep doing so.
 	Interrupt func() bool
+	// PassHelpers, if not nil, counts the helper goroutines the coding
+	// pass in progress holds (with ThreadLevel; 0 between the passes):
+	// work coded alongside the frame can then tell the slots the frame
+	// still needs (WavefrontHelpers) from those it already holds.
+	PassHelpers *atomic.Int32
 }
 
 // ErrInterrupted is returned by Encode when Config.Interrupt asked it to stop.

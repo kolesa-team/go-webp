@@ -82,6 +82,19 @@ jobs:
           GOARCH: "386"
           CGO_ENABLED: "0"
         run: go vet ./... && go test -short ./...
+      # js/wasm runs the pure Go code on one thread (GOMAXPROCS is always 1)
+      # with a 64-bit int and at most 4 GB of heap; Node.js, preinstalled on
+      # the runner, executes the test binaries through Go's go_js_wasm_exec.
+      - name: Test on js/wasm
+        if: runner.os == 'Linux' && runner.arch == 'X64' && matrix.go == 'stable'
+        env:
+          GOOS: js
+          GOARCH: wasm
+          CGO_ENABLED: "0"
+        run: |
+          export PATH="$(go env GOROOT)/lib/wasm:$PATH"
+          node --version
+          go test -short -timeout 30m ./...
       - name: Test with the race detector
         # The race detector needs cgo; it is enabled where a C toolchain is
         # available by default.
@@ -271,6 +284,9 @@ jobs:
       # Same scope as "make interop": the internal packages have interop
       # tests too.
       - run: go test -tags interop -run Interop ./...
+      # And the pure Go code, which the other tests compare each kernel
+      # with.
+      - run: go test -tags interop,purego -run Interop ./...
 
   interop-arm64:
     # The same conformance tests on native linux/arm64, where the NEON
@@ -297,3 +313,6 @@ jobs:
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
       - run: dwebp -version && cwebp -version
       - run: go test -tags interop -run Interop ./...
+      # And the pure Go code, which the other tests compare each kernel
+      # with.
+      - run: go test -tags interop,purego -run Interop ./...

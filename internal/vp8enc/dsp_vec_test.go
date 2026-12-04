@@ -888,8 +888,12 @@ func FuzzResidualCost(f *testing.F) {
 			res.ctype = int(sel>>1) % numTypes
 			res.setCoeffs(&c)
 			ctx := int(sel>>3) % numCtx
-			if got, want := p.residualCost(ctx, &res), p.residualCostRef(ctx, &res); got != want {
+			want := p.residualCostRef(ctx, &res)
+			if got := p.residualCost(ctx, &res); got != want {
 				t.Fatalf(level+": %v first %d type %d ctx %d: cost %d, want %d", c, res.first, res.ctype, ctx, got, want)
+			}
+			if got := p.residualCostGo(ctx, &res); got != want {
+				t.Fatalf(level+": %v first %d type %d ctx %d: residualCostGo %d, want %d", c, res.first, res.ctype, ctx, got, want)
 			}
 		})
 	})
@@ -1280,11 +1284,12 @@ func TestPairKernelsAllCounts(t *testing.T) {
 	})
 }
 
-// TestResidualCostShapes runs residualCost on every (first, last, ctx0)
-// and coefficient type, with levels at the edges of the cost tables (67
-// and 68: the clamp of the variable part; 2047 and 2048: the wrap of
-// levelFixedCosts; 32768: |-32768|) and, now and then, non-zero levels
-// after last (ignored by the cost).
+// TestResidualCostShapes runs residualCost and residualCostGo on every
+// (first, last, ctx0) and coefficient type, with levels at the edges of
+// the cost tables (67 and 68: the clamp of the variable part; 2047 and
+// 2048: the wrap of levelFixedCosts; 32768: |-32768|) and, now and then,
+// non-zero levels after last (ignored by the cost) or a zero level at
+// last.
 func TestResidualCostShapes(t *testing.T) {
 	forEachLevel(t, func(t *testing.T) {
 		rng := rand.New(rand.NewSource(24))
@@ -1296,7 +1301,7 @@ func TestResidualCostShapes(t *testing.T) {
 				for last := -1; last <= 15; last++ {
 					for i := range c {
 						c[i] = 0
-						if i == last || (i < last || rng.Intn(8) == 0) && rng.Intn(2) == 0 {
+						if i == last && rng.Intn(16) != 0 || (i < last || rng.Intn(8) == 0) && rng.Intn(2) == 0 {
 							v := mags[rng.Intn(len(mags))]
 							if rng.Intn(2) == 0 {
 								v = -v
@@ -1307,8 +1312,12 @@ func TestResidualCostShapes(t *testing.T) {
 					for ctype := 0; ctype < numTypes; ctype++ {
 						res := residual{first: first, last: last, ctype: ctype, coeffs: &c}
 						for ctx := 0; ctx < numCtx; ctx++ {
-							if got, want := p.residualCost(ctx, &res), p.residualCostRef(ctx, &res); got != want {
+							want := p.residualCostRef(ctx, &res)
+							if got := p.residualCost(ctx, &res); got != want {
 								t.Fatalf("first %d last %d type %d ctx %d %v: cost %d, want %d", first, last, ctype, ctx, c, got, want)
+							}
+							if got := p.residualCostGo(ctx, &res); got != want {
+								t.Fatalf("first %d last %d type %d ctx %d %v: residualCostGo %d, want %d", first, last, ctype, ctx, c, got, want)
 							}
 						}
 					}

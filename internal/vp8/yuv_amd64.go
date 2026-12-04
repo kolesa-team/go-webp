@@ -29,9 +29,10 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
-// SSE4.1 and AVX2 row converters (yuv_amd64.s), selected by yuvLevel. The
-// wrappers below check every bound and handle the pixels the kernels leave
-// out; the kernels never access memory outside the slices they are given.
+// SSE4.1, AVX2 and AVX-512 row converters (yuv_amd64.s), selected by
+// yuvLevel (and yuvVBMI, for the AVX-512 fancy upsampler). The wrappers
+// below check every bound and handle the pixels the kernels leave out; the
+// kernels never access memory outside the slices they are given.
 
 // upsampleRowsSSE41 and upsampleRowsAVX2 convert output pixels
 // [1, 2*uvW-1) of the top row and, if botY is not nil, of the bottom row
@@ -44,6 +45,16 @@ func upsampleRowsSSE41(topY, botY, topU, topV, curU, curV, topDst, botDst, topA,
 
 //go:noescape
 func upsampleRowsAVX2(topY, botY, topU, topV, curU, curV, topDst, botDst, topA, botA *byte, uvW int)
+
+// upsampleRowsAVX512 is upsampleRowsAVX2 for uvW >= 33, at the AVX512
+// level with AVX512-VBMI. It runs on every such CPU but has only been
+// measured on Zen 5 (EPYC 4345P, full-width 512-bit units): 182 ns per pair
+// of 1024-pixel rows against 358 ns for upsampleRowsAVX2 (-49%), and 6.3-7.0%
+// off a lossy+alpha 3000x2000 DecodeInto. It has not been measured on Zen
+// 4, which runs a 512-bit op as two 256-bit halves, nor on Intel CPUs.
+//
+//go:noescape
+func upsampleRowsAVX512(topY, botY, topU, topV, curU, curV, topDst, botDst, topA, botA *byte, uvW int)
 
 // sampleRowSSE41 converts pixels [0, w) with point-sampled chroma, w even
 // and >= 16; sampleRowAVX2 needs w even and >= 32. They read y[:w], a[:w]
@@ -81,7 +92,9 @@ func upsamplePair(topY, botY, topU, topV, curU, curV, topDst, botDst, topA, botA
 			pBotA = &botA[0]
 		}
 	}
-	if yuvLevel >= cpuinfo.AVX2 {
+	if uvW >= 33 && yuvLevel >= cpuinfo.AVX512 && yuvVBMI {
+		upsampleRowsAVX512(&topY[0], pBotY, &topU[0], &topV[0], &curU[0], &curV[0], &topDst[0], pBotDst, pTopA, pBotA, uvW)
+	} else if yuvLevel >= cpuinfo.AVX2 {
 		upsampleRowsAVX2(&topY[0], pBotY, &topU[0], &topV[0], &curU[0], &curV[0], &topDst[0], pBotDst, pTopA, pBotA, uvW)
 	} else {
 		upsampleRowsSSE41(&topY[0], pBotY, &topU[0], &topV[0], &curU[0], &curV[0], &topDst[0], pBotDst, pTopA, pBotA, uvW)

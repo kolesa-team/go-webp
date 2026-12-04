@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"math/rand"
 	"reflect"
 	"runtime"
 	"sync"
@@ -161,6 +162,8 @@ func TestEncodeContextThreadsAll(t *testing.T) {
 	}
 	// 65780 pixels: the alpha plane is coded on a helper when one is free.
 	transparent := alphaImage(260, 253, 14)
+	// The same size at an odd origin, whose chroma is weighted by alpha.
+	nycca := randomNYCbCrA(image.Rect(0, 0, 263, 254), image.YCbCrSubsampleRatio420, "blocks", rand.New(rand.NewSource(16))).SubImage(image.Rect(3, 1, 263, 254))
 	cases := []struct {
 		name string
 		img  image.Image
@@ -169,6 +172,7 @@ func TestEncodeContextThreadsAll(t *testing.T) {
 		{"lossy YCbCr", sourceImages(260, 253, 13)[3], lossy},
 		{"lossy alpha", transparent, lossy},
 		{"lossy alpha best filter", transparent, bestFilter},
+		{"lossy NYCbCrA alpha", nycca, lossy},
 		{"lossless", alphaImage(150, 110, 15), ll},
 	}
 	points := 16

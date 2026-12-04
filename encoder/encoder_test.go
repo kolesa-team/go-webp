@@ -41,6 +41,13 @@ import (
 // tests check the structure of the output instead; pixel round trips are
 // tested in package webp.
 
+// Encoder values have been comparable since v2.0.0: a slice, map or func
+// field would break code that compares them with == or uses them as map
+// keys. Fields of those kinds go in the snapshot, behind a pointer.
+func assertComparable[T comparable]() {}
+
+var _ = assertComparable[Encoder]
+
 func TestNewEncoder(t *testing.T) {
 	t.Run("encode nrgba image with lossy preset", func(t *testing.T) {
 		out := &bytes.Buffer{}
@@ -338,8 +345,18 @@ func TestToNRGBA(t *testing.T) {
 	}
 	gray16 := image.NewGray16(r)
 	rnd.Read(gray16.Pix)
+	rgba64 := image.NewRGBA64(r)
+	rnd.Read(rgba64.Pix) // colors above alpha too
+	nrgba64 := image.NewNRGBA64(r)
+	rnd.Read(nrgba64.Pix)
+	cmyk := image.NewCMYK(r)
+	rnd.Read(cmyk.Pix)
+	alpha := image.NewAlpha(r)
+	rnd.Read(alpha.Pix)
+	alpha16 := image.NewAlpha16(r)
+	rnd.Read(alpha16.Pix)
 
-	for _, src := range []image.Image{rgba, gray, ycc, nycca, pal, gray16} {
+	for _, src := range []image.Image{rgba, gray, ycc, nycca, pal, gray16, rgba64, nrgba64, cmyk, alpha, alpha16} {
 		got := toNRGBA(src)
 		if got.Rect.Dx() != r.Dx() {
 			t.Fatalf("%T: width = %d, want %d", src, got.Rect.Dx(), r.Dx())
@@ -449,8 +466,9 @@ func TestToNRGBAOpaqueRGBACopies(t *testing.T) {
 
 // TestNewEncoderSnapshot checks v1's semantics: NewEncoder takes a snapshot
 // of the source (v1 imported it into a WebPPicture), so changes made to an
-// *image.RGBA, *image.YCbCr or other source between NewEncoder and Encode
-// do not affect the output. An *image.NRGBA is used in place, as in v1.
+// *image.RGBA, *image.YCbCr, *image.NYCbCrA (its alpha samples included)
+// or other source between NewEncoder and Encode do not affect the output.
+// An *image.NRGBA is used in place, as in v1.
 func TestNewEncoderSnapshot(t *testing.T) {
 	const w, h = 48, 40
 	rng := rand.New(rand.NewSource(9))
@@ -473,6 +491,13 @@ func TestNewEncoderSnapshot(t *testing.T) {
 	rng.Read(ycc.Cr)
 	gray := image.NewGray(image.Rect(0, 0, w, h))
 	rng.Read(gray.Pix)
+	nycca := image.NewNYCbCrA(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	rng.Read(nycca.Y)
+	rng.Read(nycca.Cb)
+	rng.Read(nycca.Cr)
+	for i := range nycca.A {
+		nycca.A[i] = [3]byte{0, 0xff, byte(i)}[i/w/8%3] // transparent, opaque and translucent bands
+	}
 
 	sources := []struct {
 		name   string
@@ -483,6 +508,7 @@ func TestNewEncoderSnapshot(t *testing.T) {
 		{"RGBA translucent", translucent, func() { clear(translucent.Pix) }},
 		{"YCbCr", ycc, func() { clear(ycc.Y); clear(ycc.Cb) }},
 		{"Gray", gray, func() { clear(gray.Pix) }},
+		{"NYCbCrA", nycca, func() { clear(nycca.Y); clear(nycca.Cr); clear(nycca.A[:len(nycca.A)/2]) }},
 	}
 	lossy, err := NewLossyEncoderOptions(PresetDefault, 75)
 	if err != nil {
@@ -558,6 +584,8 @@ func snapshotPix(img image.Image) [][]byte {
 		return [][]byte{append([]byte(nil), v.Pix...)}
 	case *image.YCbCr:
 		return [][]byte{append([]byte(nil), v.Y...), append([]byte(nil), v.Cb...), append([]byte(nil), v.Cr...)}
+	case *image.NYCbCrA:
+		return [][]byte{append([]byte(nil), v.Y...), append([]byte(nil), v.Cb...), append([]byte(nil), v.Cr...), append([]byte(nil), v.A...)}
 	}
 	panic("unexpected image type")
 }
@@ -572,6 +600,11 @@ func restorePix(img image.Image, saved [][]byte) {
 		copy(v.Y, saved[0])
 		copy(v.Cb, saved[1])
 		copy(v.Cr, saved[2])
+	case *image.NYCbCrA:
+		copy(v.Y, saved[0])
+		copy(v.Cb, saved[1])
+		copy(v.Cr, saved[2])
+		copy(v.A, saved[3])
 	}
 }
 

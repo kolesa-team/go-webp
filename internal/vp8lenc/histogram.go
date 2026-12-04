@@ -57,8 +57,8 @@ type histoSet struct {
 	stride int
 	data   []uint32
 	h      []histo
-	// quad holds the 4 partial histograms of the addRefs kernel
-	// (dsp_write_amd64.go; unused elsewhere).
+	// quad holds the 4 partial histograms of the addRefs kernels
+	// (dsp_write_amd64.go, dsp_arm64.go; unused elsewhere).
 	quad []uint32
 }
 
@@ -120,7 +120,8 @@ func (s *histoSet) addRef(d []uint32, r pixOrCopy, xsize int) {
 // distances instead of plane codes. libwebp compares candidate parses with
 // such histograms (VP8LHistogramCreate in GetBackwardReferences, before
 // BackwardReferences2DLocality), which favours short linear distances. It
-// is the Go reference of addRefsRawDist (dsp_amd64.go, dsp_generic.go).
+// is the Go reference of addRefsRawDist (dsp_write_amd64.go,
+// dsp_arm64.go, dsp_generic.go).
 func (s *histoSet) addRefsRawDistGo(h *histo, refs []pixOrCopy) {
 	d := h.d
 	L := s.litLen
@@ -135,7 +136,8 @@ func (s *histoSet) addRefsRawDistGo(h *histo, refs []pixOrCopy) {
 }
 
 // addRefsGo adds the references refs of an image xsize pixels wide to h.
-// It is the Go reference of addRefs (dsp_amd64.go, dsp_generic.go).
+// It is the Go reference of addRefs (dsp_write_amd64.go, dsp_arm64.go,
+// dsp_generic.go).
 func (s *histoSet) addRefsGo(h *histo, refs []pixOrCopy, xsize int) {
 	d := h.d
 	for _, r := range refs {
@@ -146,7 +148,7 @@ func (s *histoSet) addRefsGo(h *histo, refs []pixOrCopy, xsize int) {
 // addTileRefsGo adds each reference of refs, a parse of an image xsize
 // pixels wide, to the histogram of its tile (tiles of 1<<histoBits pixels
 // squared, hx per row; histogram i of s is tile i). It is the Go reference
-// of addTileRefs (dsp_write_amd64.go, dsp_generic.go).
+// of addTileRefs (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func (s *histoSet) addTileRefsGo(refs []pixOrCopy, xsize, histoBits, hx int) {
 	s.addTileRefsFrom(refs, xsize, histoBits, hx, 0, 0)
 }

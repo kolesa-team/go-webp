@@ -145,7 +145,7 @@ func subPixels(a, b uint32) uint32 {
 
 // subtractGreenGo applies the subtract-green transform to p in place: green
 // is subtracted (mod 256) from red and blue. It is the Go reference of
-// subtractGreen (dsp_amd64.go, dsp_generic.go).
+// subtractGreen (dsp_write_amd64.go, dsp_arm64.go, dsp_generic.go).
 func subtractGreenGo(p []uint32) {
 	for i, px := range p {
 		g := (px >> 8) & 0xff

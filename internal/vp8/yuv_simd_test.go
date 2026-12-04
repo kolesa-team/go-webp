@@ -152,12 +152,15 @@ func firstByteDiff(a, b []byte) int {
 	return len(a)
 }
 
+// testWidths returns every width up to 200 (every tail length of the
+// kernels' blocks of up to 64 pixels, over up to three blocks) and some
+// larger ones.
 func testWidths() []int {
 	var ws []int
-	for w := 1; w <= 64; w++ {
+	for w := 1; w <= 200; w++ {
 		ws = append(ws, w)
 	}
-	return append(ws, 65, 66, 79, 80, 81, 100, 127, 128, 129, 255, 256, 257, 1000, 1023, 1024, 1025, 3839, 3840, 4097)
+	return append(ws, 255, 256, 257, 1000, 1023, 1024, 1025, 3839, 3840, 4097)
 }
 
 func TestUpsamplePairMatchesGo(t *testing.T) {
@@ -484,7 +487,7 @@ func TestYUVGuardPages(t *testing.T) {
 
 func testYUVGuardPages(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 6))
-	for _, w := range []int{16, 17, 18, 31, 32, 33, 34, 35, 36, 47, 48, 63, 64, 65, 66, 100, 1023, 1024} {
+	for _, w := range []int{16, 17, 18, 31, 32, 33, 34, 35, 36, 47, 48, 63, 64, 65, 66, 100, 127, 128, 129, 130, 1023, 1024} {
 		for _, atEnd := range []bool{true, false} {
 			uvW := (w + 1) >> 1
 			g := func(src []byte) []byte {

@@ -34,6 +34,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/decoder"
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/oneshot"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -50,7 +51,11 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 	return DecodeConfig(r, &decoder.Options{})
 }
 
-// Decode picture from reader
+// Decode reads a picture from r (see decoder.NewDecoder) and decodes it
+// into a new *image.NRGBA. To decode many pictures, use DecodeInto with one
+// image for all of them: the output is nearly all of a decode's memory (4
+// bytes per pixel), and reusing it removes most of the garbage collector's
+// work.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
@@ -145,22 +150,39 @@ func readFeatures(r io.Reader) (container.Features, error) {
 
 // Encode picture and write to io.Writer
 func Encode(w io.Writer, src image.Image, options *encoder.Options) error {
-	enc, err := encoder.NewEncoder(src, options)
+	enc, err := encoder.NewEncoder(oneShot(src, options), options)
 	if err != nil {
 		return err
 	}
-	// One shot: the snapshot of src goes back to the pools right away.
+	// One shot: the snapshot of src, if any, goes back to the pools right
+	// away.
 	defer enc.Release()
 	return enc.Encode(w)
 }
 
+// oneShot returns src marked as the source of a one-shot encode (see
+// oneshot.Source) for a lossless encode of a picture that NewEncoder would
+// otherwise copy: the encoder then converts it straight into its working
+// image, without the copy (4 bytes per pixel). The mark, a struct in an
+// interface, takes an allocation of 16 bytes, which a lossy encode and an
+// *image.NRGBA source, that would gain nothing from it, are spared.
+func oneShot(src image.Image, options *encoder.Options) image.Image {
+	if _, ok := src.(*image.NRGBA); ok || options == nil || !options.Lossless {
+		return src
+	}
+	return oneshot.Source{Image: src}
+}
+
 // EncodeContext is Encode, but gives up when ctx is done and then returns
-// ctx.Err(), writing nothing to w (see encoder.Encoder.EncodeContext).
+// ctx.Err(), writing nothing to w (see encoder.Encoder.EncodeContext). A
+// lossless encode of a picture other than an *image.NRGBA, which converts
+// it while it encodes instead of in encoder.NewEncoder, also checks ctx
+// every 16 rows of that conversion.
 func EncodeContext(ctx context.Context, w io.Writer, src image.Image, options *encoder.Options) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	enc, err := encoder.NewEncoder(src, options)
+	enc, err := encoder.NewEncoder(oneShot(src, options), options)
 	if err != nil {
 		return err
 	}

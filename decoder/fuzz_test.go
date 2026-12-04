@@ -24,6 +24,8 @@ package decoder
 import (
 	"bytes"
 	"image"
+	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -124,6 +126,116 @@ func FuzzDecode(f *testing.F) {
 		// The Y'CbCr output must not panic either.
 		if ycc, err := newDec(t, data, o).DecodeNYCbCrA(); err == nil && ycc.Rect.Empty() {
 			t.Fatal("empty Y'CbCr image without error")
+		}
+	})
+}
+
+// FuzzNewDecoderStream reads arbitrary inputs as streams of pieces of
+// arbitrary sizes, which end with io.EOF or io.ErrUnexpectedEOF: NewDecoder,
+// which stops reading at a broken header, must return what reading all of
+// the input returns, unless the reader would have failed after that point.
+// Whether it stops depends only on the headers and on where the Reads end,
+// so the seeds are the first 2 KiB of the files: the fuzzer minimizes each
+// new input for up to a minute, in a number of runs that grows with the
+// square of its length, and from whole files it ran almost nothing else.
+// TestNewDecoderStopsEarly reads the files whole.
+func FuzzNewDecoderStream(f *testing.F) {
+	files, _ := filepath.Glob("../test_data/images/*.webp")
+	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
+	files = append(files, more...)
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		data = data[:min(len(data), 2<<10)]
+		f.Add(data, uint64(0), uint16(1), false)
+		f.Add(data, uint64(1), uint16(700), true)
+	}
+	jpg, err := os.ReadFile("../test_data/images/logo.jpg")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(jpg[:1000], uint64(2), uint16(5), false)
+	f.Add([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), uint64(3), uint16(3), false)
+	f.Add([]byte("RIFF\x10\x00\x00"), uint64(4), uint16(2), true)
+	f.Fuzz(func(t *testing.T, data []byte, seed uint64, chunk uint16, unexpectedEOF bool) {
+		var r io.Reader = &chunkReader{r: bytes.NewReader(data), rnd: rand.New(rand.NewPCG(seed, 2)), max: 1 + int(chunk)}
+		sr := streamReader{kind: "fuzz"}
+		if unexpectedEOF {
+			sr.fail = &failReader{r: r, err: io.ErrUnexpectedEOF}
+			r = sr.fail
+		}
+		sr.count = &countReader{r: r}
+		d, err := NewDecoder(sr.count, nil)
+		if diff := newStreamWant(data).diff(sr, d, err); diff != "" {
+			t.Fatal(diff)
+		}
+		if n := sr.count.n; n > len(data) || (err == nil && n != len(data)) {
+			t.Fatalf("read %d of %d bytes (error %v)", n, len(data), err)
+		}
+	})
+}
+
+// FuzzNewDecoderBytes decodes arbitrary inputs through NewDecoderBytes,
+// which does not copy them, and through NewDecoder: both must return the
+// same error, or the same features and then the same pixels or errors from
+// Decode, DecodeInto and DecodeNYCbCrA; and the input must be unchanged
+// afterwards, up to its capacity. The seeds include every kind of ALPH
+// chunk (an unfiltered raw one is used in place as the alpha plane), and
+// leave out the files above 16 KiB, whose minimization would take most of
+// the fuzzing time (see FuzzNewDecoderStream); TestNewDecoderBytesDecode
+// decodes them.
+func FuzzNewDecoderBytes(f *testing.F) {
+	files, _ := filepath.Glob("../test_data/images/*.webp")
+	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
+	files = append(files, more...)
+	more, _ = filepath.Glob("testdata/*.webp")
+	files = append(files, more...)
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil || len(data) > 16<<10 {
+			continue
+		}
+		f.Add(data, uint8(0))
+	}
+	for _, data := range alphaFiles(f, 33, 17) {
+		f.Add(data, uint8(0))
+		f.Add(data, uint8(0xf7))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, flags uint8) {
+		o := &Options{
+			UseThreads:             flags&1 != 0,
+			Flip:                   flags&2 != 0,
+			NoFancyUpsampling:      flags&4 != 0,
+			AlphaDitheringStrength: int(flags>>4) * 7,
+		}
+		in := withSpare(data)
+		orig := bytes.Clone(in[:cap(in)])
+		want, wantErr := NewDecoder(bytes.NewReader(data), o)
+		d, err := NewDecoderBytes(in, o)
+		if diff := sameResult(d, err, want, wantErr); diff != "" {
+			t.Fatal(diff)
+		}
+		if err != nil {
+			return
+		}
+		if feat := d.GetFeatures(); uint64(feat.Width)*uint64(feat.Height) > 1<<22 {
+			// Large declared frames: decode a 16x16 window only, as in
+			// FuzzDecode, without alpha dithering, which needs the whole
+			// alpha plane.
+			o.Crop = image.Rectangle{Max: image.Pt(16, 16)}
+			o.AlphaDitheringStrength = 0
+			want = newDec(t, data, o)
+			if d, err = NewDecoderBytes(in, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if diff := decodeEach(d).diff(decodeEach(want)); diff != "" {
+			t.Fatal(diff)
+		}
+		if !bytes.Equal(in[:cap(in)], orig) {
+			t.Fatal("the decode changed its input")
 		}
 	})
 }

@@ -57,7 +57,12 @@ import (
 // may never be claimed when the budget is exhausted): items are
 // independent, and per-worker state (e.g. a scratch taken from a pool) is
 // acquired and released inside the body, on the goroutine that runs it.
-func parallel(items, helpers int, body func(worker int, claim func() (int, bool))) {
+//
+// gate, if not nil, must also allow each helper (see AlphaEncoder.PairGate).
+// The helpers it holds back are started later, when the caller claims an
+// item while it allows them and at least two items are left (one for the
+// caller, one for the helper).
+func parallel(items, helpers int, gate func() bool, body func(worker int, claim func() (int, bool))) {
 	var next atomic.Int64
 	const stopped = 1 << 62
 	claim := func() (int, bool) {
@@ -66,6 +71,23 @@ func parallel(items, helpers int, body func(worker int, claim func() (int, bool)
 	}
 	helpers = min(helpers, items-1)
 	var tasks []*workers.Task
+	// start starts helper len(tasks)+1 and reports whether it could; only
+	// the caller starts helpers, so tasks needs no lock.
+	start := func() bool {
+		if gate != nil && !gate() {
+			return false
+		}
+		k := len(tasks) + 1
+		t := workers.Spawn(func() error {
+			body(k, claim)
+			return nil
+		})
+		if t == nil {
+			return false
+		}
+		tasks = append(tasks, t)
+		return true
+	}
 	finished := false
 	defer func() {
 		if !finished {
@@ -81,17 +103,21 @@ func parallel(items, helpers int, body func(worker int, claim func() (int, bool)
 			failed.Wait() // re-raises the helper's panic
 		}
 	}()
-	for k := 1; k <= helpers; k++ {
-		t := workers.Spawn(func() error {
-			body(k, claim)
-			return nil
-		})
-		if t == nil {
-			break
-		}
-		tasks = append(tasks, t)
+	for len(tasks) < helpers && start() {
 	}
-	body(0, claim)
+	claim0 := claim
+	if gate != nil && len(tasks) < helpers {
+		// The caller claims its item before it starts a helper, so that
+		// the helper cannot take that item: it starts with the next one.
+		claim0 = func() (int, bool) {
+			i, ok := claim()
+			if ok && len(tasks) < helpers && next.Load() < int64(items) {
+				start()
+			}
+			return i, ok
+		}
+	}
+	body(0, claim0)
 	finished = true
 }
 
@@ -125,6 +151,11 @@ type crew struct {
 	next    atomic.Int64
 	items   int64
 	claimFn func() (int, bool) // c.claim, bound once
+
+	// gate is the stage gate of the encode the crew serves (see
+	// AlphaEncoder.StageGate): a helper it holds back may start at a later
+	// stage.
+	gate func() bool
 }
 
 func (c *crew) claim() (int, bool) {
@@ -183,7 +214,8 @@ func (c *crew) run(items, helpers int, body func(worker int, claim func() (int, 
 	finished = true
 }
 
-// grow starts helpers until the crew has n, while the budget allows.
+// grow starts helpers until the crew has n, while the budget (and c.gate)
+// allows.
 func (c *crew) grow(n int) {
 	if c.done == nil {
 		c.done = make(chan struct{}, intraHelpers)
@@ -192,6 +224,9 @@ func (c *crew) grow(n int) {
 		if k == len(c.start) {
 			c.start = append(c.start, make(chan bool, 1))
 			c.failed = append(c.failed, false)
+		}
+		if c.gate != nil && !c.gate() {
+			return
 		}
 		start := c.start[k]
 		t := workers.Spawn(func() error {
@@ -254,7 +289,7 @@ var minParallelPixels = 1 << 18
 // stageHelpers returns the number of helpers for a parallel stage of an
 // image of n pixels.
 func (p *params) stageHelpers(n int) int {
-	if !p.parallel || n < minParallelPixels {
+	if !p.parallel || n < minParallelPixels || !p.gateOpen() {
 		return 0
 	}
 	return intraHelpers
@@ -263,11 +298,18 @@ func (p *params) stageHelpers(n int) int {
 // remapHelpers returns the number of helpers of the histogram remap (gated
 // on its amount of work instead of the image size).
 func (p *params) remapHelpers() int {
-	if !p.parallel {
+	if !p.parallel || !p.gateOpen() {
 		return 0
 	}
 	return intraHelpers
 }
+
+// gateOpen reports whether the stage gate (AlphaEncoder.StageGate) allows
+// a helper now. A stage it holds back runs its sequential version: the
+// parallel one, which splits the work into stripes, batches or chunks,
+// costs more on one goroutine (about 10% on the alpha plane of a
+// transparent 960x1280 photo).
+func (p *params) gateOpen() bool { return p.stageGate == nil || p.stageGate() }
 
 // configHelpers is the number of helper goroutines (besides the caller)
 // that encode candidate configurations concurrently. Each encoding
@@ -333,7 +375,7 @@ func encodeConfigs(argb []uint32, w, h int, p *params, configs []crunchConfig, p
 		}
 	}
 	res := make([]configResult, 1+min(helpers, len(configs)-1))
-	parallel(len(configs), helpers, func(worker int, claim func() (int, bool)) {
+	parallel(len(configs), helpers, p.pairGate, func(worker int, claim func() (int, bool)) {
 		s, buf := sc, spare
 		if worker > 0 {
 			s, buf = getScratch(w*h), nil

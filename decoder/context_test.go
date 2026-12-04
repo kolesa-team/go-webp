@@ -25,13 +25,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
+	"io"
 	"reflect"
 	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/ctxio"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/workers"
@@ -302,6 +306,211 @@ func TestDecodeContextScalePalette(t *testing.T) {
 		}
 		if !reflect.DeepEqual(want, got) {
 			t.Errorf("%+v: DecodeContext differs from Decode", o)
+		}
+	}
+}
+
+// doneCtx is a context that is done once finish has been called, with the
+// given error (context.DeadlineExceeded without waiting for a deadline).
+type doneCtx struct {
+	context.Context
+	done chan struct{}
+	err  error
+}
+
+func newDoneCtx() *doneCtx {
+	return &doneCtx{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *doneCtx) Done() <-chan struct{} { return c.done }
+
+func (c *doneCtx) Err() error {
+	select {
+	case <-c.done:
+		return c.err
+	default:
+		return nil
+	}
+}
+
+func (c *doneCtx) finish(err error) {
+	c.err = err
+	close(c.done)
+}
+
+// finishReader finishes ctx with err once more than after bytes have been
+// read from r, in the middle of that Read, and counts the Reads made after
+// that one.
+type finishReader struct {
+	r     io.Reader
+	ctx   *doneCtx
+	err   error
+	after int
+	n     int
+	late  int
+	// lastEOF is set when the Read that finished ctx also returned io.EOF:
+	// the input was then read whole without another Read.
+	lastEOF bool
+}
+
+func (f *finishReader) Read(p []byte) (int, error) {
+	if f.ctx.Err() != nil {
+		f.late++
+	}
+	n, err := f.r.Read(p)
+	f.n += n
+	if f.n > f.after && f.ctx.Err() == nil {
+		f.ctx.finish(f.err)
+		f.lastEOF = err == io.EOF
+	}
+	return n, err
+}
+
+var (
+	errReset = errors.New("connection reset")
+	// errNone makes endReader return no error.
+	errNone = errors.New("no error")
+)
+
+// endReader reads r, cut bytes at most. The Read that reaches cut finishes
+// ctx with context.Canceled and returns its bytes with err (ctx.Err() if
+// err is nil, no error if it is errNone). It counts the Reads made after
+// that one.
+type endReader struct {
+	r    io.Reader
+	ctx  *doneCtx
+	cut  int
+	err  error
+	n    int
+	late int
+}
+
+func (e *endReader) Read(p []byte) (int, error) {
+	if e.ctx.Err() != nil {
+		e.late++
+		return 0, io.EOF
+	}
+	n, _ := e.r.Read(p[:min(len(p), e.cut-e.n)])
+	e.n += n
+	if e.n < e.cut {
+		return n, nil
+	}
+	e.ctx.finish(context.Canceled)
+	switch e.err {
+	case nil:
+		return n, e.ctx.Err()
+	case errNone:
+		return n, nil
+	}
+	return n, e.err
+}
+
+// lenReader is a Reader with the Len method of l.
+type lenReader struct {
+	io.Reader
+	l interface{ Len() int }
+}
+
+func (r lenReader) Len() int { return r.l.Len() }
+
+// TestNewDecoderContextRead checks the read of webp.DecodeContext, which
+// passes its context to NewDecoder in a *ctxio.Reader: once the context is
+// done, NewDecoder makes no other Read and returns the error of a cancelled
+// decode.
+func TestNewDecoderContextRead(t *testing.T) {
+	data := readFile(t, "webp-logo-lossy.webp")
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, after := range []int{0, 11, 12, 100, 5000, len(data) - 1} {
+			for _, sr := range streamReaders(data, uint64(after)) {
+				ctx := newDoneCtx()
+				f := &finishReader{r: sr.r, ctx: ctx, err: want, after: after}
+				var r io.Reader = f
+				if lr, ok := sr.r.(interface{ Len() int }); ok {
+					r = lenReader{f, lr}
+				}
+				d, err := NewDecoder(&ctxio.Reader{Ctx: ctx, R: r}, nil)
+				msg := fmt.Sprintf("%s reader, done after %d bytes", sr.kind, after)
+				if f.lastEOF {
+					// Nothing left to read: the decode checks ctx next.
+					if err != nil {
+						t.Fatalf("%s: input read whole: %v", msg, err)
+					}
+					continue
+				}
+				if d != nil {
+					t.Fatalf("%s: got a decoder", msg)
+				}
+				checkAbort(t, err, want, msg)
+				if f.late != 0 {
+					t.Errorf("%s: %d Reads after the context was done", msg, f.late)
+				}
+			}
+		}
+	}
+
+	// The Read that is cut short by ctx also ends the input: it returns
+	// its bytes with io.EOF, io.ErrUnexpectedEOF, an error of its own or
+	// the error of ctx, or with no error but bytes that show the input
+	// invalid. NewDecoder returns the error of a cancelled decode all the
+	// same, or, when the bytes read pass its checks (a cut in the frame
+	// data, with io.EOF), a Decoder whose decode returns it.
+	broken := bytes.Clone(data[:64])
+	copy(broken[12:], "VP8 \x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	if _, done, ferr := container.GetFeaturesPrefix(broken[:40]); !done || ferr == nil {
+		t.Fatalf("the broken input is not rejected by its first 40 bytes: %v, %v", done, ferr)
+	}
+	for _, tc := range []struct {
+		in  []byte
+		cut int
+		err error
+	}{
+		{data, 6, io.EOF}, {data, 6, io.ErrUnexpectedEOF}, {data, 6, errReset}, {data, 6, nil},
+		{data, 12, io.EOF}, {data, 12, errReset}, {data, 12, nil},
+		{data, 20, io.EOF}, {data, 20, io.ErrUnexpectedEOF}, {data, 20, errReset}, {data, 20, nil},
+		{data, 2000, io.EOF}, {data, 2000, errReset}, {data, 2000, nil},
+		{broken, 40, errNone},
+	} {
+		ctx := newDoneCtx()
+		e := &endReader{r: bytes.NewReader(tc.in), ctx: ctx, cut: tc.cut, err: tc.err}
+		d, err := NewDecoder(&ctxio.Reader{Ctx: ctx, R: e}, nil)
+		msg := fmt.Sprintf("%d bytes then %v", tc.cut, tc.err)
+		if d != nil {
+			if tc.err != io.EOF {
+				t.Fatalf("%s: got a decoder", msg)
+			}
+			_, err = d.DecodeIntoContext(ctx, nil)
+		}
+		checkAbort(t, err, context.Canceled, msg)
+		if e.late != 0 {
+			t.Errorf("%s: %d Reads after the context was done", msg, e.late)
+		}
+	}
+
+	// Already done: nothing is read.
+	ctx := newDoneCtx()
+	ctx.finish(context.Canceled)
+	c := &countReader{r: bytes.NewReader(data)}
+	_, err := NewDecoder(&ctxio.Reader{Ctx: ctx, R: c}, nil)
+	checkAbort(t, err, context.Canceled, "context done before the read")
+	if c.n != 0 {
+		t.Errorf("context done before the read: %d bytes read, want 0", c.n)
+	}
+
+	// Never done: the same decoder as without a context, from one
+	// allocation for a reader of known size.
+	live, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	want := newStreamWant(data)
+	if want.err != nil {
+		t.Fatal(want.err)
+	}
+	for _, sr := range streamReaders(data, 2) {
+		d, err := NewDecoder(&ctxio.Reader{Ctx: live, R: sr.r}, nil)
+		if diff := want.diff(sr, d, err); diff != "" {
+			t.Fatalf("%s reader: %s", sr.kind, diff)
+		}
+		if sr.kind == "known" && cap(d.data) != len(data)+1 {
+			t.Errorf("known size: cap %d, want %d (one allocation sized from the reader)", cap(d.data), len(data)+1)
 		}
 	}
 }

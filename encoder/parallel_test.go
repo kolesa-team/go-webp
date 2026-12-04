@@ -121,17 +121,28 @@ func onHelperGoroutine() bool {
 	return bytes.Contains(buf[:n], []byte("internal/workers.(*Task).run"))
 }
 
+// numGoroutine is runtime.NumGoroutine without the goroutine that the
+// js/wasm runtime starts, and keeps, to wait for events from JavaScript.
+func numGoroutine() int {
+	n := runtime.NumGoroutine()
+	if runtime.GOOS != "js" {
+		return n
+	}
+	buf := make([]byte, 1<<20)
+	return n - bytes.Count(buf[:runtime.Stack(buf, true)], []byte("\nruntime.handleEvent()"))
+}
+
 // checkNoLeak fails if the number of goroutines does not come back to its
 // value at the start of the test.
 func checkNoLeak(t *testing.T) {
 	t.Helper()
-	before := runtime.NumGoroutine()
+	before := numGoroutine()
 	t.Cleanup(func() {
 		deadline := time.Now().Add(5 * time.Second)
-		for runtime.NumGoroutine() > before {
+		for numGoroutine() > before {
 			if time.Now().After(deadline) {
 				buf := make([]byte, 1<<20)
-				t.Fatalf("goroutine leak: %d > %d\n%s", runtime.NumGoroutine(), before, buf[:runtime.Stack(buf, true)])
+				t.Fatalf("goroutine leak: %d > %d\n%s", numGoroutine(), before, buf[:runtime.Stack(buf, true)])
 			}
 			time.Sleep(time.Millisecond)
 		}
@@ -147,11 +158,11 @@ func checkNoLeak(t *testing.T) {
 func TestParallelAlphaIdentical(t *testing.T) {
 	checkNoLeak(t)
 	var onHelper atomic.Bool
-	alphaEncode = func(img *image.NRGBA, c *Config, interrupt func() bool) ([]byte, error) {
+	alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) ([]byte, error) {
 		if onHelperGoroutine() {
 			onHelper.Store(true)
 		}
-		return encodeAlpha(img, c, interrupt)
+		return encodeAlpha(src, c, interrupt, gates)
 	}
 	defer func() { alphaEncode = encodeAlpha }()
 
@@ -228,8 +239,8 @@ func lossyAlphaEncoder(t *testing.T, threads bool) *Encoder {
 // stop through its interrupt hook (or 10 s pass), then returns
 // errAlphaInterrupted. started is closed when it starts, returned when it
 // returns.
-func stoppableAlpha(started, returned chan struct{}) func(*image.NRGBA, *Config, func() bool) ([]byte, error) {
-	return func(_ *image.NRGBA, _ *Config, interrupt func() bool) ([]byte, error) {
+func stoppableAlpha(started, returned chan struct{}) func(alphaSource, *Config, func() bool, alphaGates) ([]byte, error) {
+	return func(_ alphaSource, _ *Config, interrupt func() bool, _ alphaGates) ([]byte, error) {
 		defer close(returned)
 		close(started)
 		for deadline := time.Now().Add(10 * time.Second); !interrupt(); {
@@ -295,11 +306,11 @@ func TestParallelAlphaErrorPrecedence(t *testing.T) {
 		{nil, errVP8, errVP8},
 		{errAlpha, errVP8, errAlpha},
 	} {
-		alphaEncode = func(img *image.NRGBA, c *Config, interrupt func() bool) ([]byte, error) {
+		alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) ([]byte, error) {
 			if tc.alphaErr != nil {
 				return nil, tc.alphaErr
 			}
-			return encodeAlpha(img, c, interrupt)
+			return encodeAlpha(src, c, interrupt, gates)
 		}
 		vp8Encode = func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int) ([]byte, error) {
 			if tc.vp8Err != nil {
@@ -328,7 +339,7 @@ func TestParallelAlphaPanics(t *testing.T) {
 	defer restoreHooks()
 
 	t.Run("alpha helper", func(t *testing.T) {
-		alphaEncode = func(*image.NRGBA, *Config, func() bool) ([]byte, error) { panic("alpha boom") }
+		alphaEncode = func(alphaSource, *Config, func() bool, alphaGates) ([]byte, error) { panic("alpha boom") }
 		defer restoreHooks()
 		withBudget(t, "1", func() {
 			e := lossyAlphaEncoder(t, true)

@@ -211,8 +211,8 @@ type hcSearcher struct {
 // (One loop for all uses: a call per search costs the sequential path
 // 7-19%.)
 //
-// runGo is the Go reference of run (dsp_amd64.go, dsp_generic.go). It needs
-// 1 <= stop and hi <= size-2.
+// runGo is the Go reference of run (dsp_amd64.go, dsp_arm64.go,
+// dsp_generic.go). It needs 1 <= stop and hi <= size-2.
 func (s *hcSearcher) runGo(hi, lo, stop int, marks []uint64) (last, next int) {
 	argb, chain, ol := s.argb, s.chain, s.ol
 	xsize, size, window, iterMax, lowEffort := s.xsize, s.size, s.window, s.iterMax, s.lowEffort

@@ -114,15 +114,29 @@ func TestWavefrontContextCancel(t *testing.T) {
 			n := ctx.polls.Load()
 			for _, k := range pollPoints(n) {
 				var cw countWriter
-				err := e.EncodeContext(newPollCtx(k), &cw)
+				pc := newPollCtx(k)
+				err := e.EncodeContext(pc, &cw)
 				if inUse := workers.InUse(); inUse != 0 {
 					t.Fatalf("alpha=%v budget %d poll %d/%d: helpers running after EncodeContext returned: workers.InUse() = %d, want 0", alpha, limit, k, n, inUse)
 				}
 				if err == nil && k == n {
 					continue // the last poll may come after the frame is coded
 				}
+				if err == nil && alpha && pc.polls.Load() < k {
+					// The encode ended before poll k, so it was never
+					// canceled: the alpha plane's lossless stages run their
+					// parallel versions or, while the gates hold their
+					// helpers back for the VP8 frame, their sequential
+					// ones, which poll a different number of times,
+					// depending on when the frame is coded. (EncodeContext
+					// checks the context once more after the encode, so a
+					// nil error always means fewer than k polls; the count
+					// keeps this test from relying on that check.) Without
+					// alpha the count does not vary.
+					continue
+				}
 				if !reflect.DeepEqual(err, context.Canceled) {
-					t.Fatalf("alpha=%v budget %d poll %d/%d: EncodeContext = %v, want %v", alpha, limit, k, n, err, context.Canceled)
+					t.Fatalf("alpha=%v budget %d poll %d/%d: EncodeContext = %v, want %v (this encode polled %d times)", alpha, limit, k, n, err, context.Canceled, pc.polls.Load())
 				}
 				if cw.calls != 0 {
 					t.Fatalf("alpha=%v budget %d poll %d/%d: %d Write calls, want 0", alpha, limit, k, n, cw.calls)

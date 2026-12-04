@@ -59,7 +59,8 @@ var ErrUnsupported = errors.New("not supported by this version")
 //   - default: decoder.NewDecoder + Decode with zero Options;
 //   - threads: Options.UseThreads;
 //   - scale: Options.Scale to 320x240;
-//   - into: DecodeInto, reusing one output buffer (v2 only);
+//   - into: decoder.NewDecoderBytes + DecodeInto, reusing one output
+//     buffer that an untimed first decode allocates (v2 only);
 //   - ycbcr: DecodeYCbCr, or DecodeNYCbCrA for pictures with alpha (v2,
 //     lossy pictures only).
 var DecodeModes = []string{"default", "threads", "scale", "into", "ycbcr"}

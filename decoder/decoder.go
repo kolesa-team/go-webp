@@ -29,9 +29,11 @@ import (
 	"errors"
 	"image"
 	"io"
+	"math"
 	"os"
 
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/ctxio"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
@@ -67,14 +69,73 @@ func (e *statusError) Error() string {
 
 func (e *statusError) Unwrap() error { return e.err }
 
-// NewDecoder return new decoder instance
+// NewDecoder reads the picture from r and checks its headers like
+// GetFeatures; the Decode methods decode the pixels. It reads r to EOF, so
+// bound the size of untrusted inputs (http.MaxBytesReader, io.LimitReader).
+//
+// Only an input that is not a valid WebP file may be read in part: when r
+// delivers it in pieces (a network body, a bufio.Reader), reading stops as
+// soon as the bytes read so far show it (a JPEG or PNG after its first 12
+// bytes, a broken header soon after it), with the error that reading all of
+// r would give, unless r would have failed later on. A regular file is
+// read whole unless its first 12 bytes show it; an input already in memory
+// (bytes.Reader, bytes.Buffer) is copied whole, then checked. To decode a
+// []byte without copying it, use NewDecoderBytes.
 func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
-	var data []byte
-
-	if data, err = readAll(r); err != nil {
+	// webp.DecodeContext and DecodeIntoContext pass their context inside
+	// the reader.
+	var ctx context.Context
+	if cr, ok := r.(*ctxio.Reader); ok {
+		ctx, r = cr.Ctx, cr.R
+	}
+	data, invalid, err := readAll(ctx, r)
+	if err == nil {
+		d, err = newDecoder(data, invalid, options)
+	}
+	if err != nil {
+		// The Read that ended the input (with io.EOF, another error of r,
+		// or bytes that show it invalid) may have raced with ctx: once ctx
+		// is done, its error is the one returned, as readAll would have
+		// returned it before that Read.
+		if cerr := canceled(ctx); cerr != nil {
+			err = cerr
+		}
+		if _, ok := err.(*abortError); ok {
+			// Cancelled while reading: report it like a decode cancelled
+			// later on.
+			return nil, &statusError{prefix: "cannot decode picture", err: err}
+		}
 		return nil, err
 	}
+	return d, nil
+}
 
+// NewDecoderBytes is NewDecoder for a picture already in memory. It checks
+// data like NewDecoder checks the bytes it reads, with the same errors, but
+// the Decoder then uses data itself instead of a copy: NewDecoder copies
+// its whole input, which is most of what a DecodeInto into a large enough
+// image still allocates.
+//
+// The Decoder never writes to data (nor past its length), but reads it
+// again on every decode (Decode, DecodeInto, DecodeYCbCr and their
+// variants), so data must not be modified while the Decoder is in use,
+// until the last of these calls has returned; a change during a call is
+// also a data race. DecodeInto does not write to data either when its dst
+// shares memory with it: only the bytes of dst.Pix before data are used,
+// and a new buffer is allocated if they are too few. Several Decoders may read the same data at once, on any
+// goroutines. Once they are done, data may be reused, for example for the
+// next picture: decoded images never share memory with data, and nothing
+// but the Decoders refer to it.
+func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
+	// The full slice expression keeps the Decoder off the spare capacity
+	// of data, which the caller may be using.
+	return newDecoder(data[:len(data):len(data)], nil, options)
+}
+
+// newDecoder returns the Decoder of data, checking it like GetFeatures.
+// invalid is nil, or the error of container.GetFeatures on the whole input
+// when readAll stopped reading it early (data is then the part read).
+func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err error) {
 	if len(data) == 0 {
 		return nil, errors.New("data is empty")
 	}
@@ -89,8 +150,11 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 	}
 
 	// получаем WebPBitstreamFeatures
-	if d.features, err = container.GetFeatures(d.data); err != nil {
-		return nil, &statusError{prefix: "cannot fetch features", err: err}
+	if invalid == nil {
+		d.features, invalid = container.GetFeatures(d.data)
+	}
+	if invalid != nil {
+		return nil, &statusError{prefix: "cannot fetch features", err: invalid}
 	}
 
 	return d, nil
@@ -103,39 +167,97 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 // allocation is at most initialReadSize and the buffer then grows by at most
 // readGrowth times the bytes actually received, so a short input with a
 // lying header costs at most a few times its own size.
-func readAll(r io.Reader) ([]byte, error) {
+//
+// Reading stops before EOF once the bytes read so far are enough for
+// container.GetFeaturesPrefix to reject the input. invalid is then its
+// error, which is the error of container.GetFeatures on the whole input, so
+// that a stream that is not WebP is neither read nor buffered whole. An
+// input already in memory (a reader with a Len method) is copied whole;
+// the first 12 bytes of a regular file are read and checked before the
+// buffer for the whole file is allocated.
+//
+// ctx (nil if reading cannot be cancelled) is checked before each Read and
+// each allocation: once it is done, readAll returns its abortError without
+// reading or allocating anything more.
+func readAll(ctx context.Context, r io.Reader) (data []byte, invalid, err error) {
 	const maxHint = 1 << 30
-	n := 0
+	n, file := 0, false
 	switch v := r.(type) {
 	case interface{ Len() int }:
 		n = v.Len()
 	case *os.File:
 		if fi, err := v.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() < maxHint {
-			n = int(fi.Size())
+			n, file = int(fi.Size()), true
 		}
 	}
-	if n > 0 && n < maxHint {
-		return readFull(r, make([]byte, 0, n+1), n)
+	if err := canceled(ctx); err != nil {
+		return nil, nil, err
 	}
-	// Unknown size: read the RIFF header first.
-	var hdr [12]byte
-	m, err := io.ReadFull(r, hdr[:])
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		return hdr[:m:m], nil
+	if !file && n > 0 && n < maxHint {
+		// Already in memory: NewDecoder checks the copy next.
+		return readFull(ctx, r, make([]byte, 0, n+1), n, riffHeaderSize)
 	}
-	if err != nil {
-		return nil, err
+	// A file or a stream: read the RIFF header first, like io.ReadFull.
+	var hdr [riffHeaderSize]byte
+	m := 0
+	var rerr error
+	for m < len(hdr) && rerr == nil {
+		if rerr = canceled(ctx); rerr == nil {
+			var k int
+			k, rerr = r.Read(hdr[m:])
+			m += k
+		}
 	}
-	hint := 0
-	if string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "WEBP" {
-		hint = int(min(int64(binary.LittleEndian.Uint32(hdr[4:]))+8, maxHint))
+	if m < len(hdr) {
+		// A short header is the whole input, also when r reports it with
+		// io.ErrUnexpectedEOF (a gzip.Reader of a cut stream), as it was
+		// when io.ReadFull read it.
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			return hdr[:m:m], nil, nil
+		}
+		return nil, nil, rerr
 	}
-	b := make([]byte, 0, min(max(hint, 12), initialReadSize)+1)
+	if err := canceled(ctx); err != nil {
+		return nil, nil, err
+	}
+	riff := string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "WEBP"
+	riffSize := binary.LittleEndian.Uint32(hdr[4:])
+	hint, size := 0, 0
+	switch {
+	case file:
+		hint, size = n, n+1
+	case riff:
+		hint = int(min(int64(riffSize)+8, maxHint))
+		fallthrough
+	default:
+		size = min(max(hint, riffHeaderSize), initialReadSize) + 1
+	}
+	// In a RIFF file chunks follow: a RIFF header whose size is in range
+	// shows nothing more, so the checks start after the next Read. A RIFF
+	// size out of range is checked at once, like any other header, which
+	// may show that the input is not WebP (a JPEG, a PNG): before the
+	// buffer is allocated, unless it is the whole input (see readFull). A
+	// RIFF size out of range fails GetFeatures whatever follows, also when
+	// these 12 bytes are the whole input.
+	check := 2 * riffHeaderSize
+	if riff && !container.ValidRIFFSize(riffSize) || !riff && hint != riffHeaderSize {
+		_, done, ferr := container.GetFeaturesPrefix(hdr[:])
+		switch {
+		case !done:
+		case ferr != nil:
+			return hdr[:], ferr, nil
+		default:
+			check = math.MaxInt
+		}
+	}
+	b := make([]byte, 0, size)
 	b = append(b, hdr[:]...)
-	return readFull(r, b, hint)
+	return readFull(ctx, r, b, hint, check)
 }
 
 const (
+	// riffHeaderSize is the size of the RIFF header ("RIFF", size, "WEBP").
+	riffHeaderSize = 12
 	// initialReadSize bounds the first allocation for readers of unknown size.
 	initialReadSize = 64 << 10
 	// readGrowth bounds each buffer growth relative to the bytes read so far.
@@ -147,8 +269,29 @@ const (
 // a few allocations, but never exceeds readGrowth times the data received.
 // One spare byte of capacity lets the final read observe io.EOF without
 // growing the buffer.
-func readFull(r io.Reader, b []byte, hint int) ([]byte, error) {
+//
+// From len(b) >= check on, the bytes read so far go through
+// container.GetFeaturesPrefix each time their length has doubled, until its
+// result is final: the checks cost at most about two parses of the headers.
+// None is made at len(b) == hint, where the input is presumably complete
+// and NewDecoder checks all of it next.
+func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data []byte, invalid, err error) {
 	for {
+		if len(b) >= check && len(b) != hint {
+			_, done, ferr := container.GetFeaturesPrefix(b)
+			switch {
+			case !done:
+				check = 2 * len(b)
+			case ferr != nil:
+				return b, ferr, nil
+			default:
+				// Valid headers: the rest is the image payload.
+				check = math.MaxInt
+			}
+		}
+		if err := canceled(ctx); err != nil {
+			return b, nil, err
+		}
 		if len(b) == cap(b) {
 			want := 2 * cap(b)
 			if hint >= len(b) {
@@ -157,19 +300,26 @@ func readFull(r io.Reader, b []byte, hint int) ([]byte, error) {
 			nb := make([]byte, len(b), max(want, len(b)+512))
 			copy(nb, b)
 			b = nb
+			// The allocation may have taken a while.
+			if err := canceled(ctx); err != nil {
+				return b, nil, err
+			}
 		}
 		m, err := r.Read(b[len(b):cap(b)])
 		b = b[:len(b)+m]
 		if err == io.EOF {
-			return b, nil
+			return b, nil, nil
 		}
 		if err != nil {
-			return b, err
+			return b, nil, err
 		}
 	}
 }
 
-// Decode picture from reader
+// Decode decodes the picture into a new *image.NRGBA. To decode many
+// pictures, use DecodeInto with one image for all of them: the output is
+// nearly all of a decode's memory (4 bytes per pixel), and reusing it
+// removes most of the garbage collector's work.
 func (d *Decoder) Decode() (image.Image, error) {
 	img, err := d.decode(call{})
 	if err != nil {

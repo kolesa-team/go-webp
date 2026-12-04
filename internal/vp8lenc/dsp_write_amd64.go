@@ -217,27 +217,6 @@ func (s *histoSet) addTileRefs(refs []pixOrCopy, xsize, histoBits, hx int) {
 	}
 }
 
-// imgWriter is the state of writeImageDataSSE41: the bit writer, the
-// position in the image and the current tile and its codes (g, the 5 codes
-// of the tile's histogram group), with the image constants.
-type imgWriter struct {
-	buf          *byte // the bit writer's buffer, from its start
-	pos, limit   int   // its length; no reference is written past limit
-	acc, nbits   uint64
-	x, y         int
-	tileX, tileY int
-	g            *huffCode
-	w, hb        int
-	tileMask     int
-	hx           int
-	symbols      *uint16
-	nsym         int
-	codes        *huffCode
-	ngroups      int
-	len0, len4   int // the entries every group has in its codes 0 and 4
-	err          int
-}
-
 //go:noescape
 func writeImageDataSSE41(st *imgWriter, refs *pixOrCopy, n int) (done int)
 

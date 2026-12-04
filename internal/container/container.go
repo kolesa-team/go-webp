@@ -142,6 +142,15 @@ func GetFeatures(data []byte) (Features, error) {
 	return img.Features, nil
 }
 
+// ValidRIFFSize reports whether size, the size field of a RIFF header, is
+// in the range GetFeatures accepts: room for the "WEBP" tag and a chunk
+// header, and at most libwebp's MAX_CHUNK_PAYLOAD. Out of that range
+// GetFeatures fails whatever follows the header; the size is not checked
+// against the length of the input here.
+func ValidRIFFSize(size uint32) bool {
+	return size >= tagSize+chunkHeaderSize && size <= maxChunkPayload
+}
+
 // GetFeaturesPrefix is GetFeatures for a prefix of a file that is still
 // being read. done reports whether the prefix was long enough for the result
 // to be final, i.e. to equal GetFeatures of the whole file: parsing reached

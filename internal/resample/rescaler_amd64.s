@@ -23,12 +23,13 @@
 
 #include "textflag.h"
 
-// SSE4.1 and AVX2 row kernels of the rescaler. Algorithm adapted from
-// libwebp (BSD-3-Clause): src/dsp/rescaler.c (the plain C kernels, which
-// these reproduce bit for bit), src/dsp/rescaler_sse2.c (the export
+// SSE4.1, AVX2 and AVX-512 row kernels of the rescaler. Algorithm adapted
+// from libwebp (BSD-3-Clause): src/dsp/rescaler.c (the plain C kernels,
+// which these reproduce bit for bit), src/dsp/rescaler_sse2.c (the export
 // kernels, the 4-channel shrink) and src/dsp/alpha_processing_sse2.c
 // (MultARGBRow_SSE2). The SSE4.1 kernels use legacy encodings only, the
-// AVX2 ones VEX encodings only, ending with VZEROUPPER.
+// AVX2 ones VEX encodings only and the AVX-512 one (at the end) EVEX and
+// VEX encodings, the last two ending with VZEROUPPER.
 //
 // Shrinking, every destination pixel x of a row is computed from the
 // column table (see initCols): its span of cnt source pixels, of which B is
@@ -1584,4 +1585,238 @@ um1next:
 	ADDQ     $16, DI
 	SUBQ     $16, CX
 	JNZ      um1loop
+	RET
+
+// ---- AVX-512 VBMI ----------------------------------------------------------
+//
+// The 4-channel shrink for spans of 1 to 16 pixels, needing AVX512-F/BW
+// (x86-64-v4) and AVX512-VBMI (VPERMI2B), driven by records of four
+// destination pixels (a quad, see buildShrink4Z16Records) that hold the
+// span offsets, so that no load waits for the previous spans. The quad is
+// two pairs of spans; a pair's spans (at most 32 pixels) are read as one
+// 128-byte region from its start, a two-register VPERMI2B table. The
+// pair's entry in z16Tables (by the lengths of its spans) holds the
+// indices of its permutations and their zeroing masks: 8-byte group 4s+c
+// of the first result holds channel c of pixels 0-7 of span s, of the
+// second result pixels 8-15, the masks dropping the pixels past each span
+// (the records hold the offsets of the entries, so that the loads of a
+// quad only wait for its record). VPSADBW sums each group (64-bit
+// lanes), so that the two results added hold the channel sums of both
+// spans; VPERMT2D packs the sums of the two pairs into the sixteen 32-bit
+// lanes (pixel j in lanes 4j to 4j+3). One more VPERMI2B per pair gathers
+// the last pixels of its spans (B) into the same lanes, zero-extended. The
+// math of the quad then runs in one zmm register like SH4W_PAIR; the
+// carries in are the carries out moved up by one pixel (VALIGNQ), the
+// previous quad's last one entering pixel 0. The records whose regions
+// reach past the end of the row come last (with the last, partial quad);
+// their regions are read from a copy of the end of the row with room
+// after it, and the stores of the last quad are masked at the last pixel.
+//
+// The other kernels keep their AVX2 forms at the AVX512 level: on Zen 5
+// (full-width 512-bit units) a zmm op has the throughput of its ymm form,
+// so a zmm form gives at most 2x on a kernel, and the largest share of a
+// whole decode among them, that of the 1-channel shrinks of the scaled
+// lossy decodes with their export (12.5% of a 3000x2000 lossy+alpha decode
+// to 320x240), bounds that at about 6% of the decode.
+
+// z16Pack: VPERMT2D indices of the low halves of the 16 64-bit lanes of
+// two registers.
+DATA z16Pack<>+0(SB)/8, $0x0000000200000000
+DATA z16Pack<>+8(SB)/8, $0x0000000600000004
+DATA z16Pack<>+16(SB)/8, $0x0000000a00000008
+DATA z16Pack<>+24(SB)/8, $0x0000000e0000000c
+DATA z16Pack<>+32(SB)/8, $0x0000001200000010
+DATA z16Pack<>+40(SB)/8, $0x0000001600000014
+DATA z16Pack<>+48(SB)/8, $0x0000001a00000018
+DATA z16Pack<>+56(SB)/8, $0x0000001e0000001c
+GLOBL z16Pack<>(SB), RODATA|NOPTR, $64
+
+// z16High: VPERMT2D indices of the high halves of the 64-bit lanes of the
+// first register (even 32-bit lanes) and of the second (odd lanes): MULT_FIX
+// of the even and of the odd lanes.
+DATA z16High<>+0(SB)/8, $0x0000001100000001
+DATA z16High<>+8(SB)/8, $0x0000001300000003
+DATA z16High<>+16(SB)/8, $0x0000001500000005
+DATA z16High<>+24(SB)/8, $0x0000001700000007
+DATA z16High<>+32(SB)/8, $0x0000001900000009
+DATA z16High<>+40(SB)/8, $0x0000001b0000000b
+DATA z16High<>+48(SB)/8, $0x0000001d0000000d
+DATA z16High<>+56(SB)/8, $0x0000001f0000000f
+GLOBL z16High<>(SB), RODATA|NOPTR, $64
+
+// z16Na: VPERMD indices repeating each of the 4 low 32-bit lanes (the na
+// of a quad) four times.
+DATA z16Na<>+0(SB)/8, $0x0000000000000000
+DATA z16Na<>+8(SB)/8, $0x0000000000000000
+DATA z16Na<>+16(SB)/8, $0x0000000100000001
+DATA z16Na<>+24(SB)/8, $0x0000000100000001
+DATA z16Na<>+32(SB)/8, $0x0000000200000002
+DATA z16Na<>+40(SB)/8, $0x0000000200000002
+DATA z16Na<>+48(SB)/8, $0x0000000300000003
+DATA z16Na<>+56(SB)/8, $0x0000000300000003
+GLOBL z16Na<>(SB), RODATA|NOPTR, $64
+
+// Z16_PAIR(ent, wa, wb, ka, kb, kl, lo, hi, b) permutes the spans of the
+// pair region wa:wb whose z16Tables entry is at offset ent(BX) of R12:
+// pixels 0-7 into lo and 8-15 into hi (masks ka and kb), and the last
+// pixels into b (lanes kept by kl). Clobbers R9.
+#define Z16_PAIR(ent, wa, wb, ka, kb, kl, lo, hi, b) \
+	MOVL       ent(BX), R9          \
+	KMOVQ      192(R12)(R9*1), ka   \
+	KMOVQ      200(R12)(R9*1), kb   \
+	VMOVDQU64  128(R12)(R9*1), b    \
+	VPERMI2B.Z wb, wa, kl, b        \
+	VMOVDQU64  (R12)(R9*1), lo      \
+	VPERMI2B.Z wb, wa, ka, lo       \
+	VMOVDQU64  64(R12)(R9*1), hi    \
+	VPERMI2B.Z wb, wa, kb, hi
+
+// Z16_QUAD(prev, cur) completes a quad from the regions of its pairs
+// (Z0:Z1, Z2:Z3) and the record at BX: frow in Z4, the carries out in cur,
+// the previous quad's in prev. Clobbers R9, K1-K4, Z5-Z10.
+#define Z16_QUAD(prev, cur) \
+	Z16_PAIR(8, Z0, Z1, K1, K2, K5, Z4, Z5, Z9)  \
+	Z16_PAIR(12, Z2, Z3, K3, K4, K6, Z6, Z7, Z8) \
+	VPORD      Z8, Z9, Z9            \
+	VMOVDQU    16(BX), X10           \
+	VPERMD     Z10, Z16, Z10         \
+	VPSADBW    Z20, Z4, Z4           \
+	VPSADBW    Z20, Z5, Z5           \
+	VPSADBW    Z20, Z6, Z6           \
+	VPSADBW    Z20, Z7, Z7           \
+	VPADDQ     Z5, Z4, Z4            \
+	VPADDQ     Z7, Z6, Z6            \
+	VPERMT2D   Z6, Z18, Z4           \
+	VPMULLD    Z10, Z9, Z10          \
+	VPMULUDQ   Z13, Z10, cur         \
+	VPSRLQ     $32, Z10, Z8          \
+	VPMULUDQ   Z13, Z8, Z8           \
+	VPADDQ     Z14, cur, cur         \
+	VPADDQ     Z14, Z8, Z8           \
+	VPERMT2D   Z8, Z19, cur          \
+	VALIGNQ    $6, prev, cur, Z8     \
+	VPADDD     Z8, Z4, Z4            \
+	VPMULLD    Z12, Z4, Z4           \
+	VPSUBD     Z10, Z4, Z4
+
+// Z16_LOAD loads the pair regions of the record at BX from SI (the row or
+// the copy of its end). Clobbers R8, R9.
+#define Z16_LOAD \
+	MOVL      0(BX), R8            \
+	MOVL      4(BX), R9            \
+	VMOVDQU64 (SI)(R8*1), Z0       \
+	VMOVDQU64 64(SI)(R8*1), Z1     \
+	VMOVDQU64 (SI)(R9*1), Z2       \
+	VMOVDQU64 64(SI)(R9*1), Z3
+
+// Z16_STORE(skip) stores frow (Z4) at DI and adds it to acc at DX unless
+// DX is nil, advancing both; skip is a fresh label.
+#define Z16_STORE(skip) \
+	VMOVDQU32 Z4, (DI)     \
+	ADDQ      $64, DI      \
+	TESTQ     DX, DX       \
+	JZ        skip         \
+	VPADDD    (DX), Z4, Z4 \
+	VMOVDQU32 Z4, (DX)     \
+	ADDQ      $64, DX      \
+skip:
+
+// func shrink4Z16VBMI(frow, acc *uint32, src, tail *byte, rec *byte, inside, n int, xSub, fx uint32, tab *z16Tables)
+//
+// DI frow, DX acc (nil: no accumulation), SI src then tail, BX records, CX
+// record pairs left (main loop), R11 destination pixels left, R12
+// z16Tables, AX (the odd record of the main loop, then scratch), R8-R10
+// scratch. Z0:Z1 and Z2:Z3 the pair regions, Z4-Z7 the permuted spans then
+// sums, Z8 scratch, Z9 B, Z10 na then fr, Z12 xSub, Z13 fx, Z14 rnd31 in
+// the 64-bit lanes, Z15/Z11 carries out (alternating), Z16 z16Na, Z18
+// z16Pack, Z19 z16High, Z20 zero; K1-K4 span masks, K5/K6 the B lanes of
+// pairs A/B, K7 store mask.
+TEXT ·shrink4Z16VBMI(SB), NOSPLIT, $0-72
+	MOVQ         frow+0(FP), DI
+	MOVQ         acc+8(FP), DX
+	MOVQ         src+16(FP), SI
+	MOVQ         rec+32(FP), BX
+	MOVQ         inside+40(FP), CX
+	MOVQ         n+48(FP), R11
+	MOVL         xSub+56(FP), AX
+	VPBROADCASTD AX, Z12
+	MOVL         fx+60(FP), AX
+	VPBROADCASTD AX, Z13
+	MOVQ         tab+64(FP), R12
+	MOVL         $0x80000000, AX
+	VPBROADCASTQ AX, Z14
+	VPXORQ       Z15, Z15, Z15
+	VPXORQ       Z20, Z20, Z20
+	VMOVDQU64    z16Na<>(SB), Z16
+	VMOVDQU64    z16Pack<>(SB), Z18
+	VMOVDQU64    z16High<>(SB), Z19
+	MOVQ         $0x11111111, AX
+	KMOVQ        AX, K5
+	SHLQ         $32, AX
+	KMOVQ        AX, K6
+	// Two records per iteration, the carries alternating between Z15
+	// and Z11, then the odd one.
+	MOVQ         CX, AX
+	ANDQ         $1, AX
+	SHRQ         $1, CX
+	JZ           z16odd
+
+z16loop:
+	Z16_LOAD
+	Z16_QUAD(Z15, Z11)
+	Z16_STORE(z16skip1)
+	ADDQ $32, BX
+	Z16_LOAD
+	Z16_QUAD(Z11, Z15)
+	Z16_STORE(z16skip2)
+	ADDQ $32, BX
+	SUBQ $8, R11
+	DECQ CX
+	JNZ  z16loop
+
+z16odd:
+	TESTQ     AX, AX
+	JZ        z16tail
+	Z16_LOAD
+	Z16_QUAD(Z15, Z11)
+	VMOVDQA64 Z11, Z15
+	Z16_STORE(z16skip3)
+	ADDQ      $32, BX
+	SUBQ      $4, R11
+
+z16tail:
+	// The records left: regions in the tail copy, stores masked at
+	// pixel n.
+	TESTQ R11, R11
+	JLE   z16done
+	MOVQ  tail+24(FP), SI
+
+z16tloop:
+	Z16_LOAD
+	Z16_QUAD(Z15, Z11)
+	VMOVDQA64   Z11, Z15
+	MOVQ        R11, R10
+	SHLQ        $2, R10
+	MOVL        $16, AX
+	CMPQ        R10, AX
+	CMOVQGT     AX, R10
+	MOVL        $0xffff, AX
+	BZHIL       R10, AX, AX
+	KMOVW       AX, K7
+	VMOVDQU32   Z4, K7, (DI)
+	ADDQ        $64, DI
+	TESTQ       DX, DX
+	JZ          z16tskip
+	VMOVDQU32.Z (DX), K7, Z8
+	VPADDD      Z8, Z4, Z4
+	VMOVDQU32   Z4, K7, (DX)
+	ADDQ        $64, DX
+
+z16tskip:
+	ADDQ $32, BX
+	SUBQ $4, R11
+	JG   z16tloop
+
+z16done:
+	VZEROUPPER
 	RET

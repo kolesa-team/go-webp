@@ -114,6 +114,13 @@ func (s *streaks) finalHuffmanCost() float64 {
 	return r
 }
 
+// popStats are the streak statistics of combinedPopulationCostGo, as the
+// kernels of dsp_amd64.go and dsp_arm64.go compute them.
+type popStats struct {
+	e bitEntropy
+	s streaks
+}
+
 // bitsEntropy returns the refined Shannon entropy of a population.
 func bitsEntropy(pop []uint32) float64 {
 	var e bitEntropy
@@ -133,8 +140,8 @@ func bitsEntropy(pop []uint32) float64 {
 
 // populationCostGo estimates the number of bits to code pop with a Huffman
 // code, including the cost of storing the code itself. It is the Go
-// reference of populationCost (dsp_amd64.go, dsp_generic.go), and
-// combinedPopulationCostGo with a zero second operand.
+// reference of populationCost (dsp_amd64.go, dsp_arm64.go, dsp_generic.go),
+// and combinedPopulationCostGo with a zero second operand.
 func populationCostGo(pop []uint32) float64 {
 	var e bitEntropy
 	var s streaks
@@ -178,7 +185,7 @@ func populationCostGo(pop []uint32) float64 {
 
 // combinedPopulationCostGo is populationCost(a+b) without materializing
 // a+b. It is the Go reference of combinedPopulationCost (dsp_amd64.go,
-// dsp_generic.go).
+// dsp_arm64.go, dsp_generic.go).
 func combinedPopulationCostGo(a, b []uint32) float64 {
 	var e bitEntropy
 	var s streaks
@@ -241,7 +248,7 @@ type accEntropy struct {
 }
 
 // initGo sets a to the entropy terms of h. It is the Go reference of init
-// (dsp_amd64.go, dsp_generic.go).
+// (dsp_amd64.go, dsp_arm64.go, dsp_generic.go).
 func (a *accEntropy) initGo(h *[256]int32) {
 	a.total = 0
 	a.sum = 0
@@ -255,7 +262,7 @@ func (a *accEntropy) initGo(h *[256]int32) {
 
 // combinedShannonEntropyGo returns the entropy of X plus the entropy of X+Y
 // (libwebp VP8LCombinedShannonEntropy), where Y is described by acc. It is
-// the Go reference of combinedShannonEntropy (dsp_amd64.go,
+// the Go reference of combinedShannonEntropy (dsp_amd64.go, dsp_arm64.go,
 // dsp_generic.go).
 func combinedShannonEntropyGo(x, y *[256]int32, acc *accEntropy) float64 {
 	r := -acc.total

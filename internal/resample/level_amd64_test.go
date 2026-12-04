@@ -29,40 +29,72 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
-// forEachLevel runs f as a subtest at every SIMD level this machine
-// supports (Go first), so that the selected kernels are compared with the
-// Go reference at each of them. Rescalers must be created inside f: they
-// keep the level they were initialized with.
+// forEachLevel runs f as a subtest at every kernel configuration of this
+// machine (see levels; Go first), so that the selected kernels are
+// compared with the Go reference at each of them. Rescalers must be
+// created inside f: they keep the level they were initialized with.
 func forEachLevel(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
-	saved := x86Level
-	defer func() { x86Level = saved }()
 	for _, l := range levels() {
-		x86Level = l
-		t.Run(l.String(), f)
+		restore := l.set()
+		t.Run(l.name, f)
+		restore()
 	}
 }
 
 // eachLevel is forEachLevel without subtests, for fuzz targets.
 func eachLevel(f func()) {
-	saved := x86Level
-	defer func() { x86Level = saved }()
 	for _, l := range levels() {
-		x86Level = l
-		f()
+		func() {
+			defer l.set()()
+			f()
+		}()
 	}
 }
 
-// levels returns the levels the tests run at: every level this machine
-// supports, or under the race detector only Go and the best one. The race
-// detector does not see the memory accesses of assembly, the wrappers are
-// the same Go code at every level, and the plain test run covers the
-// others (with all four levels the package's race run took twice as long
-// on an AVX-512 machine).
-func levels() []cpuinfo.Level {
-	ls := cpuinfo.Levels()
+// kernelLevel is one configuration of the kernels: an x86Level and, at
+// the AVX512 level, whether shrink4Z16VBMI may run.
+type kernelLevel struct {
+	name  string
+	level cpuinfo.Level
+	vbmi  bool
+}
+
+// set selects l and returns a function restoring the previous
+// configuration.
+func (l kernelLevel) set() (restore func()) {
+	level, vbmi := x86Level, x86VBMI
+	x86Level, x86VBMI = l.level, l.vbmi
+	return func() { x86Level, x86VBMI = level, vbmi }
+}
+
+// levels returns the configurations the tests run at: allLevels, or
+// under the race detector only Go and the best one (the last, which runs
+// shrink4Z16VBMI on a machine with VBMI). The race detector does
+// not see the memory accesses of assembly, the wrappers are the same Go
+// code at every level, and the plain test run covers the others (with all
+// four levels the package's race run took twice as long on an AVX-512
+// machine).
+func levels() []kernelLevel {
+	ls := allLevels()
 	if raceEnabled && len(ls) > 2 {
-		ls = []cpuinfo.Level{ls[0], ls[len(ls)-1]}
+		ls = []kernelLevel{ls[0], ls[len(ls)-1]}
+	}
+	return ls
+}
+
+// allLevels returns every kernel configuration of this machine, Go first
+// and the machine's best last: every level it supports and, when it has
+// VBMI, the AVX-512 one first without VBMI (the AVX2 kernels at that
+// level) and then with it.
+func allLevels() []kernelLevel {
+	var ls []kernelLevel
+	for _, l := range cpuinfo.Levels() {
+		vbmi := l == cpuinfo.AVX512 && cpuinfo.X86.HasAVX512VBMI
+		if vbmi {
+			ls = append(ls, kernelLevel{"avx512-novbmi", l, false})
+		}
+		ls = append(ls, kernelLevel{l.String(), l, vbmi})
 	}
 	return ls
 }

@@ -21,7 +21,10 @@
 
 package decoder
 
-import "image"
+import (
+	"image"
+	"unsafe"
+)
 
 // DecodeInto decodes the picture like Decode, but into dst, so that a caller
 // decoding many pictures can reuse one output buffer instead of allocating
@@ -31,7 +34,10 @@ import "image"
 // dst is treated as raw memory: its previous Rect and Stride are ignored.
 // For an output of w x h pixels (after cropping and scaling), when
 // cap(dst.Pix) >= 4*w*h the pixels are written to dst.Pix[:4*w*h] without
-// allocating or clearing anything; otherwise a new buffer is allocated. On
+// allocating or clearing anything; otherwise a new buffer is allocated.
+// When dst.Pix (up to its capacity) shares memory with the data of
+// NewDecoderBytes, only its bytes before data count, so that data is never
+// written to. On
 // success dst.Pix is set to that w x h image (keeping the capacity of a
 // reused buffer), dst.Stride to 4*w and dst.Rect to (0, 0)-(w, h); crop,
 // scale and flip options apply as for Decode. Do not pass a SubImage: its
@@ -50,13 +56,47 @@ func (d *Decoder) DecodeInto(dst *image.NRGBA) (*image.NRGBA, error) {
 }
 
 func (d *Decoder) decodeInto(c call) (*image.NRGBA, error) {
+	dst := c.dst
+	if dst != nil {
+		if n := spare(dst.Pix, d.data); n < cap(dst.Pix) {
+			// The decode reads data while it writes the pixels, and must
+			// not overwrite the input of NewDecoderBytes: lend it only the
+			// bytes of dst before data (a new buffer is allocated if they
+			// are too few).
+			c.dst = &image.NRGBA{Pix: dst.Pix[:0:n]}
+		}
+	}
 	img, err := d.decode(c)
 	if err != nil {
 		return nil, &statusError{prefix: "cannot decode picture", err: err}
 	}
-	if c.dst == nil {
+	if dst == nil {
 		return img, nil
 	}
-	c.dst.Pix, c.dst.Stride, c.dst.Rect = img.Pix, img.Stride, img.Rect
-	return c.dst, nil
+	if c.dst != dst && cap(c.dst.Pix) >= len(img.Pix) {
+		// Written in place: keep the whole capacity of dst.Pix.
+		img.Pix = dst.Pix[:len(img.Pix)]
+	}
+	dst.Pix, dst.Stride, dst.Rect = img.Pix, img.Stride, img.Rect
+	return dst, nil
+}
+
+// spare returns how many bytes at the start of p, up to its capacity, can
+// be written without writing to data: cap(p) if they do not share memory.
+// Only NewDecoderBytes gives a Decoder memory that a caller can also pass
+// to DecodeInto; NewDecoder decodes its own copy of the input.
+func spare(p, data []byte) int {
+	p = p[:cap(p)]
+	if len(p) == 0 || len(data) == 0 {
+		return len(p)
+	}
+	p0, p1 := uintptr(unsafe.Pointer(&p[0])), uintptr(unsafe.Pointer(&p[len(p)-1]))
+	d0, d1 := uintptr(unsafe.Pointer(&data[0])), uintptr(unsafe.Pointer(&data[len(data)-1]))
+	switch {
+	case d1 < p0 || p1 < d0: // no overlap
+		return len(p)
+	case p0 < d0: // data starts inside p
+		return int(d0 - p0)
+	}
+	return 0
 }

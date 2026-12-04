@@ -262,28 +262,47 @@ func TestDecodeIntoErrors(t *testing.T) {
 	}
 }
 
+// BenchmarkDecodeInto decodes into one reused image, with NewDecoder,
+// which copies the input, and (bytes, bytes-threads) with NewDecoderBytes,
+// which does not. It measures the steady state of a reused buffer: the
+// first decode, which allocates dst (2.4 MB for m4_q75, 24 MB for the
+// logos), is left out, as it would otherwise add its size divided by b.N
+// to every B/op.
 func BenchmarkDecodeInto(b *testing.B) {
 	for _, file := range []string{"m4_q75.webp", "webp-logo-lossy.webp", "webp-logo-lossless.webp"} {
 		data := readFile(b, file)
 		for _, o := range []struct {
-			name string
-			opts *Options
+			name  string
+			opts  *Options
+			bytes bool
 		}{
-			{"default", nil},
-			{"threads", &Options{UseThreads: true}},
-			{"scale", &Options{Scale: image.Rectangle{Max: image.Pt(320, 240)}}},
+			{"default", nil, false},
+			{"bytes", nil, true},
+			{"threads", &Options{UseThreads: true}, false},
+			{"bytes-threads", &Options{UseThreads: true}, true},
+			{"scale", &Options{Scale: image.Rectangle{Max: image.Pt(320, 240)}}, false},
 		} {
 			b.Run(file+"/"+o.name, func(b *testing.B) {
-				b.ReportAllocs()
 				var dst image.NRGBA
-				for i := 0; i < b.N; i++ {
-					d, err := NewDecoder(bytes.NewReader(data), o.opts)
+				decodeInto := func() {
+					var d *Decoder
+					var err error
+					if o.bytes {
+						d, err = NewDecoderBytes(data, o.opts)
+					} else {
+						d, err = NewDecoder(bytes.NewReader(data), o.opts)
+					}
 					if err != nil {
 						b.Fatal(err)
 					}
 					if _, err := d.DecodeInto(&dst); err != nil {
 						b.Fatal(err)
 					}
+				}
+				decodeInto()
+				b.ReportAllocs()
+				for b.Loop() {
+					decodeInto()
 				}
 			})
 		}

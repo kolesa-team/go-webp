@@ -42,6 +42,9 @@ func kernelLevels() []cpuinfo.Level {
 	return ls
 }
 
+// levelName is the name of level l in the tests.
+func levelName(l cpuinfo.Level) string { return l.String() }
+
 // setLevel selects the kernels of level l and returns a function restoring
 // the previous selection.
 func setLevel(l cpuinfo.Level) (restore func()) {

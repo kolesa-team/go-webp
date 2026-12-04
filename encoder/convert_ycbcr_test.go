@@ -29,7 +29,7 @@ import (
 	"testing"
 )
 
-// The tests below check convertYCbCr against what the snapshot of an
+// The tests below check yccRows against what the snapshot of an
 // *image.YCbCr or *image.NYCbCrA has been since v2.0.0: color.YCbCrToRGB of
 // the samples the image package finds for each pixel (YCbCrAt,
 // NYCbCrAAt), with alpha 0xff or the pixel's alpha sample, which for an
@@ -307,7 +307,7 @@ func checkConvertYCbCr(t *testing.T, ratio image.YCbCrSubsampleRatio, r image.Re
 		// image.NewYCbCr rounds the chroma size toward zero too, which is
 		// one sample short when the bounds end at x or y in (-4, 0]:
 		// YCbCrAt panics, and so does convertNRGBA, before and after
-		// convertYCbCr.
+		// yccRows.
 		return
 	}
 	for _, p := range [][]byte{ycc.Y, ycc.Cb, ycc.Cr, nycca.Y, nycca.Cb, nycca.Cr, nycca.A} {

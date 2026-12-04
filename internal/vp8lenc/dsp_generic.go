@@ -19,13 +19,13 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//go:build !amd64 || purego
+//go:build (!amd64 && !arm64) || purego
 
 package vp8lenc
 
 // Portable bindings of the kernel entry points: the Go reference
-// implementations. (The NEON versions of these kernels gave no gain on
-// arm64, so only amd64 has assembly; see dsp_amd64.go.)
+// implementations (amd64 and arm64 have assembly kernels, see dsp_amd64.go
+// and dsp_arm64.go).
 
 func predictRow(mode int, cur, up []uint32, x0, x1 int, out []uint32) {
 	predictRowGo(mode, cur, up, x0, x1, out)

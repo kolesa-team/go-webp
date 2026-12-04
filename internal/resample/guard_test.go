@@ -94,6 +94,51 @@ func TestKernelsGuarded(t *testing.T) {
 	})
 }
 
+// TestKernelsGuardedTails runs the 4- and 1-channel shrinks of every
+// destination width up to 40 pixels at every span length from 1 to 17.5
+// pixels in steps of half a pixel, with the source row and the work
+// buffer next to inaccessible pages: every length of the kernels' last
+// (partial) record or pair, for every way their last spans end at the end
+// of the row.
+func TestKernelsGuardedTails(t *testing.T) {
+	forEachLevel(t, func(t *testing.T) {
+		rnd := rand.New(rand.NewSource(19))
+		for dw := 1; dw <= 40; dw++ {
+			for k2 := 2; k2 <= 35; k2++ {
+				sw := (dw*k2 + 1) / 2
+				for _, ch := range []int{1, 4} {
+					atStart := (dw+k2+ch)%3 == 0
+					src, freeSrc := guardedBytes(t, sw*ch, atStart)
+					work, freeWork := guardedWords(t, BufferSize(dw, ch), atStart)
+					checkImport(t, rnd, sw, dw, ch, src, work)
+					freeSrc()
+					freeWork()
+				}
+			}
+		}
+	})
+}
+
+// FuzzKernelsGuarded is FuzzImportKernels with the source row and the work
+// buffer next to inaccessible pages (after their end, or before their
+// start when atStart is set).
+func FuzzKernelsGuarded(f *testing.F) {
+	f.Add(uint16(3000), uint16(320), uint8(4), int64(1), false)
+	f.Add(uint16(675), uint16(320), uint8(1), int64(2), true)
+	f.Add(uint16(37), uint16(5), uint8(4), int64(3), false)
+	f.Add(uint16(16383), uint16(16000), uint8(4), int64(4), true)
+	f.Fuzz(func(t *testing.T, sw, dw uint16, ch uint8, seed int64, atStart bool) {
+		w, ow, c := int(sw)+1, int(dw)+1, int(ch%4)+1
+		eachLevel(func() {
+			src, freeSrc := guardedBytes(t, w*c, atStart)
+			defer freeSrc()
+			work, freeWork := guardedWords(t, BufferSize(ow, c), atStart)
+			defer freeWork()
+			checkImport(t, rand.New(rand.NewSource(seed)), w, ow, c, src, work)
+		})
+	})
+}
+
 // TestExportRowKernelsGuarded runs the export kernels on rows (bytes and
 // words) next to inaccessible pages.
 func TestExportRowKernelsGuarded(t *testing.T) {

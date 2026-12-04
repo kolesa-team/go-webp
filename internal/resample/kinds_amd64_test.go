@@ -31,25 +31,33 @@ import (
 )
 
 // TestKernelCoverage checks that the geometries of TestImportKernels and
-// FuzzImportKernels reach every assembly kernel.
+// FuzzImportKernels reach every assembly kernel, at the levels that have
+// it (all of them, even under the race detector: no kernel runs here).
 func TestKernelCoverage(t *testing.T) {
 	if cpuinfo.Max < cpuinfo.SSE41 {
 		t.Skip("no SSE4.1")
 	}
-	rnd := rand.New(rand.NewSource(11))
 	hits := map[uint8]int{}
-	for i := 0; i < 20000; i++ {
-		ch := []int{1, 4}[i%2]
-		sw, dw := kernelWidths(rnd, i%5 == 0)
-		rs, err := New(sw, 2, dw, 1, ch)
-		if err != nil {
-			t.Fatal(err)
+	for _, l := range allLevels() {
+		restore := l.set()
+		rnd := rand.New(rand.NewSource(11))
+		for i := 0; i < 20000; i++ {
+			ch := []int{1, 4}[i%2]
+			sw, dw := kernelWidths(rnd, i%5 == 0)
+			rs, err := New(sw, 2, dw, 1, ch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits[rs.arch.kind]++
 		}
-		hits[rs.arch.kind]++
+		restore()
 	}
-	for k := uint8(kindGo); k <= kindExpand4; k++ {
+	for k := uint8(kindGo); k <= kindShrink4Z16; k++ {
 		if (k == kindShrink4W8 || k == kindShrink4W16) && cpuinfo.Max < cpuinfo.AVX2 {
 			continue // AVX2 kernels
+		}
+		if k == kindShrink4Z16 && !cpuinfo.X86.HasAVX512VBMI {
+			continue // AVX-512 VBMI kernel
 		}
 		if hits[k] < 100 {
 			t.Errorf("kernel %d: %d hits", k, hits[k])
@@ -61,9 +69,14 @@ func TestKernelCoverage(t *testing.T) {
 // usual geometries get, so that the differential tests exercise them.
 func TestKernelSelection(t *testing.T) {
 	forEachLevel(t, func(t *testing.T) {
-		w8, w16 := uint8(kindShrink4), uint8(kindShrink4)
+		w8, w16, narrow, tiny := uint8(kindShrink4), uint8(kindShrink4), uint8(kindShrink4), uint8(kindGo)
 		if x86Level >= cpuinfo.AVX2 {
 			w8, w16 = kindShrink4W8, kindShrink4W16
+		}
+		if x86Level >= cpuinfo.AVX512 && x86VBMI {
+			// Spans of up to 16 pixels, any row width (the end of the
+			// row is read from a copy).
+			w8, w16, narrow, tiny = kindShrink4Z16, kindShrink4Z16, kindShrink4Z16, kindShrink4Z16
 		}
 		for _, c := range []struct {
 			sw, dw, ch int
@@ -76,9 +89,9 @@ func TestKernelSelection(t *testing.T) {
 			{5120, 320, 4, w16},
 			{5121, 320, 4, kindShrink4},
 			{3000, 6, 4, kindShrink4},
-			{3000, 5, 4, kindGo},   // spans of more than maxShrink4Span pixels
-			{6, 3, 4, kindShrink4}, // too narrow for one 32-byte window
-			{3, 1, 4, kindGo},      // narrower than one 16-byte load
+			{3000, 5, 4, kindGo}, // spans of more than maxShrink4Span pixels
+			{6, 3, 4, narrow},    // too narrow for one 32-byte window
+			{3, 1, 4, tiny},      // narrower than one 16-byte load
 			{675, 320, 1, kindShrink1P},
 			{338, 320, 1, kindShrink1P},
 			{1500, 320, 1, kindShrink1P},
