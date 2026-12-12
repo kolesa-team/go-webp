@@ -105,33 +105,12 @@ func CropFromV1(r image.Rectangle) image.Rectangle {
 // NeedRows reports the crop bottom. Scaling keeps only O(width) state besides
 // the output image.
 func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
-	if p.SrcW <= 0 || p.SrcH <= 0 {
-		return nil, nil, status.InvalidParam("invalid source dimensions")
-	}
-	crop := image.Rect(0, 0, p.SrcW, p.SrcH)
-	if !p.Crop.Empty() {
-		x, y, w, h := p.Crop.Min.X, p.Crop.Min.Y, p.Crop.Dx(), p.Crop.Dy()
-		if x < 0 || y < 0 || x >= p.SrcW || w > p.SrcW-x || y >= p.SrcH || h > p.SrcH-y {
-			return nil, nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
-		crop = p.Crop
+	crop, w, h, err := p.Output()
+	if err != nil {
+		return nil, nil, err
 	}
 	cw, ch := crop.Dx(), crop.Dy()
-
-	if p.ScaleW < 0 || p.ScaleH < 0 {
-		return nil, nil, status.InvalidParam("negative scaled dimensions")
-	}
 	if p.ScaleW > 0 || p.ScaleH > 0 {
-		w, h, ok := resample.ScaledDimensions(cw, ch, p.ScaleW, p.ScaleH)
-		if !ok {
-			return nil, nil, status.InvalidParam("invalid scaled dimensions")
-		}
-		if err := checkImageSize(w, h); err != nil {
-			return nil, nil, err
-		}
-		if err := checkRescalerSize(w); err != nil {
-			return nil, nil, err
-		}
 		s := &scaleSink{
 			base:    newBase(p.SrcW, crop, w, h),
 			flip:    p.Flip,
@@ -144,10 +123,6 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 			return nil, nil, status.InvalidParam("invalid scaled dimensions")
 		}
 		return s, s.image, nil
-	}
-
-	if err := checkImageSize(cw, ch); err != nil {
-		return nil, nil, err
 	}
 	if !p.Flip && cw == p.SrcW && ch == p.SrcH {
 		d := &lazyDirect{w: cw, h: ch, reuse: p.Dst}
@@ -345,10 +320,15 @@ func (s *cropSink) Commit(y, n int) error {
 	}
 	if !s.done && y+n >= s.bottom {
 		s.done = true
-		s.release()
 		if s.flip && s.fullWidth {
 			flipRows(s.out())
 		}
+	}
+	if s.done {
+		// Also after rows past the bottom, which a lossy decoder may
+		// deliver (it stops at a macroblock row): they took a scratch
+		// buffer again.
+		s.release()
 	}
 	return nil
 }
@@ -401,7 +381,12 @@ func (s *scaleSink) Buffer(y, n int) []byte { return s.scratchRows(n) }
 
 // Commit implements Sink.
 func (s *scaleSink) Commit(y, n int) error {
-	if s.scratch == nil || s.done {
+	if s.done {
+		// Rows past the bottom (see cropSink.Commit).
+		s.release()
+		return nil
+	}
+	if s.scratch == nil {
 		return nil
 	}
 	src := *s.scratch
