@@ -173,7 +173,9 @@ func (d *Demuxed) HasAnimation() bool { return d.Flags&animationFlag != 0 }
 // lim, if not nil, bounds the work and memory: see DemuxLimits. The frames
 // are walked twice: once to check them and the limits while only counting
 // them, and once, after that, to fill a table of exactly that many
-// frames, the only allocation that grows with the input.
+// frames, the only allocation that grows with the input. If data changes
+// between the walks (the caller must not let it), Demux fails rather than
+// return a table, a canvas or flags that the first walk did not check.
 //
 // Errors are *status.Error, except those of lim's hooks: GetFeatures'
 // errors as they are; NOT_ENOUGH_DATA for an input shorter than its RIFF
@@ -187,8 +189,10 @@ func Demux(data []byte, lim *DemuxLimits) (Demuxed, error) {
 	if err := again.run(data, lim); err != nil {
 		return Demuxed{}, err
 	}
-	if len(again.table) != d.frames {
-		// Only if data changed between the two walks.
+	// The limits were checked on the first walk's canvas and count, so the
+	// result must have them. The walks differ only if data changed between
+	// them.
+	if len(again.table) != d.frames || again.canvasW != d.canvasW || again.canvasH != d.canvasH || again.flags != d.flags {
 		return Demuxed{}, errInputChanged()
 	}
 	r := again.result()
@@ -233,8 +237,9 @@ type demuxer struct {
 
 	first Frame
 	// fill marks the second walk of Demux, which appends every frame to
-	// table. The first walk has checked the limits on the same input, so
-	// this one only calls Interrupt.
+	// table. It checks no limit and only calls Interrupt: the first walk
+	// has checked them, and Demux fails unless this walk finds the same
+	// canvas, flags and frame count.
 	fill  bool
 	table []Frame
 }

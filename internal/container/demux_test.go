@@ -1100,35 +1100,63 @@ func TestDemuxInterrupt(t *testing.T) {
 }
 
 // TestDemuxChangedInput checks that Demux fails, rather than returns a
-// table that its first walk did not count or grows it, if the input
-// changes between its two walks (which the callers' contracts forbid).
+// result that its first walk did not check, if the input changes between
+// its two walks (which the callers' contracts forbid): a table that the
+// first walk did not count or that grows past it, or a canvas or flags
+// that the limits did not see.
 func TestDemuxChangedInput(t *testing.T) {
 	frame := len(dmxF(0, 0))
-	for _, delta := range []int{-frame, frame} {
-		data := animOfN(2048)
-		if delta > 0 {
-			// One more frame past the RIFF end, for the change to bring in.
-			data = append(data, dmxF(0, 0)...)
+	moveRIFFEnd := func(delta int) func([]byte) {
+		return func(data []byte) {
+			binary.LittleEndian.PutUint32(data[4:], uint32(int(binary.LittleEndian.Uint32(data[4:]))+delta))
 		}
-		calls := 0
-		lim := &DemuxLimits{Interrupt: func() error {
-			if calls++; calls == 2 {
-				// Between the walks (Interrupt runs after the frame
-				// 1024 of each walk): move the RIFF end by a frame.
-				binary.LittleEndian.PutUint32(data[4:], uint32(int(binary.LittleEndian.Uint32(data[4:]))+delta))
-			}
-			return nil
-		}}
+	}
+	vp8xTo := func(flags byte, w, h int) func([]byte) {
+		return func(data []byte) { copy(data[riffHeaderSize:], vp8xOf(flags, w, h)) }
+	}
+	for _, tt := range []struct {
+		name   string
+		extra  []byte // past the RIFF end, for the change to bring in
+		change func(data []byte)
+	}{
+		{"one frame fewer", nil, moveRIFFEnd(-frame)},
+		{"one frame more", dmxF(0, 0), moveRIFFEnd(frame)},
+		// 2048 frames on 65536×65535 break both MaxPixels and
+		// MaxTotalPixels, which the first walk checked on 1×1.
+		{"larger canvas", nil, vp8xTo(animationFlag, 65536, 65535)},
+		{"wider canvas", nil, vp8xTo(animationFlag, 2, 1)},
+		{"taller canvas", nil, vp8xTo(animationFlag, 1, 2)},
+		{"other flags", nil, vp8xTo(animationFlag|iccpFlag, 1, 1)},
+	} {
+		data := append(animOfN(2048), tt.extra...)
+		calls, exceeded := 0, 0
+		lim := &DemuxLimits{
+			MaxPixels:      1 << 28,
+			MaxTotalPixels: 1 << 30,
+			Exceeded:       func(Limit, int64, int64) error { exceeded++; return errSentinel },
+			Interrupt: func() error {
+				if calls++; calls == 2 {
+					// Between the walks: Interrupt runs after the
+					// ANMF chunk 1024 of each walk.
+					tt.change(data)
+				}
+				return nil
+			},
+		}
 		var ms0, ms1 runtime.MemStats
 		runtime.ReadMemStats(&ms0)
 		d, err := Demux(data, lim)
 		runtime.ReadMemStats(&ms1)
-		if err == nil || code(err) != utils.Vp8StatusBitstreamError || !strings.Contains(err.Error(), "input changed") || d.Frames != nil {
-			t.Errorf("RIFF end moved by %d between the walks: %v", delta, err)
+		if code(err) != utils.Vp8StatusBitstreamError || !strings.Contains(err.Error(), "input changed") || d.Frames != nil || exceeded != 0 {
+			t.Errorf("%s between the walks: %v (%d frames, canvas %dx%d)", tt.name, err, len(d.Frames), d.CanvasWidth, d.CanvasHeight)
 		}
 		// The table does not grow past the frames of the first walk.
 		if table := uint64(2048 * unsafe.Sizeof(Frame{})); !raceEnabled && ms1.TotalAlloc-ms0.TotalAlloc > table+16<<10 {
-			t.Errorf("RIFF end moved by %d between the walks: %d bytes allocated, want about %d", delta, ms1.TotalAlloc-ms0.TotalAlloc, table)
+			t.Errorf("%s between the walks: %d bytes allocated, want about %d", tt.name, ms1.TotalAlloc-ms0.TotalAlloc, table)
+		}
+		// The changed input itself is valid.
+		if _, err := Demux(data, nil); err != nil {
+			t.Errorf("%s: the changed input fails: %v", tt.name, err)
 		}
 	}
 }
