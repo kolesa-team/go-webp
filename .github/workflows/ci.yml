@@ -280,7 +280,19 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/libwebp.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/libwebp.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
+          echo "LIBWEBP_DIR=$RUNNER_TEMP/$LIBWEBP" >> "$GITHUB_ENV"
       - run: dwebp -version && cwebp -version
+      # The oracle of the animated fixtures (decoder/testdata/anim):
+      # libwebp's WebPAnimDecoder, dumped by anim_raw, built against the
+      # tarball's static libraries. With ANIM_RAW set,
+      # TestInteropAnimManifest fails rather than skips without it.
+      - name: Build anim_raw
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" decoder/testdata/anim/anim_raw.c \
+            "$LIBWEBP_DIR/lib/libwebpdemux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
+          "$RUNNER_TEMP/anim_raw" -version
+          echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
       # Same scope as "make interop": the internal packages have interop
       # tests too.
       - run: go test -tags interop -run Interop ./...
@@ -311,7 +323,19 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/libwebp.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/libwebp.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
+          echo "LIBWEBP_DIR=$RUNNER_TEMP/$LIBWEBP" >> "$GITHUB_ENV"
       - run: dwebp -version && cwebp -version
+      # The oracle of the animated fixtures (decoder/testdata/anim):
+      # libwebp's WebPAnimDecoder, dumped by anim_raw, built against the
+      # tarball's static libraries. With ANIM_RAW set,
+      # TestInteropAnimManifest fails rather than skips without it.
+      - name: Build anim_raw
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" decoder/testdata/anim/anim_raw.c \
+            "$LIBWEBP_DIR/lib/libwebpdemux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
+          "$RUNNER_TEMP/anim_raw" -version
+          echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
       - run: go test -tags interop -run Interop ./...
       # And the pure Go code, which the other tests compare each kernel
       # with.

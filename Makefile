@@ -27,7 +27,9 @@ bench:
 bench-compare:
 	./benchmarks/run.sh
 
-# Conformance tests against libwebp's cwebp/dwebp (must be in PATH).
+# Conformance tests against libwebp's cwebp/dwebp (must be in PATH) and,
+# for the animated fixtures, anim_raw (ANIM_RAW or PATH; see
+# decoder/testdata/anim/gen.sh).
 interop:
 	$(GO) test -tags interop -run Interop ./...
 
