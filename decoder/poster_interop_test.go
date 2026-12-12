@@ -43,13 +43,7 @@ import (
 // checks the codes posterVariants expects. Unlike the tests of the
 // fixtures it tests the Go code, so it runs with -tags purego too.
 func TestInteropPosterVariants(t *testing.T) {
-	bin, required, err := findAnimRaw(os.Getenv, exec.LookPath)
-	if err != nil {
-		if required {
-			t.Fatalf("%v; ANIM_RAW or CI is set, so anim_raw must be there", err)
-		}
-		t.Skipf("%v; build it as testdata/anim/gen.sh says", err)
-	}
+	bin := animRawBinary(t)
 	files := map[string][]byte{}
 	for name, data := range posterSynthetic(t) {
 		files[name] = data
@@ -79,6 +73,20 @@ func TestInteropPosterVariants(t *testing.T) {
 	if refused < 6 {
 		t.Errorf("%d refused files, want the 6 of posterVariants", refused)
 	}
+}
+
+// animRawBinary returns the anim_raw to run (see findAnimRaw). Without
+// one the test fails when ANIM_RAW or CI is set, and is skipped otherwise.
+func animRawBinary(t *testing.T) string {
+	t.Helper()
+	bin, required, err := findAnimRaw(os.Getenv, exec.LookPath)
+	if err != nil {
+		if required {
+			t.Fatalf("%v; ANIM_RAW or CI is set, so anim_raw must be there", err)
+		}
+		t.Skipf("%v; build it as testdata/anim/gen.sh says", err)
+	}
+	return bin
 }
 
 // animRawPoster runs anim_raw on data and returns frame_0000 (RGBA, the
