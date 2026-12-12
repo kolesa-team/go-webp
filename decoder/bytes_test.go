@@ -477,11 +477,12 @@ func TestNewDecoderBytesAllocs(t *testing.T) {
 	// NewDecoderBytes allocates nothing, and the demuxer O(1), so a
 	// DecodeInto into a warm image costs what that of a still picture
 	// does, on the fast path (frame 1 on the whole canvas) and through a
-	// canvas, and with Scale its rescaler (about 2 KiB): an absolute
-	// bound, the files being small.
+	// canvas, with Scale its rescaler (about 2 KiB), and with Flip one
+	// row (Scale and Flip feed the canvas row by row, without one): an
+	// absolute bound, the files being small.
 	for _, name := range []string{"mux_wide_lossy_full.webp", "seq_lossless_exact.webp", "mux_wide_lossy.webp", "gif_lossy.webp"} {
 		data := readPath(t, filepath.Join(animDir, name))
-		for _, o := range []*Options{nil, {Scale: image.Rect(0, 0, 80, 48)}, {Crop: cropOpt(3, 3, 40, 30)}} {
+		for _, o := range []*Options{nil, {Scale: image.Rect(0, 0, 80, 48)}, {Crop: cropOpt(3, 3, 40, 30)}, {Flip: true}} {
 			newBytes := func() {
 				if _, err := NewDecoderBytes(data, o); err != nil {
 					t.Fatal(err)
