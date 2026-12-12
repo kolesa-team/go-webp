@@ -256,6 +256,7 @@ func TestContractK10Limits(t *testing.T) {
 					if code, _ := StatusCode(refErr); refused != (code == utils.Vp8StatusUnsupportedFeature) && in.name != "animated" {
 						t.Errorf("%s: %s", msg, ref)
 					}
+					passes := passes // image.Decode replaces them for itself only
 					if e.defaults {
 						// image.Decode: the defaults, no options.
 						if opts != (decoder.Options{}) {
