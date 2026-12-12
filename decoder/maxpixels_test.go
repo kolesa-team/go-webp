@@ -32,6 +32,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -101,6 +103,30 @@ func animBomb(w, h int) []byte {
 	anmf := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0}
 	anmf = append(anmf, riffChunk("VP8L", vp8lClear(1, 1))...)
 	return riffFile(vp8xChunk(0x02|0x10, w, h), anim, riffChunk("ANMF", anmf))
+}
+
+// animParseRefused returns animations of a w x h canvas (w x h other than
+// 1x1) that GetFeatures accepts, as it stops after VP8X, and that
+// container.Parse, walking the rest of the file, refuses with
+// VP8_STATUS_BITSTREAM_ERROR. libwebp's demux accepts the first one: it
+// drops the bytes after the RIFF chunk.
+func animParseRefused(w, h int) []struct {
+	name string
+	data []byte
+} {
+	bomb := animBomb(w, h)
+	trailing := append(bytes.Clone(bomb), make([]byte, 8)...)
+	anmfOver := bytes.Clone(bomb)
+	binary.LittleEndian.PutUint32(anmfOver[bytes.Index(anmfOver, []byte("ANMF"))+4:], 0x1000)
+	topLevel := riffFile(vp8xChunk(0x02|0x10, w, h), riffChunk("ANIM", make([]byte, 6)), riffChunk("VP8L", vp8lClear(1, 1)))
+	return []struct {
+		name string
+		data []byte
+	}{
+		{"bytes after the RIFF chunk", trailing},
+		{"ANMF larger than the RIFF chunk", anmfOver},
+		{"VP8L frame of 1x1 out of ANMF", topLevel},
+	}
 }
 
 // limitCalls are the methods of Decoder that decode pixels. yuv marks the
@@ -297,10 +323,12 @@ func TestMaxPixelsDefault(t *testing.T) {
 }
 
 // TestMaxPixelsOrder checks where MaxPixels comes among the refusals of a
-// decode: after the errors of the headers (container.Parse: a truncated
-// still picture keeps VP8_STATUS_NOT_ENOUGH_DATA, the one exception to
-// "DecodeConfig's size above MaxPixels gives a *LimitError"), before the
-// options checked later (Crop, Scale) and before the bitstream errors.
+// decode: for a still picture, after the errors of the headers
+// (container.Parse: a truncated still picture keeps
+// VP8_STATUS_NOT_ENOUGH_DATA, the one exception to "DecodeConfig's size
+// above MaxPixels gives a *LimitError"); for an animation, right after
+// VP8X, before container.Parse; then before the options checked later
+// (Crop, Scale) and before the bitstream errors.
 func TestMaxPixelsOrder(t *testing.T) {
 	lossy := readFile(t, "m4_q75.webp")
 	lossless := readFile(t, "webp-logo-lossless.webp")
@@ -361,6 +389,60 @@ func TestMaxPixelsOrder(t *testing.T) {
 			}
 		}
 	}
+	// An animation: the canvas, right after VP8X, before container.Parse
+	// walks the rest of the file (which may refuse it). An animation
+	// without frames is no exception either: the truncated file of K4 is
+	// a still picture. At or under the bound, the result is that of
+	// NoLimit (but for the 65536x65535 canvas, which would take 16 GiB
+	// once animations decode).
+	for _, size := range []image.Point{{65536, 65535}, {3, 2}} {
+		files := animParseRefused(size.X, size.Y)
+		files = append(files, struct {
+			name string
+			data []byte
+		}{"no frame", riffFile(vp8xChunk(0x02|0x10, size.X, size.Y))})
+		area := int64(size.X) * int64(size.Y)
+		for _, f := range files {
+			if _, err := container.Parse(f.data); f.name != "no frame" && status.CodeOf(err) != utils.Vp8StatusBitstreamError {
+				t.Fatalf("%s %v: container.Parse %v, want VP8_STATUS_BITSTREAM_ERROR", f.name, size, err)
+			}
+			for _, ctor := range limitCtors {
+				msg := f.name + " " + size.String() + " " + ctor.name
+				ref := map[string]string{}
+				for _, l := range []Limits{{MaxPixels: NoLimit}, {MaxPixels: area}, {}, {MaxPixels: 4096 * 4096}, {MaxPixels: area - 1}} {
+					max := l.Effective().MaxPixels
+					if area > 1<<28 && max >= area {
+						continue
+					}
+					d, err := ctor.new(f.data, &Options{Limits: l})
+					if err != nil {
+						t.Fatalf("%s: %v", msg, err)
+					}
+					if ft := d.GetFeatures(); ft.Width != size.X || ft.Height != size.Y || !ft.HasAnimation {
+						t.Fatalf("%s: GetFeatures %+v", msg, ft)
+					}
+					for _, call := range limitCalls {
+						if call.yuv {
+							continue
+						}
+						_, err := call.call(d)
+						if area > max {
+							if le := limitErr(t, err); *le != (LimitError{LimitPixels, area, max}) {
+								t.Errorf("%s %+v %s: %+v", msg, l, call.name, *le)
+							}
+							continue
+						}
+						if l.MaxPixels == NoLimit {
+							ref[call.name] = errText(err)
+						} else if errText(err) != ref[call.name] {
+							t.Errorf("%s %+v %s: %v, want %q as with NoLimit", msg, l, call.name, err, ref[call.name])
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// A VP8X canvas of 65536x65535 over a 1x1 frame fails in NewDecoder
 	// already, whatever the limits.
 	over := riffFile(vp8xChunk(0, 65536, 65535), riffChunk("VP8L", vp8lSolid(1, 1)))

@@ -357,11 +357,22 @@ func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 	if err := canceled(c.ctx); err != nil {
 		return nil, err
 	}
+	if d.features.HasAnimation {
+		// The canvas of an animation, right after VP8X: container.Parse
+		// walks the rest of the file and refuses some that libwebp's
+		// demux accepts (bytes after the RIFF chunk), and the limit comes
+		// first.
+		if err := d.checkPixels(d.features.Width, d.features.Height); err != nil {
+			return nil, err
+		}
+	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
 		return nil, err
 	}
-	// The frame, or the canvas of an animation: before any pixel memory.
+	// The frame of a still picture, once container.Parse has validated
+	// its headers (the canvas of an animation passed above): before any
+	// pixel memory.
 	if err := d.checkPixels(parsed.Width, parsed.Height); err != nil {
 		return nil, err
 	}

@@ -32,6 +32,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // FuzzDecode feeds arbitrary files and options through the public decoder:
@@ -46,6 +48,11 @@ func FuzzDecode(f *testing.F) {
 		}
 		f.Add(data, uint8(0), uint16(0), uint16(0))
 		f.Add(data, uint8(0xff), uint16(0x1234), uint16(0x0505))
+	}
+	// Animations that container.Parse refuses after VP8X: the canvas
+	// limit must come first.
+	for _, a := range animParseRefused(3, 2) {
+		f.Add(a.data, uint8(0), uint16(0), uint16(0))
 	}
 	f.Fuzz(func(t *testing.T, data []byte, flags uint8, crop, scale uint16) {
 		o := &Options{
@@ -108,8 +115,10 @@ func FuzzDecode(f *testing.F) {
 		}
 
 		// MaxPixels at the area of the input changes nothing; one pixel
-		// lower gives a *LimitError, unless the decode fails before (the
-		// container), with the same error.
+		// lower gives a *LimitError (K4). The one exception is a truncated
+		// still picture: its headers, checked before the limit, keep
+		// VP8_STATUS_NOT_ENOUGH_DATA. The canvas of an animation is
+		// checked before the rest of the file is parsed.
 		if area := int64(feat.Width) * int64(feat.Height); area > 1 {
 			lo := *o
 			lo.Limits = Limits{MaxPixels: area}
@@ -123,7 +132,7 @@ func FuzzDecode(f *testing.F) {
 				if *le != (LimitError{LimitPixels, area, area - 1}) {
 					t.Fatalf("MaxPixels below the area: %+v", *le)
 				}
-			} else if err == nil || errText(err) != errText(err2) {
+			} else if code, _ := StatusCode(err2); feat.HasAnimation || code != utils.Vp8StatusNotEnoughData || errText(err) != errText(err2) {
 				t.Fatalf("MaxPixels below the area: %v, without limit: %v", err2, err)
 			}
 		}

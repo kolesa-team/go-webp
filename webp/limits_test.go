@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -292,31 +293,45 @@ func TestContractK10Limits(t *testing.T) {
 
 	// The animation of a 65536x65535 canvas, 84 bytes: a *LimitError
 	// through every entry point, image.Decode included, with the default
-	// limits and lower ones. (NoLimit would ask for 16 GiB.)
+	// limits and lower ones. (NoLimit would ask for 16 GiB.) The canvas
+	// is checked right after VP8X, so the same holds when the rest of the
+	// file is refused by the parser of still pictures but not by libwebp's
+	// demux (bytes after the RIFF chunk: webpinfo finds no error), or by
+	// both (an ANMF chunk larger than the RIFF chunk).
 	bomb := animBomb(t)
+	trailing := append(bytes.Clone(bomb), make([]byte, 8)...)
+	anmfOver := bytes.Clone(bomb)
+	binary.LittleEndian.PutUint32(anmfOver[bytes.Index(anmfOver, []byte("ANMF"))+4:], 0x1000)
+	bombs := []limitsInput{
+		{name: "bomb", data: bomb, w: 65536, h: 65535},
+		{name: "bomb with bytes after RIFF", data: trailing, w: 65536, h: 65535},
+		{name: "bomb with ANMF over RIFF", data: anmfOver, w: 65536, h: 65535},
+	}
 	area := int64(65536 * 65535)
-	for _, l := range []decoder.Limits{{}, {MaxPixels: 4096 * 4096}, {MaxPixels: area - 1, MaxFrames: decoder.NoLimit}} {
-		want := decoder.LimitError{Limit: decoder.LimitPixels, Value: area, Max: l.Effective().MaxPixels}
-		for _, e := range limitsEntries() {
-			if e.ycbcr || e.nycbcra || e.defaults && l != (decoder.Limits{}) {
-				continue
-			}
-			for _, ctor := range limitsCtors {
-				img, err, ok := e.run(ctor, bomb, &decoder.Options{Limits: l})
-				if !ok {
+	for _, b := range bombs {
+		for _, l := range []decoder.Limits{{}, {MaxPixels: 4096 * 4096}, {MaxPixels: area - 1, MaxFrames: decoder.NoLimit}} {
+			want := decoder.LimitError{Limit: decoder.LimitPixels, Value: area, Max: l.Effective().MaxPixels}
+			for _, e := range limitsEntries() {
+				if e.ycbcr || e.nycbcra || e.defaults && l != (decoder.Limits{}) {
 					continue
 				}
-				msg := fmt.Sprintf("bomb %+v %s %s", l, e.name, ctor)
-				if img != nil {
-					t.Fatalf("%s: decoded", msg)
+				for _, ctor := range limitsCtors {
+					img, err, ok := e.run(ctor, b.data, &decoder.Options{Limits: l})
+					if !ok {
+						continue
+					}
+					msg := fmt.Sprintf("%s %+v %s %s", b.name, l, e.name, ctor)
+					if img != nil {
+						t.Fatalf("%s: decoded", msg)
+					}
+					checkLimitError(t, msg, err, want)
 				}
-				checkLimitError(t, msg, err, want)
 			}
 		}
 	}
 
 	// K4: DecodeConfig, GetFeatures and both constructors apply no limit.
-	inputs = append(inputs, limitsInput{name: "bomb", data: bomb, w: 65536, h: 65535})
+	inputs = append(inputs, bombs...)
 	for _, in := range inputs {
 		o := &decoder.Options{Limits: decoder.Limits{MaxPixels: 1, MaxFrames: 1, MaxTotalPixels: 1}}
 		for _, r := range []io.Reader{bytes.NewReader(in.data), newStream(in.data)} {
