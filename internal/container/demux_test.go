@@ -677,36 +677,98 @@ func animOfN(n int) []byte {
 	return riffOf(append([][]byte{vp8xOf(animationFlag, 1, 1), animOf(0, 0)}, chunks...)...)
 }
 
+// mixedFrames returns the ANMF chunks that animMixedN cycles through: a
+// 1×1 frame of each kind the demuxer parses differently.
+func mixedFrames() [][]byte {
+	l9 := metaChunk("VP8L", vp8lOf(1, 1, false, 1, 2, 3, 4)) // odd payload: 9 bytes
+	return [][]byte{
+		dmxF(0, 0),                               // lossless
+		dmxFL(),                                  // lossy with ALPH, no blend
+		anmfOf(0, 0, 1, 1, 100, 0, dmxV1),        // lossy without alpha
+		anmfOf(0, 0, 1, 1, 100, 0, l9),           // a padded image chunk
+		anmfOf(0, 0, 1, 1, 100, 0, dmxL1, dmxX4), // an unknown chunk after the image
+		anmfOf(0, 0, 1, 1, 100, 1, dmxA1, dmxV1), // dispose, blend
+		anmfOf(0, 0, 1, 1, 100, 3, dmxL1),        // dispose, no blend
+	}
+}
+
+// animMixedN returns an animation of n frames on a 1×1 canvas that cycles
+// through mixedFrames, with chunks the demuxer walks and drops between
+// them: an empty ANMF chunk, one with only an unknown chunk, and an
+// unknown chunk.
+func animMixedN(n int) []byte {
+	kinds := mixedFrames()
+	dropped := [][]byte{anmfOf(0, 0, 1, 1, 100, 0), anmfOf(0, 0, 1, 1, 100, 0, dmxX4), dmxX4}
+	chunks := [][]byte{vp8xOf(alphaFlag|animationFlag, 1, 1), animOf(0, 0)}
+	for i := range n {
+		if i%4 == 1 {
+			chunks = append(chunks, dropped...)
+		}
+		chunks = append(chunks, kinds[i%len(kinds)])
+	}
+	return riffOf(chunks...)
+}
+
 // TestDemuxFirstAllocs checks that DemuxFirst (the poster) allocates
-// nothing, whatever the number of frames, and that Demux allocates one
-// table of exactly the frames.
+// nothing, whatever the number and kind of frames, and that Demux
+// allocates one table of exactly the frames.
 func TestDemuxFirstAllocs(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
 	}
-	for _, n := range []int{1, 10, 1000, 100000} {
-		data := animOfN(n)
-		lim := &DemuxLimits{MaxPixels: 1 << 28, Interrupt: func() error { return nil }}
-		if a := testing.AllocsPerRun(5, func() {
-			if d, err := DemuxFirst(data, lim); err != nil || d.FrameCount != n {
-				t.Fatalf("%d frames: %d, %v", n, d.FrameCount, err)
+	lim := &DemuxLimits{MaxPixels: 1 << 28, MaxFrames: 1 << 20, MaxTotalPixels: 1 << 30, Interrupt: func() error { return nil }}
+	for _, build := range []func(int) []byte{animOfN, animMixedN} {
+		for _, n := range []int{1, 10, 1000, 100000} {
+			data := build(n)
+			if a := testing.AllocsPerRun(5, func() {
+				if d, err := DemuxFirst(data, lim); err != nil || d.FrameCount != n {
+					t.Fatalf("%d frames: %d, %v", n, d.FrameCount, err)
+				}
+			}); a != 0 {
+				t.Errorf("DemuxFirst of %d frames: %v allocations, want 0", n, a)
 			}
-		}); a != 0 {
-			t.Errorf("DemuxFirst of %d frames: %v allocations, want 0", n, a)
+			var ms0, ms1 runtime.MemStats
+			runtime.ReadMemStats(&ms0)
+			d, err := Demux(data, lim)
+			runtime.ReadMemStats(&ms1)
+			if err != nil || len(d.Frames) != n || cap(d.Frames) != n {
+				t.Fatalf("Demux of %d frames: %d (capacity %d), %v", n, len(d.Frames), cap(d.Frames), err)
+			}
+			if a := testing.AllocsPerRun(5, func() { _, _ = Demux(data, lim) }); a != 1 {
+				t.Errorf("Demux of %d frames: %v allocations, want 1", n, a)
+			}
+			if got, want := ms1.TotalAlloc-ms0.TotalAlloc, uint64(n)*uint64(unsafe.Sizeof(Frame{})); got > want+16<<10 {
+				t.Errorf("Demux of %d frames: %d bytes allocated, want about %d", n, got, want)
+			}
 		}
-		var ms0, ms1 runtime.MemStats
-		runtime.ReadMemStats(&ms0)
-		d, err := Demux(data, lim)
-		runtime.ReadMemStats(&ms1)
-		if err != nil || len(d.Frames) != n || cap(d.Frames) != n {
-			t.Fatalf("Demux of %d frames: %d (capacity %d), %v", n, len(d.Frames), cap(d.Frames), err)
+	}
+}
+
+// TestDemuxAllocsOnInputs checks the allocations of both modes on every
+// input of demuxInputs that the demuxer accepts (verdict table, fixtures,
+// animated fixtures, bomb): none for DemuxFirst, the table alone for
+// Demux.
+func TestDemuxAllocsOnInputs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	lim := &DemuxLimits{MaxPixels: math.MaxInt64, MaxFrames: math.MaxInt64, MaxTotalPixels: math.MaxInt64, Interrupt: func() error { return nil }}
+	accepted := 0
+	for i, data := range demuxInputs(t) {
+		if _, err := DemuxFirst(data, nil); err != nil {
+			continue
 		}
-		if a := testing.AllocsPerRun(5, func() { _, _ = Demux(data, lim) }); a != 1 {
-			t.Errorf("Demux of %d frames: %v allocations, want 1", n, a)
+		accepted++
+		if a := testing.AllocsPerRun(3, func() { _, _ = DemuxFirst(data, lim) }); a != 0 {
+			t.Errorf("input %d (%d bytes): DemuxFirst makes %v allocations, want 0", i, len(data), a)
 		}
-		if got, want := ms1.TotalAlloc-ms0.TotalAlloc, uint64(n)*uint64(unsafe.Sizeof(Frame{})); got > want+16<<10 {
-			t.Errorf("Demux of %d frames: %d bytes allocated, want about %d", n, got, want)
+		if a := testing.AllocsPerRun(3, func() { _, _ = Demux(data, lim) }); a != 1 {
+			t.Errorf("input %d (%d bytes): Demux makes %v allocations, want 1", i, len(data), a)
 		}
+	}
+	t.Logf("%d accepted inputs", accepted)
+	if accepted < 65 {
+		t.Errorf("%d accepted inputs, want 65 at least: the 34 table rows, the fixtures libwebp accepts and the bomb", accepted)
 	}
 }
 
@@ -949,20 +1011,27 @@ func TestDemuxLimits(t *testing.T) {
 
 // TestDemuxLimitsBeforeTable checks that a limit exceeded in Demux is
 // reported before the table is allocated, and that the frames past it
-// are only counted: the allocations do not grow with the frames.
+// are only counted: the allocations do not grow with the frames, of any
+// kind (animOfN, animMixedN).
 func TestDemuxLimitsBeforeTable(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
 	}
-	for _, n := range []int{10, 10000, 100000} {
-		data := animOfN(n)
-		lim := &DemuxLimits{MaxFrames: 5, Exceeded: func(Limit, int64, int64) error { return errSentinel }}
-		if a := testing.AllocsPerRun(5, func() {
-			if _, err := Demux(data, lim); err != errSentinel {
-				t.Fatalf("%d frames: %v", n, err)
+	for _, build := range []func(int) []byte{animOfN, animMixedN} {
+		for _, n := range []int{10, 10000, 100000} {
+			data := build(n)
+			for _, lim := range []*DemuxLimits{
+				{MaxFrames: 5, Exceeded: func(Limit, int64, int64) error { return errSentinel }},
+				{MaxTotalPixels: 5, Exceeded: func(Limit, int64, int64) error { return errSentinel }},
+			} {
+				if a := testing.AllocsPerRun(5, func() {
+					if _, err := Demux(data, lim); err != errSentinel {
+						t.Fatalf("%d frames: %v", n, err)
+					}
+				}); a != 0 {
+					t.Errorf("%d frames over MaxFrames %d or MaxTotalPixels %d: %v allocations, want 0", n, lim.MaxFrames, lim.MaxTotalPixels, a)
+				}
 			}
-		}); a != 0 {
-			t.Errorf("%d frames over MaxFrames: %v allocations, want 0", n, a)
 		}
 	}
 }
@@ -999,6 +1068,34 @@ func TestDemuxInterrupt(t *testing.T) {
 	calls = 0
 	if _, err := Demux(animOfN(1023), &DemuxLimits{Interrupt: func() error { calls++; return stop }}); err != nil || calls != 0 {
 		t.Errorf("1023 frames: %v, %d calls", err, calls)
+	}
+	// Interrupt counts the ANMF chunks walked, not the frames: 2048 empty
+	// ANMF chunks, which are dropped, and one frame make two calls a walk.
+	chunks := [][]byte{vp8xOf(animationFlag, 1, 1), animOf(0, 0)}
+	for range 2048 {
+		chunks = append(chunks, anmfOf(0, 0, 1, 1, 0, 0))
+	}
+	sparse := riffOf(append(chunks, dmxF(0, 0))...)
+	calls = 0
+	lim = &DemuxLimits{Interrupt: func() error { calls++; return nil }}
+	if d, err := DemuxFirst(sparse, lim); err != nil || calls != 2 || d.FrameCount != 1 {
+		t.Errorf("DemuxFirst of 2048 empty ANMF chunks and a frame: %v, %d frames, %d calls, want 2", err, d.FrameCount, calls)
+	}
+	calls = 0
+	if d, err := Demux(sparse, lim); err != nil || calls != 4 || len(d.Frames) != 1 {
+		t.Errorf("Demux of 2048 empty ANMF chunks and a frame: %v, %d frames, %d calls, want 4", err, len(d.Frames), calls)
+	}
+	lim = &DemuxLimits{Interrupt: func() error {
+		if calls++; calls == 2 {
+			return stop
+		}
+		return nil
+	}}
+	for _, mode := range []func([]byte, *DemuxLimits) (Demuxed, error){Demux, DemuxFirst} {
+		calls = 0
+		if _, err := mode(sparse, lim); err != stop || calls != 2 {
+			t.Errorf("2048 empty ANMF chunks: %v after %d calls, want the Interrupt error after 2", err, calls)
+		}
 	}
 }
 
