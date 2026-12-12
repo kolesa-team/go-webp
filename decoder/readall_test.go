@@ -143,7 +143,8 @@ func TestReadAllLargeStream(t *testing.T) {
 
 // refNewDecoder is NewDecoder of v2.0.3, before it stopped reading early: it
 // reads all of r and only then checks the input. Its errors are the ones
-// NewDecoder must return. Since v2.2.0 it also takes the effective limits.
+// NewDecoder must return. Since v2.2.0 it also copies the options, takes the
+// effective limits and, for an animation, the background colour.
 func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 	data, err := refReadAll(r)
 	if err != nil {
@@ -153,16 +154,21 @@ func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 		// v2.0.3 returned errors.New("data is empty"): the same text.
 		return nil, ErrEmptyInput
 	}
-	if options == nil {
-		options = &Options{}
+	d := &Decoder{data: data}
+	if options != nil {
+		d.options = *options
 	}
-	d := &Decoder{data: data, options: options}
-	if d.config, err = options.GetConfig(); err != nil {
+	if d.config, err = d.options.GetConfig(); err != nil {
 		return nil, err
 	}
-	d.limits = options.Limits.Effective()
+	d.limits = d.options.Limits.Effective()
 	if d.features, err = container.GetFeatures(data); err != nil {
 		return nil, &statusError{prefix: "cannot fetch features", err: err}
+	}
+	if d.features.HasAnimation {
+		// The first ANIM, on the whole input (§5.1 of the design): the
+		// prefix NewDecoder may stop at ends at VP8X.
+		d.background = animBackground(data)
 	}
 	return d, nil
 }
@@ -374,6 +380,12 @@ func sameResult(d *Decoder, err error, want *Decoder, wantErr error) string {
 	}
 	if d.limits != want.limits {
 		return fmt.Sprintf("limits %+v, want %+v", d.limits, want.limits)
+	}
+	if d.options != want.options {
+		return fmt.Sprintf("options %+v, want %+v", d.options, want.options)
+	}
+	if d.background != want.background {
+		return fmt.Sprintf("background %v, want %v", d.background, want.background)
 	}
 	if !bytes.Equal(d.data, want.data) {
 		return fmt.Sprintf("data of %d bytes differs from the %d-byte input", len(d.data), len(want.data))

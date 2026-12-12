@@ -21,6 +21,8 @@
 
 package utils
 
+import "image/color"
+
 type FormatType int
 
 // noinspection GoUnusedConst
@@ -36,4 +38,10 @@ type BitstreamFeatures struct {
 	HasAlpha     bool
 	HasAnimation bool
 	Format       FormatType
+	// Background (v2.2.0) is the ANIM colour of an animated file: a hint for
+	// viewers that this library does not apply (the poster and the frames
+	// are on transparent black, as in libwebp). (*decoder.Decoder).GetFeatures
+	// fills it; webp.GetFeatures reads the headers only up to VP8X and leaves
+	// it zero. It is zero for still pictures.
+	Background color.NRGBA
 }

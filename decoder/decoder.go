@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"os"
@@ -43,11 +44,16 @@ import (
 
 // Decoder stores information to decode picture
 type Decoder struct {
-	data     []byte
-	options  *Options
+	data []byte
+	// options is a copy of the caller's Options, taken by newDecoder
+	// (the zero Options for nil).
+	options  Options
 	config   *Config
 	features container.Features
 	limits   Limits // options.Limits.Effective(), taken with config
+	// background is the ANIM colour of an animation (GetFeatures), zero
+	// for a still picture.
+	background color.NRGBA
 }
 
 // statusError formats like v1 ("<prefix>: VP8_STATUS_...") and unwraps to
@@ -150,10 +156,10 @@ func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err e
 		return nil, ErrEmptyInput
 	}
 
-	if options == nil {
-		options = &Options{}
+	d = &Decoder{data: data}
+	if options != nil {
+		d.options = *options
 	}
-	d = &Decoder{data: data, options: options}
 
 	if d.config, err = d.options.GetConfig(); err != nil {
 		return nil, err
@@ -167,8 +173,21 @@ func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err e
 	if invalid != nil {
 		return nil, &statusError{prefix: "cannot fetch features", err: invalid}
 	}
+	if d.features.HasAnimation {
+		d.background = animBackground(d.data)
+	}
 
 	return d, nil
+}
+
+// animBackground returns the colour of the first ANIM chunk of data, which
+// comes after VP8X: a walk of the whole input, which neither fails nor
+// allocates. container.GetFeatures stops at VP8X on an animation, and so
+// does the prefix that NewDecoder may stop reading at, so the colour is not
+// one of its features.
+func animBackground(data []byte) color.NRGBA {
+	bg, _ := container.AnimBackground(data)
+	return color.NRGBA{R: uint8(bg >> 16), G: uint8(bg >> 8), B: uint8(bg), A: uint8(bg >> 24)}
 }
 
 // readAll reads r to EOF. When the size is known in advance (bytes.Reader,
@@ -385,7 +404,9 @@ func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 	return d.decodeLossy(parsed, c)
 }
 
-// GetFeatures return information about picture: width, height ...
+// GetFeatures returns the features of the picture: its size (the canvas of
+// an animation), alpha, animation and format, and for an animation the
+// background colour of its ANIM chunk.
 func (d *Decoder) GetFeatures() utils.BitstreamFeatures {
 	return utils.BitstreamFeatures{
 		Width:        d.features.Width,
@@ -393,6 +414,7 @@ func (d *Decoder) GetFeatures() utils.BitstreamFeatures {
 		HasAlpha:     d.features.HasAlpha,
 		HasAnimation: d.features.HasAnimation,
 		Format:       d.features.Format,
+		Background:   d.background,
 	}
 }
 

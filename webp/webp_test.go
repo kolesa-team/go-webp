@@ -30,6 +30,7 @@ import (
 	"image/jpeg"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"testing/iotest"
@@ -286,6 +287,41 @@ func TestGetFeatures(t *testing.T) {
 	}
 	if want := (utils.BitstreamFeatures{Width: 3000, Height: 2000, HasAlpha: true, Format: utils.FormatLossy}); f != want {
 		t.Errorf("GetFeatures = %+v, want %+v", f, want)
+	}
+}
+
+// TestGetFeaturesBackground checks that GetFeatures, which reads the
+// headers only up to VP8X, leaves Background zero on animations, where
+// (*decoder.Decoder).GetFeatures reports the colour of ANIM; the rest of
+// the features are the same.
+func TestGetFeaturesBackground(t *testing.T) {
+	files, _ := filepath.Glob("../decoder/testdata/anim/*.webp")
+	files = append(files, "../internal/container/testdata/anim.webp")
+	nonZero := 0
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := decoder.NewDecoderBytes(data, nil)
+		if err != nil {
+			continue
+		}
+		f, err := GetFeatures(iotest.OneByteReader(bytes.NewReader(data)))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want := d.GetFeatures()
+		if want.Background != (color.NRGBA{}) {
+			nonZero++
+		}
+		want.Background = color.NRGBA{}
+		if f != want {
+			t.Errorf("%s: GetFeatures %+v, want %+v", name, f, want)
+		}
+	}
+	if nonZero < 3 {
+		t.Errorf("only %d animations with a background", nonZero)
 	}
 }
 

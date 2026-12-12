@@ -44,8 +44,8 @@ import (
 // input itself, not a copy.
 func TestNewDecoderBytes(t *testing.T) {
 	for name, data := range streamCorpus(t) {
-		want, wantErr := NewDecoder(bytes.NewReader(data), nil)
 		for _, o := range []*Options{nil, {UseThreads: true, Crop: image.Rect(1, 1, 8, 8)}} {
+			want, wantErr := NewDecoder(bytes.NewReader(data), o)
 			d, err := NewDecoderBytes(data, o)
 			if diff := sameResult(d, err, want, wantErr); diff != "" {
 				t.Fatalf("%s %+v: %s", name, o, diff)

@@ -128,3 +128,31 @@ func MetadataChunks(data []byte) (iccp, exif, xmp []byte) {
 	}
 	return iccp, exif, xmp
 }
+
+// AnimBackground returns the background colour of the first ANIM chunk of
+// data, as Demuxed.Background holds it (the little-endian value of its
+// bytes: blue, green, red, alpha in the file), and whether there is one.
+// The chunks are walked as chunkWalk frames them, up to the first ANIM or
+// ANMF chunk: like libwebp's demuxer, which rejects a frame before ANIM,
+// the first ANIM counts and one after a frame does not. An ANIM chunk too
+// short for the demuxer (6 bytes with its padding) gives none, and so does
+// a file without VP8X. It allocates nothing and reports no error: the
+// verdict on the file is Parse's and the demuxer's.
+func AnimBackground(data []byte) (bg uint32, ok bool) {
+	w, _, ok := walkVP8X(data)
+	if !ok {
+		return 0, false
+	}
+	for {
+		hdr, payload, ok := w.next()
+		switch {
+		case !ok || tagIs(hdr, "ANMF"):
+			return 0, false
+		case tagIs(hdr, "ANIM"):
+			if len(payload)+len(payload)&1 < animChunkSize {
+				return 0, false
+			}
+			return binary.LittleEndian.Uint32(payload), true
+		}
+	}
+}

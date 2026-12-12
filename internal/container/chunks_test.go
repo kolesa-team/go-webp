@@ -296,3 +296,58 @@ func TestMetadataChunksModel(t *testing.T) {
 		}
 	}
 }
+
+// TestAnimBackground checks AnimBackground on files made up for each rule:
+// the first ANIM counts, a frame before it hides it, and a chunk too short
+// for the demuxer counts as none.
+func TestAnimBackground(t *testing.T) {
+	const bg = 0x80402010
+	frame := anmfOf(0, 0, 1, 1, 100, 0, dmxL1)
+	short := func(n int) []byte { return metaChunk("ANIM", []byte{0x10, 0x20, 0x40, 0x80, 0, 0}[:n]) }
+	for _, tt := range []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"ANIM", riffOf(vp8xOf(animationFlag, 4, 4), animOf(bg, 0), frame), true},
+		{"after other chunks", riffOf(vp8xOf(animationFlag|iccpFlag, 4, 4), metaChunk("ICCP", []byte("icc")), dmxX4, animOf(bg, 3), frame), true},
+		{"the first ANIM", riffOf(vp8xOf(animationFlag, 4, 4), animOf(bg, 0), animOf(0x01020304, 0), frame), true},
+		{"ANIM after a frame", riffOf(vp8xOf(animationFlag, 4, 4), frame, animOf(bg, 0)), false},
+		{"no ANIM", riffOf(vp8xOf(animationFlag, 4, 4), frame), false},
+		{"5 bytes and padding", riffOf(vp8xOf(animationFlag, 4, 4), short(5), frame), true},
+		{"4 bytes", riffOf(vp8xOf(animationFlag, 4, 4), short(4), frame), false},
+		{"empty ANIM", riffOf(vp8xOf(animationFlag, 4, 4), short(0)), false},
+		{"without the animation flag", riffOf(vp8xOf(0, 4, 4), animOf(bg, 0), frame), true},
+		{"cut in ANIM", riffOf(vp8xOf(animationFlag, 4, 4), animOf(bg, 0))[:12+18+8+3], false},
+		{"ANIM past the RIFF chunk", append(riffOf(vp8xOf(animationFlag, 4, 4)), animOf(bg, 0)...), false},
+		{"no VP8X", riffOf(animOf(bg, 0), dmxL1), false},
+		{"empty", nil, false},
+	} {
+		got, ok := AnimBackground(tt.data)
+		want := uint32(0)
+		if tt.ok {
+			want = bg
+		}
+		if got != want || ok != tt.ok {
+			t.Errorf("%s: %#x, %v; want %#x, %v", tt.name, got, ok, want, tt.ok)
+		}
+		if a := testing.AllocsPerRun(10, func() { AnimBackground(tt.data) }); a != 0 {
+			t.Errorf("%s: AnimBackground allocates %v times", tt.name, a)
+		}
+	}
+	// It agrees with the demuxer on every animation the demuxer accepts.
+	n := 0
+	for _, data := range demuxInputs(t) {
+		d, err := Demux(data, nil)
+		if err != nil || !d.HasAnimation() {
+			continue
+		}
+		n++
+		if got, ok := AnimBackground(data); !ok || got != d.Background {
+			t.Errorf("AnimBackground %#x, %v; demuxer %#x\ninput: %x", got, ok, d.Background, data[:min(len(data), 64)])
+		}
+	}
+	if n < 20 {
+		t.Errorf("only %d animations", n)
+	}
+}
