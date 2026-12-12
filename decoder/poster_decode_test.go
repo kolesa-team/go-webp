@@ -30,6 +30,8 @@ import (
 	"image"
 	"math/rand/v2"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"unsafe"
@@ -674,6 +676,134 @@ func TestDecodePosterFrames(t *testing.T) {
 		t.Errorf("1, 10000 and 65537 frames: %v allocations, %v bytes per call", allocs, bytesPer)
 	}
 	t.Logf("%v allocations, %v bytes per call", allocs, bytesPer)
+}
+
+// allocated returns the bytes that a call of f allocates, the pools
+// emptied first (two collections), so that their buffers count too.
+func allocated(f func()) uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	f()
+	runtime.ReadMemStats(&m1)
+	return m1.TotalAlloc - m0.TotalAlloc
+}
+
+// TestDecodePosterWideCanvas checks posters with Scale and Flip on canvases
+// far wider than a still picture can be (16383 pixels), whose rows go to
+// the output one batch of about 1 MiB at a time, or one row, also those of
+// frame 1: their memory is O(width), not that of 64 rows (a batch of
+// clearing) or of the 16 to 25 rows of a batch of the frame decoder, 1
+// GiB on a canvas 1<<24 pixels wide. The pixels are those of the poster
+// without options, cropped, scaled and flipped.
+func TestDecodePosterWideCanvas(t *testing.T) {
+	picture := image.NewNRGBA(image.Rect(0, 0, 40, 40))
+	for i := range picture.Pix {
+		picture.Pix[i] = byte(i*7/3 + i>>8)
+	}
+	const w, h = 1 << 17, 48 // 512 KiB a row
+	for name, data := range map[string][]byte{
+		"lossy":    animFile(w, h, animFrame{w - 72, 4, 40, 40, posterFrameChunks(t, picture, false)}),
+		"lossless": animFile(w, h, animFrame{2, 6, 40, 40, posterFrameChunks(t, picture, true)}),
+	} {
+		poster := decode(t, data, nil)
+		for _, o := range []Options{
+			{Scale: image.Rect(0, 0, 64, 16)},
+			{Crop: cropOpt(w-82, 0, 60, h), Flip: true},
+			{Crop: cropOpt(0, 2, 60, 40), Flip: true},
+			{Crop: cropOpt(w-90, 2, 80, 40), Scale: image.Rect(0, 0, 30, 20), Flip: true},
+			{Flip: true},
+		} {
+			want := transformRef(t, poster, o)
+			var got *image.NRGBA
+			a := allocated(func() { got = decode(t, data, &o) })
+			if got.Rect != want.Rect || !bytes.Equal(got.Pix, want.Pix) {
+				t.Fatalf("%s %+v: not the poster transformed", name, o)
+			}
+			if limit := uint64(len(want.Pix)) + 4<<20; a > limit {
+				t.Errorf("%s %+v: %d bytes allocated, want <= %d (the output and 4 MiB)", name, o, a, limit)
+			}
+			t.Logf("%s %+v: %d bytes allocated, %d of output", name, o, a, len(want.Pix))
+		}
+	}
+
+	// A canvas 1<<20 pixels wide, 4 MiB a row, with frame 1 of one pixel.
+	const ww, wh = 1 << 20, 32
+	data := animFile(ww, wh, animFrame{0, 16, 1, 1, riffChunk("VP8L", vp8lSolid(1, 1))})
+	dot := decode(t, riffFile(riffChunk("VP8L", vp8lSolid(1, 1))), nil)
+	for _, o := range []Options{{Scale: image.Rect(0, 0, 16, 16)}, {Crop: cropOpt(0, 0, 4, wh), Flip: true}} {
+		var got *image.NRGBA
+		a := allocated(func() { got = decode(t, data, &o) })
+		if o.Flip {
+			if want := transformRef(t, placeFrame(4, wh, dot, image.Rect(0, 16, 1, 17)), Options{Flip: true}); !bytes.Equal(got.Pix, want.Pix) {
+				t.Fatalf("%+v: not the poster transformed", o)
+			}
+		} else if got.Rect != image.Rect(0, 0, 16, 16) {
+			t.Fatalf("%+v: bounds %v", o, got.Rect)
+		}
+		if limit := uint64(2*4*ww + 2<<20); a > limit {
+			t.Errorf("%+v: %d bytes allocated, want <= %d (2 rows and 2 MiB)", o, a, limit)
+		}
+		t.Logf("%+v: %d bytes allocated", o, a)
+	}
+}
+
+// TestDecodePosterCanvasCap checks that a poster is refused with
+// VP8_STATUS_OUT_OF_MEMORY when its canvas is above libwebp's allocation
+// cap, whatever the options, as WebPAnimDecoderNew allocates the canvas:
+// on 32-bit targets and wasm, for a canvas of 1<<30 pixels (4 GiB) under
+// MaxPixels NoLimit. Before Crop, this also kept the rows fed to Scale and
+// Flip from overflowing int, or from asking wasm for gigabytes of scratch.
+// On 64-bit targets the same file has its poster (the demuxer keeps the
+// canvas below 1<<32 pixels, 16 GiB, the cap), with Crop and Flip in the
+// memory of two of its rows (32 MiB each).
+func TestDecodePosterCanvasCap(t *testing.T) {
+	const w, h = 1 << 23, 128
+	data := animFile(w, h, animFrame{0, 96, 1, 1, riffChunk("VP8L", vp8lSolid(1, 1))})
+	capped := strconv.IntSize == 32 || runtime.GOARCH == "wasm"
+	dot := decode(t, riffFile(riffChunk("VP8L", vp8lSolid(1, 1))), nil)
+	noLimit := Limits{MaxPixels: NoLimit}
+	for _, c := range []struct {
+		o    Options
+		want utils.VP8StatusCode // on 64-bit targets
+	}{
+		{Options{}, utils.Vp8StatusOk},
+		{Options{Crop: cropOpt(0, 0, 4, 100)}, utils.Vp8StatusOk},
+		{Options{Crop: cropOpt(0, 0, 4, 100), Flip: true}, utils.Vp8StatusOk},
+		{Options{Crop: cropOpt(w-2, 0, 4, 100)}, utils.Vp8StatusInvalidParam},
+		{Options{Scale: image.Rect(0, 0, 16, 16)}, utils.Vp8StatusOk},
+	} {
+		o := c.o
+		o.Limits = noLimit
+		if !capped && c.want == utils.Vp8StatusOk && o.Crop.Empty() {
+			continue // 4 GiB, or a rescaling of 1<<30 pixels
+		}
+		var img image.Image
+		var err error
+		a := allocated(func() { img, err = newDec(t, data, &o).Decode() })
+		code, _ := StatusCode(err)
+		if err == nil {
+			code = utils.Vp8StatusOk
+		}
+		switch {
+		case capped:
+			if code != utils.Vp8StatusOutOfMemory || a > 1<<20 {
+				t.Errorf("%+v: %v, %d bytes allocated, want VP8_STATUS_OUT_OF_MEMORY", o, err, a)
+			}
+		case code != c.want:
+			t.Errorf("%+v: %v, want %v", o, err, c.want)
+		case err == nil:
+			want := transformRef(t, placeFrame(4, 100, dot, image.Rect(0, 96, 1, 97)), Options{Flip: o.Flip})
+			if !bytes.Equal(img.(*image.NRGBA).Pix, want.Pix) {
+				t.Errorf("%+v: not the poster", o)
+			}
+			if limit := uint64(2*4*w + 2<<20); a > limit {
+				t.Errorf("%+v: %d bytes allocated, want <= %d (2 rows and 2 MiB)", o, a, limit)
+			}
+		}
+		t.Logf("%+v: %v, %d bytes allocated", o, err, a)
+	}
 }
 
 // TestContractK5Incomplete checks the part of contract K5 that Decode

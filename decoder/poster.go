@@ -40,11 +40,12 @@ const posterBatch = 64
 //
 // The demuxer checks the whole input as WebPAnimDecoderNew does, holding
 // frame 1 and a count, so that neither the memory nor the work besides the
-// walk depends on the number of frames. The output is made only through
-// the pipeline (NewSink, NewCanvas, NewFrameRows) with Dst c.dst, as for a
-// still picture, so that decodeInto's rule for a dst that overlaps the
-// input holds; the scratch rows come from the pipeline's pools and never
-// reach the caller.
+// walk depends on the number of frames; the canvas must then fit libwebp's
+// allocation cap, as WebPAnimDecoderNew allocates it. The output is made
+// only through the pipeline (NewSink, NewCanvas, NewFrameRows) with Dst
+// c.dst, as for a still picture, so that decodeInto's rule for a dst that
+// overlaps the input holds; the scratch rows come from the pipeline's
+// pools and never reach the caller.
 func (d *Decoder) decodePoster(c call) (*image.NRGBA, error) {
 	var lim container.DemuxLimits
 	if c.ctx != nil && c.ctx.Done() != nil {
@@ -56,6 +57,14 @@ func (d *Decoder) decodePoster(c call) (*image.NRGBA, error) {
 	}
 	cfg := d.config
 	w, h := dm.CanvasWidth, dm.CanvasHeight
+	// WebPAnimDecoderNew allocates the canvas once its demuxer has accepted
+	// the file, and fails above libwebp's allocation cap, whatever the
+	// output: before Crop and Scale. This refuses only on 32-bit targets
+	// and wasm (on 64-bit ones the demuxer keeps W*H below 2^32), where it
+	// also keeps every batch of canvas rows (posterRows) below 2^31 bytes.
+	if err := pipeline.CheckImageSize(w, h); err != nil {
+		return nil, err
+	}
 	p := pipeline.Params{SrcW: w, SrcH: h, Flip: cfg.Flip, Premultiply: true, Dst: c.dst}
 	if cfg.UseCropping {
 		p.Crop = image.Rect(cfg.CropLeft, cfg.CropTop, cfg.CropLeft+cfg.CropWidth, cfg.CropTop+cfg.CropHeight)

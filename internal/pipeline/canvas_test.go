@@ -270,11 +270,17 @@ func canvasRef(t testing.TB, p Params, src *image.NRGBA, frame image.Rectangle, 
 // decoders that deliver premultiplied rows (a palette image) when
 // AcceptPremultiplied lets them, which it does exactly for premultiplied
 // rescaling; and that it writes nothing beyond the bytes of Dst it is
-// given.
+// given. Half of the cases bound the batches of canvas rows to a few rows,
+// as a canvas much wider than the frame does (TestFrameRowsBatches).
 func TestFrameRows(t *testing.T) {
+	defer func(old int) { rowsBatchBytes = old }(rowsBatchBytes)
 	r := rand.New(rand.NewSource(5))
 	for i := 0; i < 3000; i++ {
+		rowsBatchBytes = 1 << 20
 		w, h := 1+r.Intn(30), 1+r.Intn(30)
+		if r.Intn(2) == 0 {
+			rowsBatchBytes = r.Intn(4 * w * 4)
+		}
 		fw, fh := 1+r.Intn(w), 1+r.Intn(h)
 		x, y := r.Intn(w-fw+1), r.Intn(h-fh+1)
 		frame := image.Rect(x, y, x+fw, y+fh)
@@ -346,9 +352,103 @@ func TestFrameRows(t *testing.T) {
 	}
 }
 
+// batchSink records the largest batch of rows asked of its Sink.
+type batchSink struct {
+	Sink
+	most int
+}
+
+func (s *batchSink) Buffer(y, n int) []byte {
+	s.most = max(s.most, n)
+	return s.Sink.Buffer(y, n)
+}
+
+// TestFrameRowsBatches checks that FrameRows never hands its output sink a
+// batch of more than rowsBatchBytes of canvas rows, or one row, whatever
+// the batches of Fill and of the frame decoder (up to 25 rows, as VP8
+// gives): the output sink takes scratch memory for each batch, and a row
+// of a canvas 1<<24 pixels wide is 64 MiB. A larger batch of the decoder
+// goes through scratch rows of the frame's width, given back to the pool
+// once the frame is done; the output is still that of the whole canvas.
+func TestFrameRowsBatches(t *testing.T) {
+	defer func(old int) { rowsBatchBytes = old }(rowsBatchBytes)
+	r := rand.New(rand.NewSource(9))
+	own := 0
+	for i := 0; i < 2000; i++ {
+		w, h := 1+r.Intn(40), 1+r.Intn(60)
+		fw, fh := 1+r.Intn(w), 1+r.Intn(h)
+		x, y := r.Intn(w-fw+1), r.Intn(h-fh+1)
+		frame := image.Rect(x, y, x+fw, y+fh)
+		p := Params{SrcW: w, SrcH: h, Flip: true, Premultiply: true}
+		if r.Intn(2) == 0 {
+			cx, cy := r.Intn(w), r.Intn(h)
+			p.Crop = image.Rect(cx, cy, cx+1+r.Intn(w-cx), cy+1+r.Intn(h-cy))
+		}
+		if r.Intn(3) != 0 {
+			p.Flip = r.Intn(2) == 0
+			p.ScaleW, p.ScaleH = 1+r.Intn(40), 1+r.Intn(40)
+		}
+		rowsBatchBytes = r.Intn(4 * w * 5)
+		most := max(1, rowsBatchBytes/(4*w))
+		src := randomImage(r, fw, fh)
+		want := canvasRef(t, p, src, frame, r)
+		s, result, err := NewFrameRows(p, frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := &batchSink{Sink: s.out}
+		s.out = out
+		for more := true; more; {
+			if more, err = s.Fill(1 + r.Intn(70)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for y := 0; y < min(fh, s.NeedRows()+r.Intn(2)*8); {
+			n := min(1+r.Intn(25), fh-y)
+			b := s.Buffer(y, n)
+			st := s.Stride()
+			if s.own {
+				own++
+				if st != 4*fw || len(b) != n*st {
+					t.Fatalf("%+v, frame %v: Buffer(%d, %d) of the frame's width: %d bytes, stride %d", p, frame, y, n, len(b), st)
+				}
+			}
+			for i := range n {
+				copy(b[i*st:i*st+4*fw], src.Pix[(y+i)*src.Stride:])
+			}
+			if err := s.Commit(y, n); err != nil {
+				t.Fatal(err)
+			}
+			y += n
+		}
+		if s.scratch != nil {
+			t.Fatalf("%+v, frame %v: scratch kept once the frame is done", p, frame)
+		}
+		s.Done()
+		for more := true; more; {
+			if more, err = s.Fill(1 + r.Intn(70)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out.most > most {
+			t.Fatalf("%+v, frame %v: a batch of %d rows of %d bytes, rowsBatchBytes %d", p, frame, out.most, 4*w, rowsBatchBytes)
+		}
+		if got := result(); got.Rect != want.Rect || !bytes.Equal(got.Pix, want.Pix) {
+			t.Fatalf("%+v, frame %v: output differs", p, frame)
+		}
+	}
+	if own < 1000 {
+		t.Errorf("%d batches of the frame's width", own)
+	}
+}
+
 // TestFrameRowsUndelivered checks that the rows of the frame that a
-// decoder does not deliver come out transparent, not stale, once Done.
+// decoder does not deliver come out transparent, not stale, once Done, and
+// that Done gives back the scratch rows of the frame's width (batches of
+// one canvas row).
 func TestFrameRowsUndelivered(t *testing.T) {
+	defer func(old int) { rowsBatchBytes = old }(rowsBatchBytes)
+	rowsBatchBytes = 4 * 8
 	p := Params{SrcW: 8, SrcH: 10, Flip: true, Dst: &image.NRGBA{Pix: bytes.Repeat([]byte{0xaa}, 4*8*10)}}
 	frame := image.Rect(2, 3, 6, 9)
 	s, result, err := NewFrameRows(p, frame)
@@ -366,7 +466,13 @@ func TestFrameRowsUndelivered(t *testing.T) {
 		copy(b[i*s.Stride():i*s.Stride()+16], src.Pix[i*src.Stride:])
 	}
 	s.Commit(0, 2)
+	if !s.own || s.scratch == nil {
+		t.Fatal("two rows of the frame not in scratch")
+	}
 	s.Done()
+	if s.scratch != nil {
+		t.Fatal("Done keeps the scratch rows")
+	}
 	for more := true; more; {
 		if more, err = s.Fill(3); err != nil {
 			t.Fatal(err)
@@ -409,6 +515,13 @@ func TestFrameRowsCommitError(t *testing.T) {
 	s.Buffer(0, 1)
 	if err := s.Commit(0, 1); status.CodeOf(err) != utils.Vp8StatusUserAbort {
 		t.Errorf("Commit: %v", err)
+	}
+	// Rows of the frame's width, handed over in batches of one row.
+	defer func(old int) { rowsBatchBytes = old }(rowsBatchBytes)
+	rowsBatchBytes = 16
+	s.Buffer(0, 2)
+	if err := s.Commit(0, 2); !s.own || status.CodeOf(err) != utils.Vp8StatusUserAbort || s.scratch != nil {
+		t.Errorf("Commit from scratch: %v", err)
 	}
 }
 

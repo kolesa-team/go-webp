@@ -791,7 +791,10 @@ Other differences worth knowing:
 - Allocations are limited like libwebp's `WEBP_MAX_ALLOCABLE_MEMORY`
   (16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and on wasm,
   whose heap is at most 4 GiB): a `Scale` or crop whose output would
-  exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`.
+  exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`. So does the poster of
+  an animation whose canvas (4 bytes per pixel) would exceed it, whatever
+  the options, as libwebp allocates the canvas in `WebPAnimDecoderNew`;
+  only 32-bit targets and wasm can see this, with `MaxPixels` raised.
 - Raw VP8/VP8L bitstreams without a RIFF header are accepted by
   `decoder.NewDecoder`, `decoder.NewDecoderBytes`, `webp.Decode`,
   `webp.DecodeConfig` and `webp.GetFeatures`, as in libwebp;

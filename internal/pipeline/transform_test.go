@@ -318,6 +318,15 @@ func TestAllocationLimit(t *testing.T) {
 		}
 	}
 
+	// CheckImageSize is the check of NewSink's output: for the canvas of
+	// an animation.
+	if err := CheckImageSize(40, 30); err != nil {
+		t.Errorf("CheckImageSize(40, 30): %v", err)
+	}
+	if err := CheckImageSize(40, 31); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+		t.Errorf("CheckImageSize(40, 31): %v, want %v", err, utils.Vp8StatusOutOfMemory)
+	}
+
 	// Both limits are inclusive: a rescaler state of exactly the limit
 	// (36 bytes per output column) is accepted, one more column is not.
 	maxOutputBytes = 3600

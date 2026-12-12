@@ -173,18 +173,7 @@ func (s *CanvasSink) Buffer(y, n int) []byte {
 		off := (s.frame.Min.Y+y)*st + s.frame.Min.X*4
 		return s.canvas.Pix[off : off+(n-1)*st+fw4]
 	}
-	need := n * fw4
-	if s.scratch == nil {
-		if v, ok := scratchPool.Get().(*[]byte); ok {
-			s.scratch = v
-		} else {
-			s.scratch = new([]byte)
-		}
-	}
-	if cap(*s.scratch) < need {
-		*s.scratch = make([]byte, need)
-	}
-	return (*s.scratch)[:need]
+	return takeScratch(&s.scratch, n*fw4)
 }
 
 // Stride implements Sink.
@@ -209,11 +198,10 @@ func (s *CanvasSink) Commit(y, n int) error {
 			copy(s.canvas.Pix[o:o+w4], src[so:so+w4])
 		}
 	}
-	if y+n >= s.need && s.scratch != nil {
+	if y+n >= s.need {
 		// Done (a decoder may still deliver rows past the canvas, which
 		// take a buffer again and give it back here).
-		scratchPool.Put(s.scratch)
-		s.scratch = nil
+		putScratch(&s.scratch)
 	}
 	return nil
 }
@@ -221,15 +209,28 @@ func (s *CanvasSink) Commit(y, n int) error {
 // NeedRows implements Sink.
 func (s *CanvasSink) NeedRows() int { return s.need }
 
+// rowsBatchBytes bounds the batches of canvas rows that FrameRows hands
+// its output sink: at most this many bytes, or one row. The output sink
+// takes scratch memory for each batch, and a canvas can be 1<<24 pixels
+// wide, 64 MiB a row, where a row of a still picture is at most 64 KiB. A
+// variable so that tests can lower it.
+var rowsBatchBytes = 1 << 20
+
 // FrameRows feeds a canvas of transparent black with one frame on it to the
 // sink that NewSink returns for Params whose SrcW and SrcH are the canvas
 // size, without the canvas: it makes up the rows of the canvas one batch
 // at a time, in order. FrameRows is the sink of the frame decoder: the rows
 // of the frame go into the output sink's own buffer, at the frame's
 // columns, and FrameRows clears the columns beside the frame before
-// committing them. Fill feeds the rows above and below the frame. It needs
-// no memory besides that of the output sink (O(width) rows, and the output
-// image).
+// committing them. Fill feeds the rows above and below the frame.
+//
+// Every batch that FrameRows hands the output sink holds at most
+// rowsBatchBytes of canvas rows, or one row. A batch of the frame decoder
+// that would take more (a canvas much wider than the frame) goes through
+// scratch rows of the frame's width instead, which Commit copies into
+// smaller batches. So FrameRows needs no memory besides O(width) rows of
+// the canvas and of the frame, and the output sink's (the output image,
+// the rescaler).
 //
 // FrameRows implements PremultipliedSink for the frame decoder when the
 // output sink premultiplies (Scale with Premultiply): see
@@ -243,6 +244,8 @@ type FrameRows struct {
 	need          int             // the rows of the frame needed
 	done          bool            // the frame is done, or not needed
 	buf           []byte          // out's buffer for the frame's rows
+	own           bool            // the last Buffer call returned scratch
+	scratch       *[]byte         // rows of the frame's width, from scratchPool
 }
 
 // NewFrameRows returns the FrameRows of a frame of rectangle frame on the
@@ -274,7 +277,7 @@ func (s *FrameRows) Fill(n int) (bool, error) {
 	if !s.done {
 		end = min(end, s.frame.Min.Y)
 	}
-	n = min(n, end-s.next)
+	n = min(n, s.batch(), end-s.next)
 	if n <= 0 {
 		return false, nil
 	}
@@ -292,19 +295,37 @@ func (s *FrameRows) Fill(n int) (bool, error) {
 
 // Done marks the frame done: Fill then feeds the rows below it, and any
 // row of the frame that the decoder did not deliver, as transparent rows.
-func (s *FrameRows) Done() { s.done = true }
+func (s *FrameRows) Done() {
+	s.done = true
+	putScratch(&s.scratch)
+}
+
+// batch returns the most canvas rows that FrameRows hands the output sink
+// at once: rowsBatchBytes of them, at least one.
+func (s *FrameRows) batch() int { return max(1, rowsBatchBytes/s.out.Stride()) }
 
 // Buffer implements Sink. The rows above the frame must have been fed
 // (Fill) first.
 func (s *FrameRows) Buffer(y, n int) []byte {
+	fw4 := s.frame.Dx() * 4
+	if s.own = n > s.batch(); s.own {
+		// Too many canvas rows for one batch: rows of the frame's width,
+		// which Commit hands over in batches.
+		return takeScratch(&s.scratch, n*fw4)
+	}
 	st := s.out.Stride()
 	s.buf = s.out.Buffer(s.frame.Min.Y+y, n)
 	x4 := s.frame.Min.X * 4
-	return s.buf[x4 : x4+(n-1)*st+s.frame.Dx()*4]
+	return s.buf[x4 : x4+(n-1)*st+fw4]
 }
 
 // Stride implements Sink.
-func (s *FrameRows) Stride() int { return s.out.Stride() }
+func (s *FrameRows) Stride() int {
+	if s.own {
+		return s.frame.Dx() * 4
+	}
+	return s.out.Stride()
+}
 
 // AcceptPremultiplied implements PremultipliedSink. The output sink accepts
 // premultiplied rows only before its first row (scaleSink), but the rows
@@ -325,10 +346,49 @@ func (s *FrameRows) AcceptPremultiplied() bool {
 
 // Commit implements Sink.
 func (s *FrameRows) Commit(y, n int) error {
+	cy := s.frame.Min.Y + y
+	s.next = max(s.next, cy+n)
+	var err error
+	if s.own {
+		err = s.commitScratch(cy, n)
+	} else {
+		s.clearBeside(s.buf, n)
+		err = s.out.Commit(cy, n)
+	}
+	if y+n >= s.need {
+		// Done (rows past the bottom take a buffer again and give it
+		// back here).
+		putScratch(&s.scratch)
+	}
+	return err
+}
+
+// commitScratch hands the n rows of the frame in scratch, from canvas row
+// cy, to the output sink, in batches.
+func (s *FrameRows) commitScratch(cy, n int) error {
+	src, fw4, x0 := *s.scratch, s.frame.Dx()*4, s.frame.Min.X*4
+	for i, k := 0, s.batch(); i < n; i += k {
+		m := min(k, n-i)
+		b := s.out.Buffer(cy+i, m)
+		st := s.out.Stride()
+		for r := range m {
+			copy(b[r*st+x0:r*st+x0+fw4], src[(i+r)*fw4:])
+		}
+		s.clearBeside(b, m)
+		if err := s.out.Commit(cy+i, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// clearBeside clears the columns beside the frame, inside the crop, in the
+// n rows of b, a buffer of the output sink.
+func (s *FrameRows) clearBeside(b []byte, n int) {
 	st := s.out.Stride()
 	x0, x1 := s.frame.Min.X*4, s.frame.Max.X*4
 	for r := range n {
-		row := s.buf[r*st : r*st+st]
+		row := b[r*st : r*st+st]
 		if s.left4 < x0 {
 			clear(row[s.left4:x0])
 		}
@@ -336,9 +396,6 @@ func (s *FrameRows) Commit(y, n int) error {
 			clear(row[x1:s.right4])
 		}
 	}
-	cy := s.frame.Min.Y + y
-	s.next = max(s.next, cy+n)
-	return s.out.Commit(cy, n)
 }
 
 // NeedRows implements Sink.

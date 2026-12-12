@@ -137,6 +137,12 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 	return s, s.image, nil
 }
 
+// CheckImageSize reports the VP8_STATUS_OUT_OF_MEMORY error of NewSink for
+// a w x h image that libwebp would refuse to allocate: for the canvas of an
+// animation, which libwebp's WebPAnimDecoderNew allocates whatever the
+// output is.
+func CheckImageSize(w, h int) error { return checkImageSize(w, h) }
+
 // checkImageSize reports an OutOfMemory error for output images libwebp
 // would refuse to allocate.
 func checkImageSize(w, h int) error {
@@ -251,26 +257,32 @@ func (b *base) Stride() int { return b.srcStride }
 func (b *base) NeedRows() int { return b.bottom }
 
 // scratchRows returns a scratch buffer for n full-width rows.
-func (b *base) scratchRows(n int) []byte {
-	need := n * b.srcStride
-	if b.scratch == nil {
-		if v, ok := scratchPool.Get().(*[]byte); ok {
-			b.scratch = v
-		} else {
-			b.scratch = new([]byte)
-		}
-	}
-	if cap(*b.scratch) < need {
-		*b.scratch = make([]byte, need)
-	}
-	return (*b.scratch)[:need]
-}
+func (b *base) scratchRows(n int) []byte { return takeScratch(&b.scratch, n*b.srcStride) }
 
 // release returns the scratch buffer to the pool.
-func (b *base) release() {
-	if b.scratch != nil {
-		scratchPool.Put(b.scratch)
-		b.scratch = nil
+func (b *base) release() { putScratch(&b.scratch) }
+
+// takeScratch returns n bytes of the scratch buffer *p, which it takes from
+// scratchPool first when *p is nil, and grows if needed.
+func takeScratch(p **[]byte, n int) []byte {
+	if *p == nil {
+		if v, ok := scratchPool.Get().(*[]byte); ok {
+			*p = v
+		} else {
+			*p = new([]byte)
+		}
+	}
+	if cap(**p) < n {
+		**p = make([]byte, n)
+	}
+	return (**p)[:n]
+}
+
+// putScratch gives the scratch buffer *p, if any, back to scratchPool.
+func putScratch(p **[]byte) {
+	if *p != nil {
+		scratchPool.Put(*p)
+		*p = nil
 	}
 }
 
