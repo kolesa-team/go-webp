@@ -27,12 +27,14 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // TestNewDecoderBytes checks that NewDecoderBytes accepts and rejects every
@@ -61,18 +63,20 @@ func TestNewDecoderBytes(t *testing.T) {
 	}
 }
 
-// outcomes is what the decode methods of a Decoder return, for comparing
-// two Decoders.
+// outcomes is what the decode methods and Metadata of a Decoder return, for
+// comparing two Decoders.
 type outcomes struct {
 	rgba, into *image.NRGBA
 	ycc        *image.NYCbCrA
 	err        [3]string // of Decode, DecodeInto and DecodeNYCbCrA
+	meta       utils.Metadata
 }
 
 // decodeEach decodes with Decode, DecodeInto (into a dirty buffer large
-// enough for the output, if any) and DecodeNYCbCrA.
+// enough for the output, if any) and DecodeNYCbCrA, and calls Metadata.
 func decodeEach(d *Decoder) outcomes {
 	var o outcomes
+	o.meta = d.Metadata()
 	errText := func(err error) string {
 		if err == nil {
 			return ""
@@ -105,6 +109,9 @@ func (o outcomes) diff(want outcomes) string {
 	}
 	if (o.ycc == nil) != (want.ycc == nil) || o.ycc != nil && !sameNYCbCrA(o.ycc, want.ycc) {
 		return "DecodeNYCbCrA: planes differ"
+	}
+	if !sameMetadata(o.meta, want.meta) {
+		return "Metadata differs"
 	}
 	return ""
 }
@@ -172,10 +179,13 @@ func TestNewDecoderBytesDecode(t *testing.T) {
 // TestNewDecoderBytesAliasing checks the contract of NewDecoderBytes with
 // every decode method and the option sets of the output-reuse tests, on
 // pictures with every kind of alpha (an unfiltered raw ALPH chunk is the
-// alpha plane itself): the Decoder reads the caller's slice and never
-// writes to it or to its spare capacity, the decoded images do not share
-// memory with it (they survive every byte of it being changed), and once
-// the decodes have returned it can hold the next picture.
+// alpha plane itself) and with ICCP, EXIF and XMP chunks: the Decoder
+// reads the caller's slice and never writes to it or to its spare
+// capacity, the decoded images and the slices of Metadata do not share
+// memory with it (they survive every byte of it being changed; a change
+// to the slices of Metadata, or an append to them, leaves it alone and
+// does not show in the next call), and once the decodes have returned it
+// can hold the next picture.
 func TestNewDecoderBytesAliasing(t *testing.T) {
 	files := map[string][]byte{}
 	for _, name := range []string{"m4_q75.webp", "100x150_lossless.webp", "100x150_lossy.webp"} {
@@ -183,6 +193,12 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 	}
 	for name, data := range alphaFiles(t, 67, 45) {
 		files[name] = data
+	}
+	for _, name := range []string{
+		"../internal/container/testdata/meta_exif.webp", "../internal/container/testdata/meta_xmp.webp",
+		"testdata/webpmux_lossy.webp", "testdata/webpmux_alpha.webp", "testdata/webpmux_lossless.webp",
+	} {
+		files[filepath.Base(name)] = readPath(t, name)
 	}
 	size := 0
 	for _, data := range files {
@@ -195,6 +211,10 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 			{Crop: image.Rect(3, 5, f.Width/2, f.Height/2)}, {Scale: image.Rect(0, 0, 40, 30)}}
 		for _, o := range opts {
 			want := decodeEach(newDec(t, data, o))
+			if m := want.meta; (strings.HasPrefix(name, "meta_") || strings.HasPrefix(name, "webpmux_")) &&
+				m.ICCProfile == nil && m.EXIF == nil && m.XMP == nil {
+				t.Fatalf("%s: no metadata", name)
+			}
 			in := withSpare(data)
 			buf = append(buf[:0], in[:cap(in)]...)[:len(data)]
 			orig := bytes.Clone(buf[:cap(buf)])
@@ -215,12 +235,30 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 				t.Fatalf("%s %+v: the decode changed its input", name, o)
 			}
 
+			// The slices of Metadata belong to the caller: changing them,
+			// and appending to them, leaves the input alone, and the next
+			// call returns the chunks as they are in the input.
+			m := d.Metadata()
+			for _, s := range [][]byte{m.ICCProfile, m.EXIF, m.XMP} {
+				for i := range s {
+					s[i] ^= 0xff
+				}
+				_ = append(s, make([]byte, 64)...)
+			}
+			if !bytes.Equal(buf[:cap(buf)], orig) {
+				t.Fatalf("%s %+v: a change to the slices of Metadata changed the input", name, o)
+			}
+			if !sameMetadata(d.Metadata(), want.meta) {
+				t.Fatalf("%s %+v: a change to the slices of Metadata shows in the next call", name, o)
+			}
+
 			// The Decoder is done: change every byte of the input. The
-			// decoded images must not change.
+			// decoded images and the slices of Metadata must not change.
 			keep := []string{string(got.rgba.Pix), string(got.into.Pix), string(ctxImg.Pix)}
 			if got.ycc != nil {
 				keep = append(keep, string(got.ycc.Y), string(got.ycc.Cb), string(got.ycc.Cr), string(got.ycc.A))
 			}
+			keep = append(keep, string(got.meta.ICCProfile), string(got.meta.EXIF), string(got.meta.XMP))
 			for i := range buf[:cap(buf)] {
 				buf[:cap(buf)][i] ^= 0xff
 			}
@@ -228,9 +266,10 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 			if got.ycc != nil {
 				now = append(now, string(got.ycc.Y), string(got.ycc.Cb), string(got.ycc.Cr), string(got.ycc.A))
 			}
+			now = append(now, string(got.meta.ICCProfile), string(got.meta.EXIF), string(got.meta.XMP))
 			for i := range keep {
 				if keep[i] != now[i] {
-					t.Fatalf("%s %+v: decoded image %d shares memory with the input", name, o, i)
+					t.Fatalf("%s %+v: decoded image or metadata %d shares memory with the input", name, o, i)
 				}
 			}
 		}
@@ -238,7 +277,7 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 
 	// The same buffer holds the next picture once the previous decode has
 	// returned.
-	names := []string{"m4_q75.webp", "100x150_lossless.webp", "100x150_lossy.webp", "67x45 comp0 filter0"}
+	names := []string{"m4_q75.webp", "webpmux_lossy.webp", "100x150_lossless.webp", "100x150_lossy.webp", "67x45 comp0 filter0", "meta_exif.webp"}
 	var dst *image.NRGBA
 	for i := range 2 * len(names) {
 		data := files[names[i%len(names)]]
@@ -252,6 +291,9 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 		}
 		if want := decode(t, data, nil); !bytes.Equal(dst.Pix, want.Pix) || dst.Rect != want.Rect {
 			t.Fatalf("%s decoded from a reused buffer: pixels differ", names[i%len(names)])
+		}
+		if want := newDec(t, data, nil).Metadata(); !sameMetadata(d.Metadata(), want) {
+			t.Fatalf("%s from a reused buffer: Metadata differs", names[i%len(names)])
 		}
 	}
 }
@@ -307,10 +349,10 @@ func TestNewDecoderBytesOverlap(t *testing.T) {
 	}
 }
 
-// TestNewDecoderBytesShared decodes the same input with several Decoders on
-// several goroutines at once, as a server decoding pictures from a cache
-// would: they only read it (go test -race -tags purego also sees the
-// accesses that assembly makes otherwise).
+// TestNewDecoderBytesShared decodes the same input, and reads its metadata,
+// with several Decoders on several goroutines at once, as a server
+// decoding pictures from a cache would: they only read it (go test -race
+// -tags purego also sees the accesses that assembly makes otherwise).
 func TestNewDecoderBytesShared(t *testing.T) {
 	alpha := alphaFiles(t, 67, 45)
 	for name, data := range map[string][]byte{
@@ -318,6 +360,7 @@ func TestNewDecoderBytesShared(t *testing.T) {
 		"100x150_lossless.webp": readFile(t, "100x150_lossless.webp"),
 		"raw alpha":             alpha["67x45 comp0 filter0"],
 		"lossless alpha":        alpha["67x45 comp1 filter2"],
+		"webpmux_alpha.webp":    readPath(t, "testdata/webpmux_alpha.webp"),
 	} {
 		want := decodeEach(newDec(t, data, nil))
 		var wg sync.WaitGroup
@@ -343,11 +386,16 @@ func TestNewDecoderBytesShared(t *testing.T) {
 
 // TestNewDecoderBytesAllocs checks that NewDecoderBytes does not copy its
 // input: it allocates the same few small objects whatever the size of the
-// picture, where NewDecoder allocates a copy of it, and a DecodeInto into a
-// large enough image then allocates nothing in proportion to the input.
+// picture (and whatever metadata it holds: Metadata copies the chunks only
+// when called), where NewDecoder allocates a copy of it, and a DecodeInto
+// into a large enough image then allocates nothing in proportion to the
+// input.
 func TestNewDecoderBytesAllocs(t *testing.T) {
-	for _, file := range []string{"m4_q75.webp", "webp-logo-lossy.webp", "webp-logo-lossless.webp"} {
-		data := readFile(t, file)
+	for _, file := range []string{
+		"../test_data/images/m4_q75.webp", "../test_data/images/webp-logo-lossy.webp",
+		"../test_data/images/webp-logo-lossless.webp", "testdata/webpmux_lossy.webp",
+	} {
+		data := readPath(t, file)
 		o := &Options{}
 		newBytes := func() {
 			if _, err := NewDecoderBytes(data, o); err != nil {
@@ -375,6 +423,9 @@ func TestNewDecoderBytesAllocs(t *testing.T) {
 
 		if raceEnabled {
 			continue // sync.Pool drops the decoders' state at random
+		}
+		if len(data) < 16<<10 {
+			continue // the few hundred bytes of the whole call are more than len(data)/8
 		}
 		// The whole call, after the output and the internal pools have
 		// been warmed up: the least of a few attempts (see

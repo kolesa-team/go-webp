@@ -209,10 +209,11 @@ few hundred bytes per picture instead of about the size of the file
 the lossy+alpha logo, 90 656 → 496 for the lossless logo; 2 allocations
 fewer; `UseThreads` adds up to 3 KB for its goroutines). The decoder
 never writes to `data` but reads it again on every decode (`Decode`,
-`DecodeInto`, `DecodeYCbCr` and their variants), so do not modify `data`
-until the last of these calls has returned; several decoders, on any
-goroutines, may read the same `data` at once. Then it can be reused, for
-example for the next picture: decoded images never share memory with it.
+`DecodeInto`, `DecodeYCbCr` and their variants, and `Metadata`), so do
+not modify `data` until the last of these calls has returned; several
+decoders, on any goroutines, may read the same `data` at once. Then it
+can be reused, for example for the next picture: decoded images never
+share memory with it.
 
 #### Decode to Y'CbCr
 `(*decoder.Decoder).DecodeYCbCr()` returns the 4:2:0 planes of a lossy

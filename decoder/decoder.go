@@ -122,14 +122,15 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 //
 // The Decoder never writes to data (nor past its length), but reads it
 // again on every decode (Decode, DecodeInto, DecodeYCbCr and their
-// variants), so data must not be modified while the Decoder is in use,
-// until the last of these calls has returned; a change during a call is
-// also a data race. DecodeInto does not write to data either when its dst
-// shares memory with it: only the bytes of dst.Pix before data are used,
-// and a new buffer is allocated if they are too few. Several Decoders may read the same data at once, on any
-// goroutines. Once they are done, data may be reused, for example for the
-// next picture: decoded images never share memory with data, and nothing
-// but the Decoders refer to it.
+// variants, and Metadata), so data must not be modified while the Decoder
+// is in use, until the last of these calls has returned; a change during a
+// call is also a data race. DecodeInto does not write to data either when
+// its dst shares memory with it: only the bytes of dst.Pix before data are
+// used, and a new buffer is allocated if they are too few. Several Decoders
+// may read the same data at once, on any goroutines. Once they are done,
+// data may be reused, for example for the next picture: decoded images and
+// metadata never share memory with data, and nothing but the Decoders refer
+// to it.
 func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
 	// The full slice expression keeps the Decoder off the spare capacity
 	// of data, which the caller may be using.
