@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
@@ -734,4 +735,57 @@ func TestContractK5Incomplete(t *testing.T) {
 	if checked < 1000 {
 		t.Errorf("%d option sets checked", checked)
 	}
+}
+
+// TestDecodePosterOwnsOutput checks that a poster shares no memory with
+// the internal pools or with another poster: posters of every path (frame
+// 1 on the whole canvas or not, lossy and lossless; Crop alone, Flip,
+// Scale; with threads or not) are kept, then all are decoded again a few
+// times, and the kept ones must not have changed.
+func TestDecodePosterOwnsOutput(t *testing.T) {
+	type kept struct {
+		name string
+		img  *image.NRGBA
+		pix  []byte
+	}
+	var all []kept
+	decodeAll := func(keep bool) {
+		for _, file := range []string{"mux_wide_lossy_full.webp", "mux_wide_lossy.webp", "seq_lossless_exact.webp"} {
+			data := readPath(t, filepath.Join(animDir, file))
+			for _, o := range []Options{{}, {Crop: cropOpt(5, 3, 51, 41)}, {Flip: true}, {Scale: image.Rect(0, 0, 90, 70)}, {UseThreads: true}, {Scale: image.Rect(0, 0, 90, 70), UseThreads: true}} {
+				img, err := newDec(t, data, &o).Decode()
+				if err != nil {
+					t.Fatalf("%s %+v: %v", file, o, err)
+				}
+				if keep {
+					nrgba := img.(*image.NRGBA)
+					name := fmt.Sprintf("%s crop %v scale %v flip %v threads %v", file, o.Crop, o.Scale, o.Flip, o.UseThreads)
+					all = append(all, kept{name, nrgba, bytes.Clone(nrgba.Pix)})
+				}
+			}
+		}
+	}
+	decodeAll(true)
+	for range 3 {
+		decodeAll(false)
+	}
+	for i, k := range all {
+		if !bytes.Equal(k.img.Pix, k.pix) {
+			t.Errorf("%s: the poster changed after other decodes", k.name)
+		}
+		for _, other := range all[:i] {
+			if overlaps(k.img.Pix, other.img.Pix) {
+				t.Errorf("%s and %s share memory", k.name, other.name)
+			}
+		}
+	}
+}
+
+// overlaps reports whether a and b share memory.
+func overlaps(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	pa, pb := uintptr(unsafe.Pointer(unsafe.SliceData(a))), uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return pa < pb+uintptr(len(b)) && pb < pa+uintptr(len(a))
 }

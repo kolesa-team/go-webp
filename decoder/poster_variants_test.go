@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"image"
 	"math/rand/v2"
+	"os"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/status"
@@ -35,11 +36,13 @@ import (
 // the fixtures of animDir do not show, with the outcome libwebp 1.6.0's
 // WebPAnimDecoder gives it (TestInteropPosterVariants checks it against
 // anim_raw): the code of the refusal, or 0 when frame 1 comes out, the
-// same as the poster of the file named by same (when not empty).
+// same as the poster of the file named by same (when not empty). noAlpha
+// marks the files whose VP8X alpha flag is off.
 type posterVariant struct {
-	data []byte
-	code utils.VP8StatusCode
-	same string
+	data    []byte
+	code    utils.VP8StatusCode
+	same    string
+	noAlpha bool
 }
 
 // posterVariants returns the crafted animations by name: lossless and
@@ -51,10 +54,16 @@ type posterVariant struct {
 //     which the poster does not read: accepted);
 //   - the last frame cut short, the RIFF size unchanged (NOT_ENOUGH_DATA);
 //   - 16 bytes after the RIFF chunk (dropped by the demuxer: accepted);
-//   - the alpha flag of VP8X off while frame 1 does not cover the canvas,
-//     as img2webp writes for a picture with a transparent background
+//   - the alpha flag of VP8X off while frame 1 does not cover the canvas
 //     (accepted: HasAlpha is false, and the poster has alpha 0 around
 //     frame 1, contract K9).
+//
+// The last case is what img2webp writes for pictures with a transparent
+// background, as testdata/poster/img2webp_transparent_*.webp show (also
+// returned): two 64x48 PNG pictures, transparent but for an opaque 24x18
+// box at (20, 12) and then at (24, 16), through img2webp 1.6.0 with
+// -lossy and with -lossless. img2webp crops frame 1 to the box and writes
+// no alpha flag, since no frame has alpha.
 func posterVariants(t testing.TB) map[string]posterVariant {
 	r := rand.New(rand.NewPCG(7, 8))
 	picture := func(w, h int) *image.NRGBA {
@@ -105,7 +114,12 @@ func posterVariants(t testing.TB) map[string]posterVariant {
 		out[base+", 16 bytes after RIFF"] = posterVariant{data: append(bytes.Clone(good), make([]byte, 16)...), same: base}
 		noAlpha := bytes.Clone(good)
 		noAlpha[20] &^= 0x10 // the alpha flag of VP8X
-		out[base+", alpha flag off"] = posterVariant{data: noAlpha, same: base}
+		out[base+", alpha flag off"] = posterVariant{data: noAlpha, same: base, noAlpha: true}
+		data, err := os.ReadFile("testdata/poster/img2webp_transparent_" + f1.name + ".webp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["img2webp "+f1.name] = posterVariant{data: data, noAlpha: true}
 	}
 	return out
 }
@@ -126,8 +140,8 @@ func TestDecodePosterVariants(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || img.Bounds() != image.Rect(0, 0, 96, 64) {
-			t.Errorf("%s: %v, want a 96x64 poster", name, err)
+		if f := d.GetFeatures(); err != nil || img.Bounds() != image.Rect(0, 0, f.Width, f.Height) || !f.HasAnimation {
+			t.Errorf("%s: %v, want a poster of the canvas size", name, err)
 			continue
 		}
 		pix := img.(*image.NRGBA).Pix
@@ -140,7 +154,7 @@ func TestDecodePosterVariants(t *testing.T) {
 				t.Errorf("%s: not the poster of %s (%v)", name, v.same, err)
 			}
 		}
-		if hasAlpha := d.GetFeatures().HasAlpha; hasAlpha == bytes.HasSuffix([]byte(name), []byte("alpha flag off")) {
+		if hasAlpha := d.GetFeatures().HasAlpha; hasAlpha == v.noAlpha {
 			t.Errorf("%s: HasAlpha %v", name, hasAlpha)
 		}
 	}

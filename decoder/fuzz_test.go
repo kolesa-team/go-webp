@@ -66,6 +66,9 @@ func FuzzDecode(f *testing.F) {
 	for _, a := range animParseRefused(3, 2) {
 		f.Add(a.data, uint8(0), uint16(0), uint16(0))
 	}
+	for _, v := range posterVariants(f) {
+		f.Add(v.data, uint8(0), uint16(0), uint16(0))
+	}
 	// Large canvases with a small frame 1, at the origin and far from it.
 	tiny := riffChunk("VP8L", vp8lSolid(3, 2))
 	f.Add(animFile(4096, 2048, animFrame{0, 0, 3, 2, tiny}), uint8(0), uint16(0), uint16(0))
