@@ -394,13 +394,19 @@ func sameResult(d *Decoder, err error, want *Decoder, wantErr error) string {
 }
 
 // streamCorpus returns valid, truncated, mutated, animated, raw and
-// non-WebP inputs, by name.
+// non-WebP inputs, by name. The animations are the fixtures of animDir
+// and internal/container/testdata/anim.webp.
 func streamCorpus(t *testing.T) map[string][]byte {
 	t.Helper()
 	files, _ := filepath.Glob("../test_data/images/*.webp")
 	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
 	files = append(files, more...)
 	more, _ = filepath.Glob("testdata/*.webp")
+	files = append(files, more...)
+	more, _ = filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(more) == 0 {
+		t.Fatalf("no animated fixtures in %s", animDir)
+	}
 	files = append(files, more...)
 	in := map[string][]byte{}
 	for _, name := range files {

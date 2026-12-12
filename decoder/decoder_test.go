@@ -385,7 +385,10 @@ func TestDecoder_Errors(t *testing.T) {
 		}
 	})
 	t.Run("animation", func(t *testing.T) {
-		// RIFF + VP8X with the animation flag + an empty ANIM chunk.
+		// RIFF + VP8X with the animation flag + an empty ANIM chunk, no
+		// frame: libwebp's demuxer refuses it, and so does the poster
+		// (v2.1.0 and earlier refused every animation with
+		// VP8_STATUS_UNSUPPORTED_FEATURE).
 		anim := []byte("RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x09\x00\x00\x09\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 		anim[4] = byte(len(anim) - 8)
 		d, err := NewDecoder(bytes.NewReader(anim), nil)
@@ -399,7 +402,7 @@ func TestDecoder_Errors(t *testing.T) {
 			t.Errorf("Width = %d, want 10", got)
 		}
 		_, err = d.Decode()
-		if want := "cannot decode picture: VP8_STATUS_UNSUPPORTED_FEATURE"; err == nil || err.Error() != want {
+		if want := "cannot decode picture: VP8_STATUS_BITSTREAM_ERROR"; err == nil || err.Error() != want {
 			t.Fatalf("Decode: error %v, want %q", err, want)
 		}
 	})

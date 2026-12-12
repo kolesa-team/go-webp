@@ -34,7 +34,10 @@ import (
 // dst is treated as raw memory: its previous Rect and Stride are ignored.
 // For an output of w x h pixels (after cropping and scaling), when
 // cap(dst.Pix) >= 4*w*h the pixels are written to dst.Pix[:4*w*h] without
-// allocating or clearing anything; otherwise a new buffer is allocated.
+// allocating or clearing anything (for an animated file whose first frame
+// does not cover the canvas, the pixels around it are set to transparent
+// black: the poster is the first frame on a transparent canvas); otherwise
+// a new buffer is allocated.
 // When dst.Pix (up to its capacity) shares memory with the data of
 // NewDecoderBytes, only its bytes before data count, so that data is never
 // written to. On
@@ -52,7 +55,8 @@ import (
 // when the area of the input (the frame of a still picture, the canvas of
 // an animation) exceeds Options.Limits.MaxPixels, also when dst is large
 // enough: the limit bounds the work, not only the memory. DecodeConfig
-// still reports that size.
+// still reports that size. For an animated file DecodeInto returns the
+// poster, as Decode does.
 //
 // The returned image is dst itself: decoding into dst again overwrites it.
 // dst must not be used by other goroutines during the call. A nil dst

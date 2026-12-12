@@ -33,14 +33,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // FuzzDecode feeds arbitrary files and options through the public decoder:
-// it must never panic or hang, whatever the input.
+// it must never panic or hang, whatever the input. Without Crop and Scale,
+// a decoded picture has the size GetFeatures (and so DecodeConfig) reports
+// (K4), and the poster of an animation is refused exactly when libwebp's
+// demuxer refuses the file (with its code) or frame 1 alone fails to
+// decode. A large canvas, like a large still picture, must cost little
+// through a 16x16 crop.
 func FuzzDecode(f *testing.F) {
 	files, _ := filepath.Glob("../test_data/images/*.webp")
 	files = append(files, "testdata/alpha_bomb_vp8_truncated.webp", "testdata/alpha_truncated_both.webp")
+	anim, _ := filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(anim) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
+	files = append(append(files, anim...), "../internal/container/testdata/anim.webp")
 	for _, name := range files {
 		data, err := os.ReadFile(name)
 		if err != nil || len(data) > 100<<10 {
@@ -54,6 +66,10 @@ func FuzzDecode(f *testing.F) {
 	for _, a := range animParseRefused(3, 2) {
 		f.Add(a.data, uint8(0), uint16(0), uint16(0))
 	}
+	// Large canvases with a small frame 1, at the origin and far from it.
+	tiny := riffChunk("VP8L", vp8lSolid(3, 2))
+	f.Add(animFile(4096, 2048, animFrame{0, 0, 3, 2, tiny}), uint8(0), uint16(0), uint16(0))
+	f.Add(animFile(8192, 8192, animFrame{8000, 6000, 3, 2, tiny}, animFrame{0, 0, 3, 2, tiny}), uint8(8), uint16(0), uint16(0))
 	f.Fuzz(func(t *testing.T, data []byte, flags uint8, crop, scale uint16) {
 		o := &Options{
 			BypassFiltering:        flags&1 != 0,
@@ -113,6 +129,14 @@ func FuzzDecode(f *testing.F) {
 		if err == nil && img.Bounds().Empty() {
 			t.Fatal("empty image without error")
 		}
+		if crop == 0 && scale == 0 {
+			if err == nil && img.Bounds() != image.Rect(0, 0, feat.Width, feat.Height) {
+				t.Fatalf("Decode bounds %v, GetFeatures %dx%d", img.Bounds(), feat.Width, feat.Height)
+			}
+			if feat.HasAnimation {
+				checkPosterVerdict(t, data, o, img, err)
+			}
+		}
 
 		// MaxPixels at the area of the input changes nothing; one pixel
 		// lower gives a *LimitError (K4). The one exception is a truncated
@@ -159,6 +183,32 @@ func FuzzDecode(f *testing.F) {
 			t.Fatal("empty Y'CbCr image without error")
 		}
 	})
+}
+
+// checkPosterVerdict checks the poster img, err of the animation data,
+// decoded with o (without Crop and Scale) under the default limits: it is
+// refused exactly when libwebp's demuxer refuses data, with the same code,
+// or when frame 1, decoded as a still picture with the codec options of o,
+// fails.
+func checkPosterVerdict(t *testing.T, data []byte, o *Options, img image.Image, err error) {
+	t.Helper()
+	dm, derr := container.DemuxFirst(data, nil)
+	if derr != nil {
+		if code, _ := StatusCode(err); code != status.CodeOf(derr) {
+			t.Fatalf("the demuxer refuses the file (%v), the poster: %v", derr, err)
+		}
+		return
+	}
+	fd, ferr := NewDecoderBytes(dm.First.Fragment, &Options{NoFancyUpsampling: o.NoFancyUpsampling, BypassFiltering: o.BypassFiltering})
+	if ferr == nil {
+		_, ferr = fd.Decode()
+	}
+	switch {
+	case ferr != nil && err == nil:
+		t.Fatalf("frame 1 fails alone (%v), the poster does not (%v)", ferr, img.Bounds())
+	case ferr == nil && err != nil:
+		t.Fatalf("frame 1 decodes alone, the poster fails: %v", err)
+	}
 }
 
 // errText is the text of err, "" for nil.
@@ -236,6 +286,11 @@ func FuzzNewDecoderBytes(f *testing.F) {
 	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
 	files = append(files, more...)
 	more, _ = filepath.Glob("testdata/*.webp")
+	files = append(files, more...)
+	more, _ = filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(more) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
 	files = append(files, more...)
 	for _, name := range files {
 		data, err := os.ReadFile(name)

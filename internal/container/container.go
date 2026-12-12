@@ -119,8 +119,12 @@ func (img *Image) Chunk() []byte {
 // WebPDecode): truncated chunks yield a NotEnoughData error.
 //
 // For animated files (VP8X with the animation flag) only Features is filled
-// and the payload slices are nil; the caller should report
-// status.Unsupported like libwebp's WebPDecode does.
+// and the payload slices are nil, where libwebp's WebPDecode reports
+// UNSUPPORTED_FEATURE: an animation is read with Demux or DemuxFirst, as
+// WebPAnimDecoder does, and each frame's Fragment with ParseInto. Parse is
+// no check of an animation: it walks the chunks after VP8X to the end of
+// the input and refuses some files that the demuxer accepts (with bytes
+// after the RIFF chunk).
 //
 // Errors are *status.Error with the code libwebp would return.
 func Parse(data []byte) (*Image, error) {

@@ -179,7 +179,8 @@ func TestNewDecoderBytesDecode(t *testing.T) {
 // TestNewDecoderBytesAliasing checks the contract of NewDecoderBytes with
 // every decode method and the option sets of the output-reuse tests, on
 // pictures with every kind of alpha (an unfiltered raw ALPH chunk is the
-// alpha plane itself) and with ICCP, EXIF and XMP chunks: the Decoder
+// alpha plane itself), with ICCP, EXIF and XMP chunks, and on animations
+// (their posters, with frame 1 on the whole canvas or not): the Decoder
 // reads the caller's slice and never writes to it or to its spare
 // capacity, the decoded images and the slices of Metadata do not share
 // memory with it (they survive every byte of it being changed; a change
@@ -199,6 +200,9 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 		"testdata/webpmux_lossy.webp", "testdata/webpmux_alpha.webp", "testdata/webpmux_lossless.webp",
 	} {
 		files[filepath.Base(name)] = readPath(t, name)
+	}
+	for _, name := range []string{"mux_wide_lossy_full.webp", "seq_lossless_exact.webp", "mux_wide_lossy.webp", "mux_keyframe_full.webp"} {
+		files["anim "+name] = readPath(t, filepath.Join(animDir, name))
 	}
 	size := 0
 	for _, data := range files {
@@ -302,11 +306,28 @@ func TestNewDecoderBytesAliasing(t *testing.T) {
 // a dst whose memory overlaps the data of NewDecoderBytes, as when one
 // buffer holds both: data is left as it was, so that the next decode of it
 // works too, and the bytes of dst before data are used when they are
-// enough (keeping the capacity of dst), a new buffer otherwise.
+// enough (keeping the capacity of dst), a new buffer otherwise. The
+// posters of animations go by the same rule, whether frame 1 covers the
+// canvas or not, through a canvas (Crop) or row by row (Scale, Flip).
 func TestNewDecoderBytesOverlap(t *testing.T) {
+	type input struct {
+		name string
+		data []byte
+		o    *Options
+	}
+	var inputs []input
 	for _, name := range []string{"m4_q75.webp", "100x150_lossless.webp", "100x150_lossy.webp", "webp-logo-lossy.webp", "webp-logo-lossless.webp"} {
-		data := readFile(t, name)
-		want := decode(t, data, nil)
+		inputs = append(inputs, input{name, readFile(t, name), nil})
+	}
+	for _, name := range []string{"mux_wide_lossy_full.webp", "seq_lossless_exact.webp", "mux_wide_lossy.webp", "mux_keyframe_full.webp"} {
+		data := readPath(t, filepath.Join(animDir, name))
+		for _, o := range []*Options{nil, {Crop: cropOpt(5, 3, 51, 41)}, {Scale: image.Rect(0, 0, 90, 70)}, {Flip: true}} {
+			inputs = append(inputs, input{name, data, o})
+		}
+	}
+	for _, c := range inputs {
+		name, data := c.name, c.data
+		want := decode(t, data, c.o)
 		n := len(want.Pix)
 		for _, layout := range []struct {
 			in, dst int // offsets in the buffer
@@ -320,7 +341,7 @@ func TestNewDecoderBytesOverlap(t *testing.T) {
 			buf := make([]byte, layout.in+len(data)+n)
 			in := buf[layout.in : layout.in+len(data)]
 			copy(in, data)
-			d, err := NewDecoderBytes(in, nil)
+			d, err := NewDecoderBytes(in, c.o)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -330,7 +351,7 @@ func TestNewDecoderBytesOverlap(t *testing.T) {
 			} {
 				dst := &image.NRGBA{Pix: buf[layout.dst:layout.dst]}
 				got, err := decodeInto(dst)
-				msg := fmt.Sprintf("%s, data at %d, dst at %d, call %d", name, layout.in, layout.dst, i)
+				msg := fmt.Sprintf("%s %+v, data at %d, dst at %d, call %d", name, c.o, layout.in, layout.dst, i)
 				if err != nil {
 					t.Fatalf("%s: %v", msg, err)
 				}
@@ -351,8 +372,9 @@ func TestNewDecoderBytesOverlap(t *testing.T) {
 
 // TestNewDecoderBytesShared decodes the same input, and reads its metadata,
 // with several Decoders on several goroutines at once, as a server
-// decoding pictures from a cache would: they only read it (go test -race
-// -tags purego also sees the accesses that assembly makes otherwise).
+// decoding pictures, or the posters of animations, from a cache would:
+// they only read it (go test -race -tags purego also sees the accesses
+// that assembly makes otherwise).
 func TestNewDecoderBytesShared(t *testing.T) {
 	alpha := alphaFiles(t, 67, 45)
 	for name, data := range map[string][]byte{
@@ -361,6 +383,8 @@ func TestNewDecoderBytesShared(t *testing.T) {
 		"raw alpha":             alpha["67x45 comp0 filter0"],
 		"lossless alpha":        alpha["67x45 comp1 filter2"],
 		"webpmux_alpha.webp":    readPath(t, "testdata/webpmux_alpha.webp"),
+		"anim lossy":            readPath(t, filepath.Join(animDir, "mux_wide_lossy.webp")),
+		"anim lossless":         readPath(t, filepath.Join(animDir, "seq_lossless_exact.webp")),
 	} {
 		want := decodeEach(newDec(t, data, nil))
 		var wg sync.WaitGroup
@@ -446,6 +470,46 @@ func TestNewDecoderBytesAllocs(t *testing.T) {
 		}
 		if least > limit {
 			t.Errorf("%s: NewDecoderBytes and DecodeInto allocate %d bytes per call, want <= %d", file, least, limit)
+		}
+	}
+
+	// The poster of an animation: the walk to its ANIM chunk in
+	// NewDecoderBytes allocates nothing, and the demuxer O(1), so a
+	// DecodeInto into a warm image costs what that of a still picture
+	// does, on the fast path (frame 1 on the whole canvas) and through a
+	// canvas, and with Scale its rescaler (about 2 KiB): an absolute
+	// bound, the files being small.
+	for _, name := range []string{"mux_wide_lossy_full.webp", "seq_lossless_exact.webp", "mux_wide_lossy.webp", "gif_lossy.webp"} {
+		data := readPath(t, filepath.Join(animDir, name))
+		for _, o := range []*Options{nil, {Scale: image.Rect(0, 0, 80, 48)}, {Crop: cropOpt(3, 3, 40, 30)}} {
+			newBytes := func() {
+				if _, err := NewDecoderBytes(data, o); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if a, b := testing.AllocsPerRun(100, newBytes), bytesPerCall(20, newBytes); a > 2 || b > 512 {
+				t.Errorf("%s %+v: NewDecoderBytes allocates %v times, %d bytes per call, want <= 2 and <= 512", name, o, a, b)
+			}
+			if raceEnabled {
+				continue
+			}
+			var dst image.NRGBA
+			var least uint64 = math.MaxUint64
+			const limit = 4 << 10
+			for attempt := 0; attempt < 5 && least > limit; attempt++ {
+				least = min(least, bytesPerCall(4, func() {
+					d, err := NewDecoderBytes(data, o)
+					if err == nil {
+						_, err = d.DecodeInto(&dst)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}))
+			}
+			if least > limit {
+				t.Errorf("%s %+v: NewDecoderBytes and DecodeInto allocate %d bytes per call, want <= %d", name, o, least, limit)
+			}
 		}
 	}
 }

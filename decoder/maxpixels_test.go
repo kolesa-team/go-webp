@@ -443,12 +443,13 @@ func TestMaxPixelsOrder(t *testing.T) {
 			}
 		}
 	}
-	// An animation: the canvas, right after VP8X, before container.Parse
-	// walks the rest of the file (which may refuse it). An animation
+	// An animation: the canvas, right after VP8X, before the demuxer
+	// walks the rest of the file (which may refuse it; container.Parse,
+	// which the poster does not use, refuses all of these). An animation
 	// without frames is no exception either: the truncated file of K4 is
 	// a still picture. At or under the bound, the result is that of
-	// NoLimit (but for the 65536x65535 canvas, which would take 16 GiB
-	// once animations decode).
+	// NoLimit (but for the 65536x65535 canvas, whose poster would take
+	// 16 GiB).
 	for _, size := range []image.Point{{65536, 65535}, {3, 2}} {
 		files := animParseRefused(size.X, size.Y)
 		files = append(files, struct {

@@ -72,13 +72,17 @@ func (d *Decoder) DecodeNYCbCrA() (*image.NYCbCrA, error) {
 }
 
 func (d *Decoder) decodeYUV(withAlpha bool) (*ycbcrSink, error) {
+	if d.features.HasAnimation {
+		// Before container.Parse, which refuses some animations that
+		// libwebp's demuxer accepts (bytes after the RIFF chunk): an
+		// animation, as GetFeatures reports it, has no Y'CbCr form.
+		return nil, status.Unsupported("animated WebP has no Y'CbCr form: Decode returns its poster")
+	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case parsed.HasAnimation:
-		return nil, status.Unsupported("animated WebP is not supported")
 	case parsed.VP8L != nil:
 		return nil, status.Unsupported("lossless pictures have no Y'CbCr form")
 	case parsed.ALPH != nil && !withAlpha:

@@ -43,7 +43,7 @@ import (
 // decodeIdentityDirs are the directories (from the repository root) whose
 // .webp files TestDecodeIdentity decodes: stills of every kind (lossy with
 // and without alpha, lossless, raw-looking and VP8X files, broken ones),
-// and the animated fixtures, which Decode refuses.
+// and the animated fixtures, whose posters Decode returns.
 var decodeIdentityDirs = []string{
 	"test_data/images",
 	"decoder/testdata",
@@ -293,55 +293,59 @@ func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *O
 
 // decodeIdentity holds, for each file of decodeIdentityFiles, the first 8
 // bytes of the SHA-256 of what TestDecodeIdentity writes for it, as the
-// release branch decoded it before decodeFrame (8f8f3bc). One hash has
-// changed since, on purpose: craft_zero_frames.webp, whose corrupted copy
-// with the byte at len/3 flipped declares an animation canvas of 356518912
-// pixels, which the default MaxPixels (1<<28) now refuses with a
-// *LimitError (VP8_STATUS_OUT_OF_MEMORY) before parsing, where 8f8f3bc
-// said that animations are not supported.
+// release branch decoded it before decodeFrame (8f8f3bc). The hashes of
+// the animated files have changed since, on purpose: 8f8f3bc said that
+// animations are not supported, and row 1.7 decodes their posters (frame
+// 1 on a transparent canvas, the first image of libwebp's WebPAnimDecoder,
+// which TestDecodePoster checks against anim_raw), with the errors of the
+// demuxer for the files it refuses. The default MaxPixels (1<<28) refuses
+// the corrupted copy of craft_zero_frames.webp with the byte at len/3
+// flipped, which declares a canvas of 356518912 pixels, with a
+// *LimitError (VP8_STATUS_OUT_OF_MEMORY) before the demuxer runs. The
+// hashes of the still pictures are those of 8f8f3bc.
 var decodeIdentity = map[string]string{
 	"decoder/testdata/alpha_bomb_vp8_truncated.webp":            "11b26fdadff761b6",
 	"decoder/testdata/alpha_truncated_both.webp":                "56a8693cdfa32c91",
-	"decoder/testdata/anim/craft_alph_unknown_vp8.webp":         "6d3b2b873cf898e3",
-	"decoder/testdata/anim/craft_alph_vp8l.webp":                "b85e2ce22019d115",
+	"decoder/testdata/anim/craft_alph_unknown_vp8.webp":         "a5590fa35e9527ef",
+	"decoder/testdata/anim/craft_alph_vp8l.webp":                "10268d32218f7b9d",
 	"decoder/testdata/anim/craft_anim_flag_off.webp":            "862aad20cf1175d2",
-	"decoder/testdata/anim/craft_anmf_dims_mismatch.webp":       "7e8bc7f9fd377e16",
-	"decoder/testdata/anim/craft_frame_exceeds_canvas.webp":     "c6776217a20c1f90",
-	"decoder/testdata/anim/craft_no_anim_chunk.webp":            "6b787f704e64516e",
-	"decoder/testdata/anim/craft_offset_exceeds_canvas.webp":    "7e8bc7f9fd377e16",
-	"decoder/testdata/anim/craft_truncated.webp":                "6725a765b5b13992",
-	"decoder/testdata/anim/craft_unknown_in_anmf.webp":          "b85e2ce22019d115",
-	"decoder/testdata/anim/craft_vp8l_alpha_hint_off.webp":      "d626a98e55d8bef0",
-	"decoder/testdata/anim/craft_vp8l_alpha_hint_off_sub.webp":  "7e8bc7f9fd377e16",
-	"decoder/testdata/anim/craft_vp8l_garbage_frame1.webp":      "6c35af8ad89ade80",
-	"decoder/testdata/anim/craft_vp8l_garbage_frame2.webp":      "7e8bc7f9fd377e16",
-	"decoder/testdata/anim/craft_vp8x_alpha_flag_off.webp":      "b5e520d50c6fdfa0",
-	"decoder/testdata/anim/craft_zero_frames.webp":              "3bf092b6490b019e",
-	"decoder/testdata/anim/gif_lossy.webp":                      "ea0058e2c9f9aadb",
-	"decoder/testdata/anim/mux_bg_then_fa.webp":                 "d626a98e55d8bef0",
-	"decoder/testdata/anim/mux_blend_over_opaque.webp":          "7e8bc7f9fd377e16",
-	"decoder/testdata/anim/mux_blend_translucent.webp":          "12dee823abc72019",
-	"decoder/testdata/anim/mux_durations_loop_bg.webp":          "05f4e3e5b7b67cac",
-	"decoder/testdata/anim/mux_findblendrange.webp":             "d626a98e55d8bef0",
-	"decoder/testdata/anim/mux_keyframe_dispose.webp":           "6c35af8ad89ade80",
-	"decoder/testdata/anim/mux_keyframe_full.webp":              "2af5c44395b8af9a",
-	"decoder/testdata/anim/mux_odd_offsets.webp":                "1c7fe18d65064c55",
-	"decoder/testdata/anim/mux_wide_lossy.webp":                 "4f9d5318ea3e5760",
-	"decoder/testdata/anim/mux_wide_lossy_full.webp":            "d236d48d7230e42c",
-	"decoder/testdata/anim/seq_lossless_exact.webp":             "29e86c445c207298",
-	"decoder/testdata/anim/seq_minsize_dur.webp":                "06cf284ed5ffc464",
-	"decoder/testdata/anim/spr_clear_lossy.webp":                "b5e520d50c6fdfa0",
-	"decoder/testdata/anim/spr_clear_mixed_k12.webp":            "7e1a63f8a4136c1b",
+	"decoder/testdata/anim/craft_anmf_dims_mismatch.webp":       "3ebf5adf1b5bdeab",
+	"decoder/testdata/anim/craft_frame_exceeds_canvas.webp":     "45c71ed895c855b4",
+	"decoder/testdata/anim/craft_no_anim_chunk.webp":            "4f4ad3ee13dfc509",
+	"decoder/testdata/anim/craft_offset_exceeds_canvas.webp":    "6d476fff6b84e4ae",
+	"decoder/testdata/anim/craft_truncated.webp":                "22b5d7eda80910a6",
+	"decoder/testdata/anim/craft_unknown_in_anmf.webp":          "6b981d6035a42e25",
+	"decoder/testdata/anim/craft_vp8l_alpha_hint_off.webp":      "120521c13a26f983",
+	"decoder/testdata/anim/craft_vp8l_alpha_hint_off_sub.webp":  "3ebf5adf1b5bdeab",
+	"decoder/testdata/anim/craft_vp8l_garbage_frame1.webp":      "f2ff5b5a63bf17bc",
+	"decoder/testdata/anim/craft_vp8l_garbage_frame2.webp":      "3ebf5adf1b5bdeab",
+	"decoder/testdata/anim/craft_vp8x_alpha_flag_off.webp":      "8e057fa1dc13c4fa",
+	"decoder/testdata/anim/craft_zero_frames.webp":              "bebe86defb2dc3c6",
+	"decoder/testdata/anim/gif_lossy.webp":                      "4caa4944bfc82e0f",
+	"decoder/testdata/anim/mux_bg_then_fa.webp":                 "120521c13a26f983",
+	"decoder/testdata/anim/mux_blend_over_opaque.webp":          "3ebf5adf1b5bdeab",
+	"decoder/testdata/anim/mux_blend_translucent.webp":          "cfd7ed200791e974",
+	"decoder/testdata/anim/mux_durations_loop_bg.webp":          "a33a124d266ee970",
+	"decoder/testdata/anim/mux_findblendrange.webp":             "120521c13a26f983",
+	"decoder/testdata/anim/mux_keyframe_dispose.webp":           "590c336d54aa2e5a",
+	"decoder/testdata/anim/mux_keyframe_full.webp":              "2bfe46c9ca42cae7",
+	"decoder/testdata/anim/mux_odd_offsets.webp":                "1d9c5dbac0b79523",
+	"decoder/testdata/anim/mux_wide_lossy.webp":                 "4c3ee2c92bbccc66",
+	"decoder/testdata/anim/mux_wide_lossy_full.webp":            "be5590d2d740d314",
+	"decoder/testdata/anim/seq_lossless_exact.webp":             "d7534e025e01dcc0",
+	"decoder/testdata/anim/seq_minsize_dur.webp":                "ee789760f4224f67",
+	"decoder/testdata/anim/spr_clear_lossy.webp":                "8e057fa1dc13c4fa",
+	"decoder/testdata/anim/spr_clear_mixed_k12.webp":            "4bb4c001cf12bb80",
 	"decoder/testdata/bigvalue_flip.webp":                       "d2446c76f4e1b302",
 	"decoder/testdata/bigvalue_truncated.webp":                  "15f6b494304f4712",
 	"decoder/testdata/huge_alpha.webp":                          "d552f3b8c096c9de",
 	"decoder/testdata/huge_lossless_patched.webp":               "c8d006661cfd203d",
 	"decoder/testdata/huge_lossy_patched.webp":                  "0759cf48638ae625",
 	"decoder/testdata/webpmux_alpha.webp":                       "16d72c5363cda3a0",
-	"decoder/testdata/webpmux_anim.webp":                        "f54be6ea0fc5cdb4",
+	"decoder/testdata/webpmux_anim.webp":                        "503fdcc15a20dcdd",
 	"decoder/testdata/webpmux_lossless.webp":                    "c302c2f65bc05bce",
 	"decoder/testdata/webpmux_lossy.webp":                       "f04f3167af28b081",
-	"internal/container/testdata/anim.webp":                     "af18db83c8f6d482",
+	"internal/container/testdata/anim.webp":                     "f52c5f5f61375130",
 	"internal/container/testdata/grad_17x33_q70.webp":           "1e4fee49f3ad97a6",
 	"internal/container/testdata/grada_17x33_ll.webp":           "efbfd081c6525896",
 	"internal/container/testdata/grada_17x33_q70.webp":          "1eea09e355268053",

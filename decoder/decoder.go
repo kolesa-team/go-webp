@@ -354,6 +354,22 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 // Decode fails with a *LimitError, before allocating pixels, when the area of
 // the input (the frame of a still picture, the canvas of an animation)
 // exceeds Options.Limits.MaxPixels; DecodeConfig still reports that size.
+//
+// For an animated file it returns the poster: the first frame placed at its
+// offset on a transparent black image of the canvas size, which is the first
+// image of libwebp's WebPAnimDecoder (MODE_RGBA). The poster fails exactly
+// when WebPAnimDecoderNew or the decoding of the first frame fails, or when
+// the canvas exceeds Options.Limits.MaxPixels; MaxFrames and MaxTotalPixels
+// do not apply to it, and its memory does not depend on the number of frames.
+// Like libwebp, it checks the chunk layout, the bitstream headers and the
+// bounds of every frame, and needs the whole file; the compressed data of
+// later frames is not read, so damage there does not matter. With Crop,
+// damage outside the cropped area may go unnoticed, as for still pictures.
+// Crop, Scale and Flip apply to the canvas, the other options to the first
+// frame. For an animated file HasAlpha is the VP8X flag only: the poster may
+// have transparent pixels around the first frame even when it is false.
+// GetFeatures().HasAnimation tells animated files apart. DecodeYCbCr and
+// DecodeNYCbCrA refuse animated files, as before.
 func (d *Decoder) Decode() (image.Image, error) {
 	img, err := d.decode(call{})
 	if err != nil {
@@ -377,26 +393,24 @@ func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 		return nil, err
 	}
 	if d.features.HasAnimation {
-		// The canvas of an animation, right after VP8X: container.Parse
-		// walks the rest of the file and refuses some that libwebp's
-		// demux accepts (bytes after the RIFF chunk), and the limit comes
-		// first.
+		// The poster. The canvas of an animation is checked right after
+		// VP8X, before the demuxer and any allocation. container.Parse is
+		// not for animations: it walks the rest of the file and refuses
+		// some that libwebp's demuxer accepts (bytes after the RIFF
+		// chunk).
 		if err := d.checkPixels(d.features.Width, d.features.Height); err != nil {
 			return nil, err
 		}
+		return d.decodePoster(c)
 	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
 		return nil, err
 	}
 	// The frame of a still picture, once container.Parse has validated
-	// its headers (the canvas of an animation passed above): before any
-	// pixel memory.
+	// its headers: before any pixel memory.
 	if err := d.checkPixels(parsed.Width, parsed.Height); err != nil {
 		return nil, err
-	}
-	if parsed.HasAnimation {
-		return nil, status.Unsupported("animated WebP is not supported")
 	}
 	if parsed.VP8L != nil {
 		return d.decodeLossless(parsed, c)
