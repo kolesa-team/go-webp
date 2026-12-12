@@ -107,6 +107,13 @@ func TestDecodePosterCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The checks before the poster: those of newDecoderContext alone.
+	const many = 1 << 30
+	rc := newCountdown(many)
+	if _, err := newDecoderContext(rc, bytes.NewReader(data), nil); err != nil {
+		t.Fatal(err)
+	}
+	read := int(many - rc.n.Load())
 	aborted := 0
 	for n := int64(0); ; n++ {
 		dst := &image.NRGBA{Pix: bytes.Repeat([]byte{0xa5}, 1<<16), Stride: 3, Rect: image.Rect(1, 2, 3, 4)}
@@ -132,8 +139,12 @@ func TestDecodePosterCancel(t *testing.T) {
 			aborted++
 		}
 	}
-	if aborted < 3 {
-		t.Errorf("%d checks of the context, want the read, the start of the poster, its output and its rows", aborted)
+	// All checks but the one before the call: those of the read, and 8 of
+	// the poster: its start, after the allocation, 2 while it clears the
+	// 96 rows of the 160x96 output in dst (every 64 rows) and 4 batches of
+	// the 64 rows of frame 1 (the 2 ANMF chunks take no check).
+	if want := read - 1 + 8; aborted != want {
+		t.Errorf("%d checks of the context after the first, want %d (%d while reading)", aborted, want, read)
 	}
 }
 

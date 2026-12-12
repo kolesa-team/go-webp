@@ -568,7 +568,12 @@ func (c *cancelAt) Err() error {
 // allocated, while a stale output is cleared (every 64 rows), between the
 // rows fed to Scale and Flip and between the batches of rows of frame 1.
 // Each gives VP8_STATUS_USER_ABORT with the context's error, and leaves
-// dst as it was; past the last check, the poster is that of Decode.
+// the fields of dst as they were; past the last check, the poster is that
+// of Decode. The number of checks is exact for each path, frame 1 taking
+// as many as its fragment decoded alone (less the one at the start), and
+// what a cancelled call has written into dst places each check: nothing
+// up to the demuxer's and the one after the allocation, then one more
+// batch of 64 cleared rows for each check while clearing.
 func TestDecodePosterCancel(t *testing.T) {
 	const cw, ch = 300, 1000
 	frame := posterFrameChunks(t, func() *image.NRGBA {
@@ -583,52 +588,123 @@ func TestDecodePosterCancel(t *testing.T) {
 		frames = append(frames, animFrame{0, 0, 1, 1, riffChunk("VP8L", vp8lClear(1, 1))})
 	}
 	data := animFile(cw, ch, frames...)
-	for _, o := range []Options{{}, {Scale: image.Rect(0, 0, 150, 900)}, {Flip: true}, {Crop: cropOpt(10, 10, 280, 900)}} {
+	frag, _ := firstFrame(t, data)
+	fd, err := NewDecoderBytes(frag, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &cancelAt{Context: context.Background()}
+	if _, err := fd.DecodeContext(fc); err != nil {
+		t.Fatal(err)
+	}
+	frameChecks := fc.calls - 1 // the batches of the 600 rows of frame 1
+	if frameChecks < 600/25 {
+		t.Fatalf("%d checks in frame 1", frameChecks)
+	}
+	const demux = 2 // 2101 ANMF chunks
+	for _, c := range []struct {
+		o Options
+		// The output rows, and the rectangle of frame 1 on them.
+		w, h  int
+		frame image.Rectangle
+		// clears: the checks while clearing dst, after the one after the
+		// allocation (the canvas paths); fill: the checks between the
+		// transparent rows fed above and below frame 1 (the rows path,
+		// Scale or Flip): 4 batches of 64 rows and the call that feeds
+		// none, on either side.
+		clears, fill int
+	}{
+		{Options{}, cw, ch, image.Rect(100, 200, 230, 800), (ch + 63) / 64, 0},
+		{Options{Crop: cropOpt(10, 10, 280, 900)}, 280, 900, image.Rect(90, 190, 220, 790), (900 + 63) / 64, 0},
+		{Options{Scale: image.Rect(0, 0, 150, 900)}, 0, 0, image.Rectangle{}, 0, 2 * (4 + 1)},
+		{Options{Flip: true}, 0, 0, image.Rectangle{}, 0, 2 * (4 + 1)},
+	} {
+		o := c.o
 		want, err := newDec(t, data, &o).Decode()
 		if err != nil {
 			t.Fatal(err)
 		}
 		n := len(want.(*image.NRGBA).Pix)
-		total := 0
-		for k := 1; ; k++ {
+		total := 1 + demux + c.fill + frameChecks
+		if c.fill == 0 {
+			total += 1 + c.clears
+		}
+		for k := 1; k <= total+1; k++ {
 			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 				d := newDec(t, data, &o)
 				dst := stale(n)
 				orig := *dst
 				ctx := &cancelAt{Context: context.Background(), n: k, err: cause}
 				img, err := d.DecodeIntoContext(ctx, dst)
-				if ctx.calls < k {
+				if k > total {
 					// Past the last check.
-					total = ctx.calls
-					if err != nil || img != dst || !bytes.Equal(img.Pix, want.(*image.NRGBA).Pix) {
-						t.Fatalf("%+v: %v, or not the poster", o, err)
+					if ctx.calls != total || err != nil || img != dst || !bytes.Equal(img.Pix, want.(*image.NRGBA).Pix) {
+						t.Fatalf("%+v: %d checks, want %d; %v, or not the poster", o, ctx.calls, total, err)
 					}
 					continue
 				}
 				if code, _ := StatusCode(err); code != utils.Vp8StatusUserAbort || !errors.Is(err, cause) ||
 					err.Error() != "cannot decode picture: VP8_STATUS_USER_ABORT: "+cause.Error() {
-					t.Fatalf("%+v, cancelled at check %d: %v", o, k, err)
+					t.Fatalf("%+v, cancelled at check %d of %d: %v", o, k, total, err)
 				}
 				if dst.Rect != orig.Rect || dst.Stride != orig.Stride || &dst.Pix[0] != &orig.Pix[0] || len(dst.Pix) != len(orig.Pix) {
 					t.Fatalf("%+v, cancelled at check %d: dst changed", o, k)
 				}
-			}
-			if total > 0 {
-				break
+				switch cleared := k - (1 + demux + 1); {
+				case k <= 1+demux+1:
+					// The start, the demuxer, and after the allocation or
+					// before the first rows fed: nothing written yet.
+					if !bytes.Equal(dst.Pix, bytes.Repeat([]byte{0xaa}, n)) {
+						t.Fatalf("%+v, cancelled at check %d: dst written", o, k)
+					}
+				case c.fill > 0 && k == 1+demux+2:
+					// One batch of rows fed.
+					if bytes.Equal(dst.Pix, bytes.Repeat([]byte{0xaa}, n)) {
+						t.Fatalf("%+v, cancelled at check %d: no row fed", o, k)
+					}
+				case c.fill == 0 && cleared <= c.clears:
+					// cleared batches of 64 rows cleared but for frame 1.
+					checkCleared(t, dst.Pix, c.w, c.h, c.frame, min(64*cleared, c.h))
+				}
 			}
 		}
-		// The start, 2 in the demuxer, at least 1000/64 while clearing or
-		// feeding rows, and some in frame 1.
-		if total < 1+2+15+4 {
-			t.Errorf("%+v: %d checks of the context", o, total)
+		if c.fill == 0 {
+			// A new output is not cleared: no check while clearing.
+			ctx := &cancelAt{Context: context.Background()}
+			if _, err := newDec(t, data, &o).DecodeContext(ctx); err != nil || ctx.calls != total-c.clears {
+				t.Fatalf("%+v, new output: %d checks, want %d; %v", o, ctx.calls, total-c.clears, err)
+			}
 		}
-		t.Logf("%+v: %d checks", o, total)
+		t.Logf("%+v: %d checks, %d in frame 1", o, total, frameChecks)
 	}
 	// A context done before the call.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := newDec(t, data, nil).DecodeContext(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled before: %v", err)
+	}
+}
+
+// checkCleared checks that pix, a w x h output over bytes of 0xaa, has its
+// first rows rows cleared outside frame, and no other byte written.
+func checkCleared(t *testing.T, pix []byte, w, h int, frame image.Rectangle, rows int) {
+	t.Helper()
+	want := bytes.Repeat([]byte{0xaa}, 4*w*h)
+	for y := range rows {
+		row := want[4*w*y : 4*w*(y+1)]
+		if y < frame.Min.Y || y >= frame.Max.Y {
+			clear(row)
+			continue
+		}
+		clear(row[:4*frame.Min.X])
+		clear(row[4*frame.Max.X:])
+	}
+	if !bytes.Equal(pix, want) {
+		i := 0
+		for pix[i] == want[i] {
+			i++
+		}
+		t.Fatalf("pixel (%d, %d) is %v, want %v: %d rows cleared", i/4%w, i/4/w, pix[i&^3:i&^3+4], want[i&^3:i&^3+4], rows)
 	}
 }
 
