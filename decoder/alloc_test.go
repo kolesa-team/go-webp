@@ -167,18 +167,36 @@ func TestAlphaDecodedWithVP8Rows(t *testing.T) {
 // TestHugeScaleOutOfMemory checks that a Scale whose output (or rescaler
 // state) exceeds libwebp's WEBP_MAX_ALLOCABLE_MEMORY fails with
 // VP8_STATUS_OUT_OF_MEMORY before allocating anything, on 64-bit and on
-// 32-bit targets (where it used to overflow an int and panic).
+// 32-bit targets (where it used to overflow an int and panic). The last
+// scale of each file fits the limit by libwebp's count of the rescaler
+// state (36 bytes per column), but not by the Go buffers' (at least 40
+// bytes per column for RGBA rows, 92 for Y'CbCr planes, 108 with alpha):
+// it is refused before the buffers are allocated too, on 32-bit targets
+// as well as on 64-bit ones, where they would take 18 to 57 GB.
 func TestHugeScaleOutOfMemory(t *testing.T) {
-	for _, file := range []string{"100x150_lossy.webp", "100x150_lossless.webp"} {
-		data := readFile(t, file)
-		for _, scale := range []image.Point{{1 << 29, 1}, {1 << 20, 1 << 20}, {1<<30 - 1, 1}} {
+	for _, tc := range []struct {
+		file string
+		last image.Point
+	}{
+		{"100x150_lossy.webp", image.Pt(1<<28, 1)}, // Y'CbCr and alpha
+		{"m4_q75.webp", image.Pt(1<<28, 1)},        // Y'CbCr
+		{"100x150_lossless.webp", image.Pt(450_000_000, 1)},
+	} {
+		data := readFile(t, tc.file)
+		for _, scale := range []image.Point{{1 << 29, 1}, {1 << 20, 1 << 20}, {1<<30 - 1, 1}, tc.last} {
 			d, err := NewDecoder(bytes.NewReader(data), &Options{Scale: image.Rectangle{Max: scale}})
 			if err != nil {
 				t.Fatal(err)
 			}
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
 			_, err = d.Decode()
+			runtime.ReadMemStats(&m1)
 			if status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
-				t.Errorf("%s scale %v: got %v, want VP8_STATUS_OUT_OF_MEMORY", file, scale, err)
+				t.Errorf("%s scale %v: got %v, want VP8_STATUS_OUT_OF_MEMORY", tc.file, scale, err)
+			}
+			if a := m1.TotalAlloc - m0.TotalAlloc; a > 1<<20 {
+				t.Errorf("%s scale %v: %d bytes allocated before the refusal", tc.file, scale, a)
 			}
 		}
 	}
