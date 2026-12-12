@@ -125,10 +125,30 @@ func (img *Image) Chunk() []byte {
 // Errors are *status.Error with the code libwebp would return.
 func Parse(data []byte) (*Image, error) {
 	img := new(Image)
-	if err := parse(data, true, img, nil); err != nil {
+	if err := ParseInto(data, img); err != nil {
 		return nil, err
 	}
 	return img, nil
+}
+
+// ParseInto is Parse into *img, which it overwrites whole: on success *img
+// is what Parse returns, on error the zero Image. It allocates nothing
+// unless it fails (or data is an animated file, whose VP8X features it
+// returns like Parse), so that a demuxer can parse every frame into one
+// Image.
+//
+// Like Parse, it takes data to be the whole input: the VP8 or VP8L slice
+// extends to the end of data, past the declared chunk size (ChunkSize),
+// as libwebp 1.6.0's WebPDecode hands the frame decoder the rest of its
+// input. A demuxer that must keep a frame's bitstream from running into
+// the next frame passes the frame's fragment alone, data[s:e:e].
+func ParseInto(data []byte, img *Image) error {
+	*img = Image{}
+	if err := parse(data, true, img, nil); err != nil {
+		*img = Image{}
+		return err
+	}
+	return nil
 }
 
 // GetFeatures returns the features of a WebP file, like libwebp's
