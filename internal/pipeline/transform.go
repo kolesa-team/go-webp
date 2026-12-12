@@ -41,10 +41,21 @@ import (
 // of VP8_STATUS_OUT_OF_MEMORY.
 const maxAllocableMemory = uint64(1<<34)*(sizeTBits/64) + uint64(1<<31-1<<16)*(1-sizeTBits/64)
 
-// maxOutputBytes bounds the output image allocation: libwebp's
+// maxOutputBytes bounds the output image allocation (libwebp's
 // WebPAllocateDecBuffer reports VP8_STATUS_OUT_OF_MEMORY above
-// WEBP_MAX_ALLOCABLE_MEMORY. It is a variable so that tests can lower it.
+// WEBP_MAX_ALLOCABLE_MEMORY) and the rescalers' buffers (see
+// checkRescalerSize). It is a variable so that tests can lower it.
 var maxOutputBytes = maxAllocableMemory
+
+// SetMaxOutputBytesForTest sets the allocation limit the sinks check (on
+// the output image and the rescalers' buffers) to n bytes and returns a
+// function restoring the previous limit. Tests only, and never alongside
+// other users of the package.
+func SetMaxOutputBytesForTest(n uint64) (restore func()) {
+	old := maxOutputBytes
+	maxOutputBytes = n
+	return func() { maxOutputBytes = old }
+}
 
 // Params describes the transformations applied to a decoded frame, in
 // libwebp's order: crop, then scale, then vertical flip.
