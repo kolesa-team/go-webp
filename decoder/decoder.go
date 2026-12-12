@@ -37,7 +37,6 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
-	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -390,7 +389,7 @@ func (d *Decoder) decodeLossless(parsed *container.Image, cl call) (*image.NRGBA
 	if err != nil {
 		return nil, err
 	}
-	if err := vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads}); err != nil {
+	if err := decodeFrame(parsed, sink, c, cl); err != nil {
 		return nil, err
 	}
 	return result(), nil
@@ -409,19 +408,8 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 	}
 	cw, ch := crop.Dx(), crop.Dy()
 
-	opts := vp8.Options{
-		BypassFiltering:   c.BypassFiltering,
-		NoFancyUpsampling: c.NoFancyUpsampling,
-		DitheringStrength: c.DitheringStrength,
-		UseThreads:        c.UseThreads,
-	}
-
-	var (
-		sw, sh int
-		sink   pipeline.Sink
-		result func() *image.NRGBA
-		err    error
-	)
+	var sw, sh int
+	bypass := c.BypassFiltering
 	if c.UseScaling {
 		var ok bool
 		if sw, sh, ok = resample.ScaledDimensions(cw, ch, c.ScaledWidth, c.ScaledHeight); !ok {
@@ -430,16 +418,31 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		// libwebp (WebPIoInitFromOptions) skips the loop filter for large
 		// downscaling ratios.
 		if sw < w*3/4 && sh < h*3/4 {
-			opts.BypassFiltering = true
+			bypass = true
 		}
 	}
-	if sink, result, err = pipeline.NewSink(pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst}); err != nil {
+	sink, result, err := pipeline.NewSink(pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst})
+	if err != nil {
 		return nil, err
 	}
 
-	// The alpha plane is decoded incrementally, as the VP8 decoder emits
-	// rows (like libwebp's VP8DecompressAlphaRows), so that a truncated or
-	// broken VP8 stream never pays for a full-frame alpha decode.
+	if !c.UseScaling && cw == w && ch == h {
+		// The whole frame, as for the frames of an animation.
+		if err := decodeFrame(parsed, sink, c, cl); err != nil {
+			return nil, err
+		}
+		return result(), nil
+	}
+
+	// A crop or a scaled output: only the macroblocks of the crop are
+	// decoded, and scaling resamples the Y'CbCr planes, like libwebp.
+	opts := vp8.Options{
+		BypassFiltering:   bypass,
+		NoFancyUpsampling: c.NoFancyUpsampling,
+		DitheringStrength: c.DitheringStrength,
+		UseThreads:        c.UseThreads,
+	}
+	// The alpha plane is decoded incrementally, as in decodeFrame.
 	var la *lazyAlpha
 	if parsed.ALPH != nil {
 		la = newLazyAlpha(parsed.ALPH, w, h, crop, c)
@@ -447,8 +450,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		opts.Alpha = la.get
 	}
 
-	switch {
-	case c.UseScaling:
+	if c.UseScaling {
 		ys, ok := sink.(pipeline.YUVSink)
 		if !ok {
 			return nil, status.InvalidParam("scaling sink does not accept YUV")
@@ -456,9 +458,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		ad := &yuvAdapter{sink: ys, alpha: la, top: crop.Min.Y, left: crop.Min.X, alphaStride: w, ctx: cl.ctx}
 		opts.Alpha = nil
 		err = vp8.DecodeYUV(parsed.VP8, &opts, &crop, ad)
-	case cw == w && ch == h:
-		err = vp8.Decode(parsed.VP8, nil, &opts, cl.wrap(sink))
-	default:
+	} else {
 		err = vp8.DecodeRegion(parsed.VP8, nil, &opts, crop, cl.wrap(sink))
 	}
 	if err != nil {
