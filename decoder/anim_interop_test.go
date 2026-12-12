@@ -40,6 +40,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -329,6 +330,42 @@ func TestInteropAnimRawRequired(t *testing.T) {
 		failed := bytes.Contains(out, []byte("--- FAIL: TestInteropAnimManifest"))
 		if c.skip && (err != nil || !skipped) || !c.skip && (err == nil || !failed) {
 			t.Errorf("%v: skipped %v, failed %v (%v), want skipped %v\n%s", c.env, skipped, failed, err, c.skip, out)
+		}
+	}
+}
+
+// TestInteropAnimHintOffBlends checks that the frames of
+// animHintOffFrames tell blending from copying: with the frame's blending
+// method set to WEBP_MUX_NO_BLEND, libwebp gives another canvas. So a
+// compositor that copies such a frame (because its has_alpha is 0) where
+// libwebp blends it cannot match the manifest.
+func TestInteropAnimHintOffBlends(t *testing.T) {
+	bin := animRaw(t)
+	found := animHintOffFrames(t)
+	if len(found) == 0 {
+		t.Fatal("no fixture has a hint-off frame (see TestAnimHintOffFixture)")
+	}
+	for _, h := range found {
+		data, err := os.ReadFile(filepath.Join(animDir, h.entry.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The B bit of the ANMF flags (byte 15 of the payload): 1 is
+		// WEBP_MUX_NO_BLEND.
+		data[h.anmf.off+15] |= 0x02
+		file := filepath.Join(t.TempDir(), "noblend_"+h.entry.Name)
+		if err := os.WriteFile(file, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e := animRawEntry(t, bin, file)
+		if e.ErrFrame != animNoError || len(e.Outputs) != len(h.entry.Outputs) || e.Frames[h.frame].Blend {
+			t.Fatalf("%s with frame %d not blended: %+v", h.entry.Name, h.frame+1, e)
+		}
+		if !slices.Equal(e.Outputs[:h.frame], h.entry.Outputs[:h.frame]) {
+			t.Errorf("%s: canvases before frame %d differ without blending", h.entry.Name, h.frame+1)
+		}
+		if e.Outputs[h.frame] == h.entry.Outputs[h.frame] {
+			t.Errorf("%s: frame %d gives the same canvas blended and copied", h.entry.Name, h.frame+1)
 		}
 	}
 }

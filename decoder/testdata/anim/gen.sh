@@ -126,8 +126,9 @@ for f in \
 	craft_alph_unknown_vp8 craft_alph_vp8l craft_anim_flag_off \
 	craft_anmf_dims_mismatch craft_frame_exceeds_canvas craft_no_anim_chunk \
 	craft_offset_exceeds_canvas craft_truncated craft_unknown_in_anmf \
-	craft_vp8l_alpha_hint_off craft_vp8l_garbage_frame1 \
-	craft_vp8l_garbage_frame2 craft_vp8x_alpha_flag_off craft_zero_frames \
+	craft_vp8l_alpha_hint_off craft_vp8l_alpha_hint_off_sub \
+	craft_vp8l_garbage_frame1 craft_vp8l_garbage_frame2 \
+	craft_vp8x_alpha_flag_off craft_zero_frames \
 	gif_lossy \
 	mux_bg_then_fa mux_blend_over_opaque mux_blend_translucent \
 	mux_durations_loop_bg mux_findblendrange mux_keyframe_dispose \

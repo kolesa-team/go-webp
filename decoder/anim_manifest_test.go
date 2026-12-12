@@ -29,6 +29,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"os/exec"
@@ -446,7 +447,9 @@ func checkAnimEntry(t *testing.T, e animManifestEntry) {
 // anmfFrame is a frame of an animated file as its ANMF chunk gives it.
 type anmfFrame struct {
 	x, y, w, h int
-	lossy      bool // VP8 (after ALPH or not); VP8L otherwise
+	lossy      bool   // VP8 (after ALPH or not); VP8L otherwise
+	off        int    // offset of the ANMF payload in the file
+	vp8l       []byte // payload of the VP8L chunk of a lossless frame
 }
 
 // anmfFrames lists the ANMF frames of a well-formed animated file.
@@ -459,15 +462,25 @@ func anmfFrames(data []byte) ([]anmfFrame, error) {
 			return nil, fmt.Errorf("chunk %q at %d: bad size %d", tag, off, size)
 		}
 		if tag == "ANMF" {
-			p := data[off+8:]
+			p := data[off+8 : off+8+size]
 			u24 := func(b []byte) int { return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 }
-			f := anmfFrame{x: 2 * u24(p), y: 2 * u24(p[3:]), w: 1 + u24(p[6:]), h: 1 + u24(p[9:])}
-			sub := string(p[16:20])
-			if sub == "ALPH" {
-				n := int(binary.LittleEndian.Uint32(p[20:]))
-				sub = string(p[24+n+n&1:][:4])
+			f := anmfFrame{x: 2 * u24(p), y: 2 * u24(p[3:]), w: 1 + u24(p[6:]), h: 1 + u24(p[9:]), off: off + 8}
+			sub := p[16:]
+			if string(sub[:4]) == "ALPH" {
+				n := int(binary.LittleEndian.Uint32(sub[4:]))
+				if 8+n+n&1+8 > len(sub) {
+					return nil, fmt.Errorf("ANMF at %d: bad ALPH size %d", off, n)
+				}
+				sub = sub[8+n+n&1:]
 			}
-			f.lossy = sub == "VP8 "
+			switch n := int(binary.LittleEndian.Uint32(sub[4:])); {
+			case 8+n > len(sub):
+				return nil, fmt.Errorf("ANMF at %d: bad %q size %d", off, sub[:4], n)
+			case string(sub[:4]) == "VP8L":
+				f.vp8l = sub[8 : 8+n]
+			default:
+				f.lossy = string(sub[:4]) == "VP8 "
+			}
 			frames = append(frames, f)
 		}
 		off += 8 + size + size&1
@@ -515,6 +528,165 @@ func TestAnimWideLossyFixtures(t *testing.T) {
 		if full := frames[0].w == 160 && frames[0].h == 96; full != (name == "mux_wide_lossy_full.webp") {
 			t.Errorf("%s: frame 1 covers the canvas: %v", name, full)
 		}
+	}
+}
+
+// animKeyFrames reports which frames of e libwebp 1.6.0's WebPAnimDecoder
+// treats as keyframes, decoded onto a cleared canvas without blending
+// (IsKeyFrame, src/demux/anim_decode.c:198-213).
+func animKeyFrames(e animManifestEntry) []bool {
+	full := func(f animFrameInfo) bool { return f.W == e.CanvasW && f.H == e.CanvasH }
+	key := make([]bool, len(e.Frames))
+	for i, f := range e.Frames {
+		switch {
+		case i == 0:
+			key[i] = true
+		case (!f.HasAlpha || !f.Blend) && full(f):
+			key[i] = true
+		default:
+			prev := e.Frames[i-1]
+			key[i] = prev.Dispose && (full(prev) || key[i-1])
+		}
+	}
+	return key
+}
+
+func TestAnimKeyFrames(t *testing.T) {
+	// Frame 1 always is a keyframe. Frame 2 of mux_keyframe_dispose
+	// follows a keyframe disposed to the background; frames 2 and 4 of
+	// mux_keyframe_full cover the canvas without alpha or without
+	// blending, and so does frame 2 of craft_vp8l_alpha_hint_off, whose
+	// hint is cleared. Frame 2 of mux_bg_then_fa covers the canvas, but is
+	// blended and has alpha.
+	want := map[string]string{
+		"mux_keyframe_dispose.webp":      "110000",
+		"mux_keyframe_full.webp":         "11010",
+		"craft_vp8l_alpha_hint_off.webp": "110",
+		"mux_bg_then_fa.webp":            "100",
+	}
+	for _, e := range readAnimManifest(t) {
+		w, ok := want[e.Name]
+		if !ok {
+			continue
+		}
+		delete(want, e.Name)
+		var got strings.Builder
+		for _, k := range animKeyFrames(e) {
+			got.WriteByte('0' + byte(animBit(k)))
+		}
+		if got.String() != w {
+			t.Errorf("%s: keyframes %s, want %s", e.Name, got.String(), w)
+		}
+	}
+	for name := range want {
+		t.Errorf("%s: not in the manifest", name)
+	}
+}
+
+// animHintOffFrame is a frame of a fixture that libwebp blends although
+// its demuxer reports has_alpha 0 (see animHintOffFrames).
+type animHintOffFrame struct {
+	entry animManifestEntry
+	frame int // from 0
+	anmf  anmfFrame
+}
+
+// animHintOffFrames lists the frames of the fixtures that are VP8L,
+// smaller than the canvas, blended and not keyframes, whose alpha hint is
+// cleared (has_alpha 0) while their pixels have real alpha, as the Go
+// decoder decodes them. libwebp blends them, as it would with the hint
+// set, so they catch a compositor that writes a frame directly because
+// has_alpha is 0 (§3.5 of the design).
+func animHintOffFrames(t *testing.T) []animHintOffFrame {
+	t.Helper()
+	var found []animHintOffFrame
+	for _, e := range readAnimManifest(t) {
+		if e.ErrFrame == -1 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(animDir, e.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := anmfFrames(data)
+		if err != nil {
+			t.Fatalf("%s: %v", e.Name, err)
+		}
+		if len(frames) != len(e.Frames) {
+			continue // demux dropped a frame: no ANMF chunk to match
+		}
+		key := animKeyFrames(e)
+		for i, f := range e.Frames {
+			a := frames[i]
+			if i >= len(e.Outputs) || key[i] || !f.Blend || f.HasAlpha || a.vp8l == nil ||
+				f.W == e.CanvasW && f.H == e.CanvasH {
+				continue
+			}
+			// The hint: bit 28 of the 32-bit word after the 0x2f
+			// signature, after the width and height (ReadImageInfo,
+			// src/dec/vp8l_dec.c:134-143).
+			if len(a.vp8l) < 5 || a.vp8l[4]&0x10 != 0 {
+				t.Fatalf("%s: frame %d: has_alpha 0 with the VP8L alpha hint set", e.Name, i+1)
+			}
+			if animMinAlpha(t, a.vp8l) < 0xff {
+				found = append(found, animHintOffFrame{e, i, a})
+			}
+		}
+	}
+	return found
+}
+
+// animMinAlpha decodes a VP8L bitstream and returns its smallest alpha.
+func animMinAlpha(t *testing.T, vp8l []byte) uint8 {
+	t.Helper()
+	pad := len(vp8l) & 1
+	riff := make([]byte, 0, 20+len(vp8l)+pad)
+	riff = append(riff, "RIFF"...)
+	riff = binary.LittleEndian.AppendUint32(riff, uint32(12+len(vp8l)+pad))
+	riff = append(riff, "WEBPVP8L"...)
+	riff = binary.LittleEndian.AppendUint32(riff, uint32(len(vp8l)))
+	riff = append(riff, vp8l...)
+	riff = append(riff, make([]byte, pad)...)
+	d, err := NewDecoderBytes(riff, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := d.Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := img.(*image.NRGBA)
+	a := uint8(0xff)
+	for y := range m.Rect.Dy() {
+		for x := range m.Rect.Dx() {
+			a = min(a, m.Pix[y*m.Stride+4*x+3])
+		}
+	}
+	return a
+}
+
+// TestAnimHintOffFixture checks that a fixture keeps a frame of
+// animHintOffFrames, and that the hint changes nothing in libwebp's
+// canvases: craft_vp8l_alpha_hint_off_sub is mux_blend_over_opaque with
+// the hint of frame 2 cleared, and the two have the same canvases. (Its
+// sibling craft_vp8l_alpha_hint_off does not test this: its hint-off
+// frames cover the canvas, so they are keyframes.)
+func TestAnimHintOffFixture(t *testing.T) {
+	found := animHintOffFrames(t)
+	if len(found) == 0 {
+		t.Fatal("no fixture has a blended VP8L frame smaller than the canvas, not a keyframe, " +
+			"with the alpha hint cleared and real alpha")
+	}
+	byName := map[string]animManifestEntry{}
+	for _, e := range readAnimManifest(t) {
+		byName[e.Name] = e
+	}
+	sub, base := byName["craft_vp8l_alpha_hint_off_sub.webp"], byName["mux_blend_over_opaque.webp"]
+	if len(sub.Outputs) == 0 || !slices.Equal(sub.Outputs, base.Outputs) {
+		t.Errorf("craft_vp8l_alpha_hint_off_sub: canvases %v, want those of mux_blend_over_opaque, %v", sub.Outputs, base.Outputs)
+	}
+	for _, h := range found {
+		t.Logf("%s: frame %d", h.entry.Name, h.frame+1)
 	}
 }
 

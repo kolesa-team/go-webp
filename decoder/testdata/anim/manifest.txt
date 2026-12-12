@@ -73,6 +73,19 @@ out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc8
 out 1 ts 200 sha256 8f86b1c9eb592daca1ef563f2c5fd6591ffa913cf132f48901b90ddcd1065f54
 out 2 ts 300 sha256 563976cb249d1ef8c9cf29322ddff4eb5f584f5082cb39c981236eda8de7e888
 
+file craft_vp8l_alpha_hint_off_sub.webp size 960 sha256 382c9f27c2e62a1a880369f16736412c8054e8eadd88c82817353240c9703b9a
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 0 size 76
+frame 3 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 40 y 0 w 16 h 16 dur 100 dispose 0 blend 0 alpha 1 size 62
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
+out 2 ts 300 sha256 c551f6181e83542615cad63fd8f2eded5780fad4a60febaf901eefac168b3db3
+out 3 ts 400 sha256 1b48d1c3177bd17362e00bb98963c69c5421f47249987d4d4b004fbe5821c92b
+out 4 ts 500 sha256 445f5a7910f068a2aba06157cd126293f6d467ed19afb0d4fb6576e1e4bf00ba
+
 file craft_vp8l_garbage_frame1.webp size 990 sha256 e1b350f164148a2fe2a428ec4f801810b486b947e38cc7fbb30ff9a897f70ac6
 canvas 64 48 loop 0 bgcolor 0xffffffff frames 6 flags 0x12
 frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76

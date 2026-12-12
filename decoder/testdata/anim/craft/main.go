@@ -22,8 +22,8 @@
 // Command craft writes the craft_* fixtures, byte-level mutations of
 // animated WebP files for the edge cases of libwebp's demuxer, into the
 // directory given as its argument. It reads mux_bg_then_fa.webp,
-// mux_blend_over_opaque.webp, spr_bg_lossy.webp and spr_clear_lossy.webp
-// from that directory (gen.sh makes them first).
+// mux_blend_over_opaque.webp, mux_keyframe_dispose.webp, spr_bg_lossy.webp
+// and spr_clear_lossy.webp from that directory (gen.sh makes them first).
 package main
 
 import (
@@ -122,6 +122,20 @@ func main() {
 		hdr := d[sub[0].off+8:]
 		hdr[4] &^= 0x10 // bit 28 of the 32-bit word after the 0x2f signature
 		write("craft_vp8l_alpha_hint_off.webp", d)
+	}
+	// The same hint cleared on a smaller, blended VP8L frame with real
+	// alpha that is not a keyframe (frame 2, 20x16 at (10,8), over the
+	// opaque frame 1): demux reports has_alpha 0, and libwebp blends the
+	// frame all the same. A compositor that writes such a frame directly
+	// because has_alpha is 0 gets this file wrong.
+	{
+		d := read("mux_blend_over_opaque.webp")
+		sub := anmfChunks(d, anmf(d, 1))
+		if sub[0].tag != "VP8L" {
+			panic(sub[0].tag)
+		}
+		d[sub[0].off+8+4] &^= 0x10
+		write("craft_vp8l_alpha_hint_off_sub.webp", d)
 	}
 	// A canvas narrower than a frame: demux rejects the file.
 	{
