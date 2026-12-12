@@ -24,6 +24,7 @@ package container
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"testing"
 	"unsafe"
 )
@@ -89,7 +90,9 @@ func TestMetadataChunksFixtures(t *testing.T) {
 // WebPDemuxGetChunk in src/demux/demux.c).
 func TestMetadataChunks(t *testing.T) {
 	const all = iccpFlag | exifFlag | xmpFlag
-	icc, exif, xmp := []byte("icc profile"), []byte("exif!!"), []byte("<xmp/>")
+	// The ICC profile and XMP are odd-sized: their chunks end with a
+	// padding byte, and XMP is the last chunk of full.
+	icc, exif, xmp := []byte("icc profile"), []byte("exif!!"), []byte("<xmp/>!")
 	icc2, exif2, xmp2 := []byte("second icc"), []byte("second exif"), []byte("second xmp")
 	frame := metaChunk("VP8L", []byte("\x2f\x00\x00\x00\x00"))
 	anmf := func(chunks ...[]byte) []byte {
@@ -138,6 +141,12 @@ func TestMetadataChunks(t *testing.T) {
 		{"trailing bytes", append(bytes.Clone(full), metaChunk("ICCP", icc2)...), icc, exif, xmp},
 		{"past the RIFF size", withRIFFSize(full, uint32(len(full)-8-len(metaChunk("XMP ", xmp)))), icc, exif, nil},
 		{"RIFF size in a chunk", withRIFFSize(full, uint32(len(full)-8-2)), icc, exif, nil},
+		// A chunk counts only with its padding byte: ParseVP8XChunks
+		// checks the padded size. Without it, an odd-sized last chunk is
+		// dropped: when the data ends early WebPDemuxPartial keeps the
+		// chunks before it, and when the RIFF size does the demuxer
+		// rejects the file and the walk stops there, as for a cut.
+		{"RIFF size before the padding byte", withRIFFSize(full, uint32(len(full)-8-1)), icc, exif, nil},
 		{"cut in the last chunk", cut(full, 3), icc, exif, nil},
 		{"no padding byte", cut(full, 1), icc, exif, nil},
 		{"cut in a chunk header", cut(full, len(metaChunk("XMP ", xmp))-4), icc, exif, nil},
@@ -225,9 +234,58 @@ func checkMetadataChunks(t *testing.T, data []byte) {
 	}
 }
 
+// oddFixtures lists webpmux fixtures of the decoder whose metadata chunks
+// are odd-sized (an ICC profile of 557 bytes, XMP of 321), so they end in
+// a padding byte. In each the XMP chunk is the last one.
+var oddFixtures = []string{
+	"../../decoder/testdata/webpmux_lossy.webp",
+	"../../decoder/testdata/webpmux_alpha.webp",
+	"../../decoder/testdata/webpmux_anim.webp",
+}
+
+// TestMetadataChunksPadding checks that an odd-sized last chunk counts only
+// with its padding byte, as in libwebp's demuxer, which stores a chunk only
+// when its padded size fits (ParseVP8XChunks). The XMP chunk of the odd
+// fixtures is found in the whole file. Without the last byte of the file,
+// it is dropped and the chunks before it are kept, as WebPDemuxPartial
+// keeps them; with a RIFF size one byte short the demuxer rejects the
+// file, and the walk stops at the XMP chunk in the same way.
+func TestMetadataChunksPadding(t *testing.T) {
+	const xmpN = 321
+	for _, name := range oddFixtures {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xmpOff := len(data) - 1 - xmpN
+		if !bytes.Equal(data[xmpOff-8:xmpOff], []byte("XMP \x41\x01\x00\x00")) || data[len(data)-1] != 0 {
+			t.Fatalf("%s: want the XMP chunk of %d bytes and its padding byte last", name, xmpN)
+		}
+		iccp, _, xmp := MetadataChunks(data)
+		if len(iccp) != 557 || len(xmp) != xmpN || &xmp[0] != &data[xmpOff] {
+			t.Errorf("%s: ICC profile of %d bytes, XMP of %d, want 557 and data[%d:%d]", name, len(iccp), len(xmp), xmpOff, xmpOff+xmpN)
+		}
+		short := bytes.Clone(data)
+		binary.LittleEndian.PutUint32(short[4:], uint32(len(data)-8-1))
+		for i, d := range [][]byte{data[:len(data)-1], short} {
+			if iccp, _, xmp := MetadataChunks(d); len(iccp) != 557 || xmp != nil {
+				t.Errorf("%s: without the padding byte (%s): ICC profile of %d bytes, XMP of %d (nil: %v), want 557 and none",
+					name, [...]string{"cut", "RIFF size"}[i], len(iccp), len(xmp), xmp == nil)
+			}
+		}
+	}
+}
+
+// TestMetadataChunksModel runs checkMetadataChunks on every truncation, and
+// every one-byte change, of fixtures with metadata, odd-sized chunks among
+// them.
 func TestMetadataChunksModel(t *testing.T) {
-	for _, name := range []string{"meta_exif.webp", "meta_xmp.webp", "anim.webp", "grada_17x33_q70.webp"} {
-		data := readFixture(t, name)
+	files := []string{"testdata/meta_exif.webp", "testdata/meta_xmp.webp", "testdata/anim.webp", "testdata/grada_17x33_q70.webp"}
+	for _, name := range append(files, oddFixtures...) {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for n := range len(data) {
 			checkMetadataChunks(t, data[:n])
 		}
