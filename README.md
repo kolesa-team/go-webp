@@ -567,8 +567,9 @@ goroutine; both before the NEON trellis quantization) and at method 4 in
 
 ## Running on a server
 
-The library sets no process-wide limits itself. For a service that decodes
-or encodes untrusted pictures:
+The library sets no process-wide limits itself: every call that decodes
+pixels has default limits (`decoder.Options.Limits`), which you change per
+call. For a service that decodes or encodes untrusted pictures:
 
 - Bound the size of every input: `decoder.NewDecoder` (and with it
   `webp.Decode` and `image.Decode`) reads the whole input into memory
@@ -580,7 +581,40 @@ or encodes untrusted pictures:
   chunk before it (ICC profile, alpha data, unknown chunks), up to the
   RIFF size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`,
   other readers in `io.LimitReader`, and bound the time spent reading
-  them (see [Cancellation](#cancellation)).
+  them (see [Cancellation](#cancellation)). A body over the
+  `http.MaxBytesReader` limit gives `*http.MaxBytesError` only when it
+  starts as a WebP file with valid headers; any other is refused at its
+  first bytes as a broken file (`VP8_STATUS_BITSTREAM_ERROR`: a 422, not
+  a 413).
+- Bound the area of every picture with `Options.Limits.MaxPixels`. The
+  default, 1<<28 pixels (16384x16384, the largest still picture, so it
+  refuses none), already stops an 84-byte file that declares a
+  65536x65535 canvas; a service sets its own, for example 4096x4096
+  (1<<24). Every call that decodes pixels checks it before allocating
+  them, on the area of a still picture or on the canvas of an animation,
+  and fails with a `*decoder.LimitError`: answer 413 or 422 and do not
+  retry (see [Telling errors apart](#telling-errors-apart)). It counts
+  the input only, whatever `Crop` and `Scale` are: bound `Scale`
+  yourself. `NewDecoder`, `NewDecoderBytes`, `DecodeConfig` and
+  `GetFeatures` apply no limit; they report the size (for an animation,
+  the canvas, which is the size of its poster), so checking
+  `GetFeatures()` before decoding (below) remains the way to apply other
+  bounds, such as a maximum width.
+- `image.Decode` always uses the default limits; for others pass
+  `Options` to `webp.Decode`, `webp.DecodeIntoContext` or a
+  `decoder.Decoder`. To combine two sets of limits, take the stricter
+  field by field of their `Effective()` values, which replace 0 with the
+  current default and `decoder.NoLimit` with the largest value:
+  `min(a.Effective().MaxPixels, b.Effective().MaxPixels)`. The `min` of
+  the fields themselves would turn a bound and a 0 into 0, the default.
+- On 32-bit targets and wasm, lower `MaxPixels`, for example to 1<<26:
+  a picture of 1<<28 pixels is already 1 GiB of output, and with the
+  input and the codec's working memory the address space can run out,
+  which Go reports as a fatal error that no `recover` catches.
+- Command-line and batch tools on trusted files can raise the limits, or
+  set a field to `decoder.NoLimit`. Never for untrusted input: without
+  `MaxPixels`, that 84-byte file asks on 64-bit targets for about 16 GiB
+  in one buffer, and where the memory is missing the process dies.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.
