@@ -1,0 +1,503 @@
+name: Fuzz
+
+# Continuous fuzzing: every night the fuzz targets of the decoding path, every
+# Sunday all the others, each on linux/amd64 and linux/arm64 (which run
+# different assembly kernels).
+#
+# GitHub runs a schedule from the workflow file of the default branch only,
+# and the code to fuzz is usually on a release branch: the runs check out the
+# branch named by the repository variable FUZZ_BRANCH (Settings > Secrets and
+# variables > Actions > Variables, e.g. release/v2.2.0), or the default
+# branch when it is not set. The fuzz targets are listed from the checked-out
+# code, so targets added on that branch join the matrix without a change to
+# this file: the nightly ones are those matching NIGHTLY below (the
+# repository variable FUZZ_NIGHTLY replaces it), the weekly ones the rest.
+#
+# Every target keeps its corpus (the inputs that found new coverage) in the
+# Actions cache, under a new key per run, so it grows from run to run. A
+# failing target uploads its new failing inputs (testdata/fuzz/<Target>/) and
+# log as an artifact, and the report job opens an issue titled
+# "fuzz: <package>.<Target> fails", or comments on the open issue with that
+# title.
+#
+# By hand (Actions > Fuzz > Run workflow): another branch, tier, fuzzing
+# time, target filter or architecture; the corpora as artifacts (for a
+# replay, see internal/cmd/fuzzraw); and an artificial failure that tests the
+# artifact and issue path.
+#
+# GitHub disables the schedule of a public repository after 60 days without
+# activity in it: between releases, check that the workflow is enabled.
+on:
+  schedule:
+    - cron: "23 1 * * *" # nightly tier
+    - cron: "41 3 * * 0" # weekly tier, Sundays
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to fuzz (empty for the FUZZ_BRANCH variable, else the default branch)
+        type: string
+        default: ""
+      tier:
+        description: Targets to fuzz
+        type: choice
+        options: [nightly, weekly, all]
+        default: nightly
+      minutes:
+        description: Fuzzing time per target in minutes (empty for 25 nightly, 10 otherwise)
+        type: string
+        default: ""
+      targets:
+        description: Only the targets whose "package.Target" matches this extended regexp, e.g. ^decoder\.FuzzDecode$
+        type: string
+        default: ""
+      arch:
+        description: Architectures
+        type: choice
+        options: [both, amd64, arm64]
+        default: both
+      upload_corpus:
+        description: Upload each target's corpus as an artifact (kept 7 days)
+        type: boolean
+        default: false
+      inject_failure:
+        description: Add a target that fails at once, to test the artifact and issue path
+        type: boolean
+        default: false
+
+run-name: >-
+  Fuzz ${{ inputs.tier || (github.event.schedule == '41 3 * * 0' && 'weekly') || 'nightly' }}
+  ${{ inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}
+
+# Only the report job gets more (issues: write).
+permissions:
+  contents: read
+
+# One run at a time per branch and tier; a run queued behind another waits
+# for it instead of cancelling it.
+concurrency:
+  group: fuzz-${{ inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}-${{ inputs.tier || (github.event.schedule == '41 3 * * 0' && 'weekly') || 'nightly' }}
+  cancel-in-progress: false
+
+env:
+  # The nightly tier: extended regexp over "package.Target". The decoding
+  # path (§9 of the animation design): every target of decoder and
+  # internal/container, the bitstream decoders of internal/vp8, internal/vp8l
+  # and internal/alpha, and the animation targets wherever they live.
+  NIGHTLY: '^(decoder|internal/container)\.Fuzz|^internal/vp8\.FuzzDecode$|^internal/vp8l\.FuzzDecode|^internal/alpha\.FuzzAlpha$|\.FuzzAnim|\.FuzzDemux'
+
+jobs:
+  discover:
+    # Checks out the branch to fuzz and lists its fuzz targets for each
+    # architecture as the matrix of the fuzz job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      default: ${{ steps.ref.outputs.default }}
+      sha: ${{ steps.targets.outputs.sha }}
+      tier: ${{ steps.targets.outputs.tier }}
+      count: ${{ steps.targets.outputs.count }}
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Choose the branch
+        id: ref
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          FUZZ_BRANCH: ${{ vars.FUZZ_BRANCH }}
+          # A scheduled run runs on the default branch, so github.ref_name
+          # names it should the event lack the repository field.
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            ref=$INPUT_REF; from="the ref input"
+          elif [ -n "$FUZZ_BRANCH" ]; then
+            ref=$FUZZ_BRANCH; from="the FUZZ_BRANCH variable"
+          else
+            ref=$DEFAULT_BRANCH; from="the default branch (FUZZ_BRANCH is not set)"
+          fi
+          echo "Fuzzing $ref, from $from"
+          {
+            echo "ref=$ref"
+            echo "from=$from"
+            echo "default=$DEFAULT_BRANCH"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: List the fuzz targets
+        id: targets
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+          REF_FROM: ${{ steps.ref.outputs.from }}
+          TIER: ${{ inputs.tier || (github.event.schedule == '41 3 * * 0' && 'weekly') || 'nightly' }}
+          MINUTES: ${{ inputs.minutes }}
+          FILTER: ${{ inputs.targets }}
+          ARCH: ${{ inputs.arch || 'both' }}
+          INJECT: ${{ inputs.inject_failure || false }}
+          NIGHTLY: ${{ vars.FUZZ_NIGHTLY || env.NIGHTLY }}
+        run: |
+          case "$TIER" in
+            nightly) minutes=${MINUTES:-25} ;;
+            weekly | all) minutes=${MINUTES:-10} ;;
+            *) echo "::error::unknown tier $TIER"; exit 1 ;;
+          esac
+          if ! [[ $minutes =~ ^[1-9][0-9]{0,2}$ ]] || [ "$minutes" -gt 300 ]; then
+            echo "::error::minutes must be from 1 to 300, not $minutes"; exit 1
+          fi
+          case "$ARCH" in
+            both) archs="amd64 arm64" ;;
+            amd64 | arm64) archs=$ARCH ;;
+            *) echo "::error::unknown arch $ARCH"; exit 1 ;;
+          esac
+          for re in "$NIGHTLY" "$FILTER"; do
+            rc=0; grep -Eq -- "$re" < /dev/null || rc=$?
+            if [ "$rc" -gt 1 ]; then echo "::error::invalid extended regexp: $re"; exit 1; fi
+          done
+
+          # "arch package Target" for every fuzz target the branch has on
+          # linux/<arch>: go list applies the build constraints of that
+          # target (FuzzEncodeLevelsMatchGo is amd64 only,
+          # FuzzEncodeNEONMatchesGo arm64 only), and a fuzz target is a
+          # top-level func FuzzXxx(f *testing.F) in one of its test files.
+          module=$(go list -m)
+          list="$RUNNER_TEMP/targets.txt"
+          : > "$list"
+          for arch in $archs; do
+            GOOS=linux GOARCH=$arch CGO_ENABLED=1 go list \
+              -f '{{.ImportPath}}{{range .TestGoFiles}} {{$.Dir}}/{{.}}{{end}}{{range .XTestGoFiles}} {{$.Dir}}/{{.}}{{end}}' ./... |
+            while read -r importpath files; do
+              [ -n "$files" ] || continue
+              pkg=${importpath#"$module"}; pkg=${pkg#/}; pkg=${pkg:-.}
+              # shellcheck disable=SC2086 # one word per file
+              sed -n -E 's/^func (Fuzz[A-Za-z0-9_]*)\([A-Za-z_][A-Za-z0-9_]* \*testing\.F\).*/\1/p' $files |
+              while read -r target; do
+                echo "$arch $pkg $target"
+              done
+            done >> "$list"
+          done
+          sort -u -o "$list" "$list"
+
+          selected="$RUNNER_TEMP/selected.txt"
+          : > "$selected"
+          while read -r arch pkg target; do
+            id="$pkg.$target"
+            nightly=false
+            if grep -Eq -- "$NIGHTLY" <<< "$id"; then nightly=true; fi
+            case "$TIER" in
+              nightly) [ "$nightly" = true ] || continue ;;
+              weekly) [ "$nightly" = false ] || continue ;;
+            esac
+            if [ -n "$FILTER" ] && ! grep -Eq -- "$FILTER" <<< "$id"; then continue; fi
+            echo "$arch $pkg $target $minutes false" >> "$selected"
+          done < "$list"
+          if [ "$INJECT" = true ]; then
+            for arch in $archs; do
+              echo "$arch internal/fuzzinject FuzzInjectedFailure 1 true" >> "$selected"
+            done
+          fi
+
+          # The fuzz job's matrix. timeout bounds the job: the fuzzing time,
+          # the 15 minutes the Fuzz step adds for the seed corpus and the
+          # minimization of a failing input, and 15 for the rest of the job.
+          matrix=$(jq -R -s -c '
+            [ split("\n")[] | select(length > 0) | split(" ") |
+              { arch: .[0], pkg: .[1], target: .[2],
+                minutes: (.[3] | tonumber), inject: (.[4] == "true"),
+                timeout: ((.[3] | tonumber) + 30),
+                runner: (if .[0] == "arm64" then "ubuntu-24.04-arm" else "ubuntu-latest" end),
+                slug: (if .[1] == "." then "root" else (.[1] | gsub("/"; "_")) end) } ] |
+            { include: . }' "$selected")
+          count=$(jq '.include | length' <<< "$matrix")
+          if [ "$count" -gt 256 ]; then
+            echo "::error::$count jobs, more than a matrix can hold (256): split the tier"; exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          {
+            echo "sha=$sha"
+            echo "tier=$TIER"
+            echo "count=$count"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Fuzzing \`$REF\` at $sha"
+            echo
+            echo "Branch from $REF_FROM. Tier $TIER, $minutes minutes per target. Jobs: $count, of $(wc -l < "$list") targets × architectures on the branch."
+            echo
+            echo "| Architecture | Package | Target |"
+            echo "|---|---|---|"
+            awk '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' "$selected"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$count jobs:"
+          cat "$selected"
+
+  fuzz:
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    name: ${{ matrix.arch }} ${{ matrix.pkg }}.${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    env:
+      PKG: ${{ matrix.pkg }}
+      TARGET: ${{ matrix.target }}
+      MINUTES: ${{ matrix.minutes }}
+    steps:
+      # The commit discover listed, even if the branch has moved since.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.discover.outputs.sha }}
+          persist-credentials: false
+      # setup-go's own cache would also store the fuzz corpus, which lives in
+      # GOCACHE: the corpus has a cache of its own below.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Locate the corpus
+        id: corpus
+        run: |
+          importpath=$(go list -m)
+          if [ "$PKG" != . ]; then importpath=$importpath/$PKG; fi
+          echo "dir=$(go env GOCACHE)/fuzz/$importpath/$TARGET" >> "$GITHUB_OUTPUT"
+      # Cache keys are immutable: each run saves a new one, and the next run
+      # restores the newest under the prefix of its branch, package, target
+      # and architecture, else of another architecture, else of the default
+      # branch (so a new release branch starts from master's corpus).
+      - name: Restore the corpus
+        if: ${{ !matrix.inject }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-
+            fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-
+            fuzz-${{ needs.discover.outputs.default }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-
+      - name: Add the artificial failure
+        if: ${{ matrix.inject }}
+        run: |
+          mkdir -p "$PKG"
+          cat > "$PKG/inject_test.go" <<'EOF'
+          package fuzzinject
+
+          import "testing"
+
+          // FuzzInjectedFailure fails on every input but its seed, so that the
+          // fuzzer writes a failing input to testdata/fuzz at once.
+          func FuzzInjectedFailure(f *testing.F) {
+              f.Add([]byte("seed"))
+              f.Fuzz(func(t *testing.T, data []byte) {
+                  if string(data) != "seed" {
+                      t.Fatalf("artificial failure (inject_failure) on %q", data)
+                  }
+              })
+          }
+          EOF
+      - name: Fuzz
+        id: fuzz
+        shell: bash
+        run: |
+          echo "$(go version), $(nproc) CPUs: $(lscpu | sed -n 's/^Model name: *//p' | head -n 1)"
+          # -timeout bounds the tests and seed corpus run before fuzzing;
+          # the fuzzing itself runs for -fuzztime. timeout(1) bounds the
+          # whole, for a fuzzer that stops responding.
+          limit=$((MINUTES + 15))
+          set +e
+          timeout -k 2m "${limit}m" go test -run '^$' -fuzz "^${TARGET}\$" \
+            -fuzztime "${MINUTES}m" -timeout "${limit}m" "./$PKG" 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Save the corpus
+        if: ${{ !cancelled() && !matrix.inject && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload the corpus
+        if: ${{ !cancelled() && inputs.upload_corpus && !matrix.inject }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: fuzz-corpus-${{ matrix.arch }}-${{ matrix.slug }}-${{ matrix.target }}
+          path: ${{ steps.corpus.outputs.dir }}
+          retention-days: 7
+          if-no-files-found: ignore
+      # The report job reads meta.json; the artifact also holds the log and
+      # the new failing inputs under testdata/fuzz/<Target>/, as in the
+      # package's directory.
+      - name: Collect the failure
+        id: collect
+        if: failure()
+        env:
+          STATUS: ${{ steps.fuzz.outputs.status }}
+          REF: ${{ needs.discover.outputs.ref }}
+          SHA: ${{ needs.discover.outputs.sha }}
+          ARCH: ${{ matrix.arch }}
+          RUNNER: ${{ matrix.runner }}
+          INJECT: ${{ matrix.inject }}
+        run: |
+          out="$RUNNER_TEMP/failure"
+          mkdir -p "$out/testdata/fuzz/$TARGET"
+          if [ -f "$RUNNER_TEMP/fuzz.log" ]; then cp "$RUNNER_TEMP/fuzz.log" "$out/"; fi
+          git ls-files --others --exclude-standard -- "$PKG/testdata/fuzz/$TARGET" > "$out/new.txt"
+          while read -r f; do cp "$f" "$out/testdata/fuzz/$TARGET/"; done < "$out/new.txt"
+          if [ -s "$out/new.txt" ]; then
+            kind=crash
+          elif [ -z "$STATUS" ]; then
+            kind=setup
+          elif [ "$STATUS" = 124 ] || [ "$STATUS" = 137 ]; then
+            kind=timeout
+          else
+            kind=failure
+          fi
+          simd=$(grep -m 1 '^flags' /proc/cpuinfo 2> /dev/null | grep -o -w -E 'sse4_1|avx2|avx512bw|avx512vbmi' | tr '\n' ' ' || true)
+          jq -n \
+            --arg pkg "$PKG" --arg target "$TARGET" --arg arch "$ARCH" \
+            --arg runner "$RUNNER" --arg ref "$REF" --arg sha "$SHA" \
+            --arg kind "$kind" --arg status "$STATUS" --argjson inject "$INJECT" \
+            --arg go "$(go version)" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name: *//p' | head -n 1)" --arg simd "$simd" \
+            --rawfile new "$out/new.txt" \
+            '{pkg: $pkg, target: $target, arch: $arch, runner: $runner, ref: $ref,
+              sha: $sha, kind: $kind, status: $status, inject: $inject, go: $go,
+              cpu: $cpu, simd: $simd,
+              inputs: [$new | split("\n")[] | select(length > 0) | split("/")[-1]]}' \
+            > "$out/meta.json"
+          rm "$out/new.txt"
+          cat "$out/meta.json"
+      - name: Upload the failure
+        if: failure() && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure-${{ matrix.arch }}-${{ matrix.slug }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/failure
+          if-no-files-found: error
+
+  report:
+    # One issue per failing target (both architectures in one), or a comment
+    # on the open issue with the same title.
+    needs: [discover, fuzz]
+    if: ${{ !cancelled() && (needs.discover.result == 'failure' || needs.fuzz.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: fuzz-failure-*
+          path: failures
+      - name: Open or update the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          # discover may have failed before setting its outputs.
+          TIER: ${{ needs.discover.outputs.tier || inputs.tier || (github.event.schedule == '41 3 * * 0' && 'weekly') || 'nightly' }}
+          REF: ${{ needs.discover.outputs.ref || inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}
+          SHA: ${{ needs.discover.outputs.sha || 'an unknown commit' }}
+          DISCOVER: ${{ needs.discover.result }}
+          FUZZ: ${{ needs.fuzz.result }}
+        run: |
+          shopt -s nullglob
+          gh label create fuzz --color B60205 --description "Found by the Fuzz workflow" 2> /dev/null || true
+
+          # file_issue TITLE BODY_FILE: comments on the open issue with
+          # exactly this title, or opens one.
+          file_issue() {
+            local number
+            number=$(gh issue list --state open --limit 1000 --json number,title |
+              jq -r --arg t "$1" 'map(select(.title == $t)) | .[0].number // empty')
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body-file "$2"
+              echo "Commented on #$number: $1"
+            else
+              gh issue create --title "$1" --body-file "$2" --label fuzz ||
+                gh issue create --title "$1" --body-file "$2"
+            fi
+          }
+
+          # excerpt LOG: from the first failure line to the end, else the
+          # tail; at most 150 lines and 15000 bytes.
+          excerpt() {
+            [ -f "$1" ] || { echo "(no log)"; return; }
+            local start
+            start=$(grep -n -m 1 -E '^--- FAIL|^panic: |fuzzing process hung|^FAIL|test timed out|^# ' "$1" | cut -d: -f1)
+            if [ -n "$start" ]; then tail -n "+$start" "$1"; else tail -n 60 "$1"; fi |
+              head -n 150 | head -c 15000
+          }
+
+          # One artifact per failing job, each in a directory of its own
+          # (or right in failures/ when there is only one).
+          metas=()
+          for m in failures/meta.json failures/*/meta.json; do
+            if [ -f "$m" ]; then metas+=("$m"); fi
+          done
+          when="the $TIER run ($EVENT) of \`$REF\` at $SHA"
+          if [ "${#metas[@]}" -eq 0 ]; then
+            {
+              echo "[A Fuzz run]($RUN_URL) failed before any target reported a failure: $when."
+              echo
+              echo "Discover: $DISCOVER, fuzz: $FUZZ. A job may have failed to set up or timed out, or the branch may be gone (the FUZZ_BRANCH variable); see the run's log."
+            } > body.md
+            file_issue "fuzz: the Fuzz workflow fails" body.md
+            exit 0
+          fi
+
+          for m in "${metas[@]}"; do
+            jq -c --arg dir "$(dirname "$m")" '. + {dir: $dir}' "$m"
+          done | jq -s -c 'group_by(.pkg + "." + .target)[]' |
+          while read -r group; do
+            pkg=$(jq -r '.[0].pkg' <<< "$group")
+            target=$(jq -r '.[0].target' <<< "$group")
+            slug=$(jq -r '.[0].pkg | if . == "." then "root" else gsub("/"; "_") end' <<< "$group")
+            {
+              echo "[$target in \`$pkg\`]($RUN_URL) failed in $when."
+              if [ "$(jq '.[0].inject' <<< "$group")" = true ]; then
+                echo
+                echo "**This is the artificial failure asked for with inject_failure, to test this report: close the issue.**"
+              fi
+              echo
+              echo "| Architecture | Result | New failing inputs | Go | CPU |"
+              echo "|---|---|---|---|---|"
+              jq -r '.[] | "| \(.arch) (\(.runner)) | \(.kind)\(if .status == "" then "" else " (exit \(.status))" end) | \(.inputs | map("`" + . + "`") | join(" ")) | \(.go) | \(.cpu) \(.simd) |"' <<< "$group"
+              arch=$(jq -r 'map(select(.inputs | length > 0)) | .[0].arch // empty' <<< "$group")
+              if [ -n "$arch" ]; then
+                echo
+                echo "To reproduce, put the new failing inputs of an architecture (artifact \`fuzz-failure-<arch>-$slug-$target\`) into the package's testdata and run its seed corpus:"
+                echo
+                echo '```sh'
+                echo "gh run download $RUN_ID -R $GH_REPO -n fuzz-failure-$arch-$slug-$target -D /tmp/failure"
+                echo "cp -R /tmp/failure/testdata $pkg/"
+                echo "go test -run '^$target\$' ./$pkg"
+                echo '```'
+              fi
+              jq -r '.[] | [.arch, .dir] | @tsv' <<< "$group" |
+              while IFS=$'\t' read -r arch dir; do
+                echo
+                echo "<details><summary>Log on $arch</summary>"
+                echo
+                echo '~~~'
+                excerpt "$dir/fuzz.log"
+                echo
+                echo '~~~'
+                echo
+                echo "</details>"
+              done
+            } > body.md
+            file_issue "fuzz: $pkg.$target fails" body.md
+          done

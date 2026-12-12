@@ -1039,6 +1039,12 @@ top) and fails when the total drops below 95%. The report of master, the
 same as `go tool cover -html` shows, is at
 [kolesa-team.github.io/go-webp](https://kolesa-team.github.io/go-webp/).
 
+CI also fuzzes the decoding path every night and every other fuzz target
+weekly, on linux/amd64 and linux/arm64
+([fuzz.yml](.github/workflows/fuzz.yml)).
+`go run ./internal/cmd/fuzzraw` turns a fuzz corpus into raw files for
+other tools.
+
 ## License
 MIT licensed. See the LICENSE file for details.
 
