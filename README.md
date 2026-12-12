@@ -399,7 +399,8 @@ The poster:
   `VP8_STATUS_NOT_ENOUGH_DATA`, the other refusals of the demuxer
   `VP8_STATUS_BITSTREAM_ERROR`, and the first frame the code of its
   decoder. The compressed data of the later frames is not read, so damage
-  there does not matter.
+  there does not matter. With `Crop`, damage to the first frame outside
+  the cropped area may go unnoticed, as for still pictures.
 - takes `Crop`, `Scale` and `Flip` on the canvas (`Crop` is not rounded to
   even coordinates, `Scale` works on premultiplied RGBA as for lossless
   pictures, and filtering is not bypassed when scaling), and the other
