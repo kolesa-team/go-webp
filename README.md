@@ -167,6 +167,13 @@ go run ./_examples/encode
 Lossless: `encoder.NewLosslessEncoderOptions(encoder.PresetDefault, level)`
 with `level` from 0 (fastest) to 9 (smallest), like `cwebp -z`.
 
+To keep an ICC profile, EXIF or XMP (since v2.2.0), set
+`options.Metadata = &utils.Metadata{ICCProfile: icc, EXIF: exif, XMP: xmp}`
+before encoding: the encoder copies the bytes, and an empty slice writes
+no chunk. `Metadata()` of a `decoder.Decoder` returns those chunks of a
+file, still or animated, as new copies. Neither side converts colors
+with the profile.
+
 #### Decode into a reused buffer
 ```go
 var img *image.NRGBA // nil: the first decode allocates it
@@ -414,6 +421,13 @@ The poster:
   `DecodeInto` together allocate about what they do for a still picture
   (under 1 KB without `Scale` and `Flip`). `DecodeContext` also stops
   while the frame headers are checked and while the output is cleared.
+
+The poster is tested against libwebp 1.6.0: it is the first image of
+`WebPAnimDecoder`, refused exactly when that is, also on the fuzzing
+corpora; and with `Crop`, `Scale` and `Flip` it is what `dwebp -crop`,
+`-scale` and `-flip` make of a lossless copy of that image (`cwebp
+-lossless -exact`), byte for byte (`Scale` against libwebp's portable C
+rescaler: its SIMD ones round by 1 differently in rare cases).
 
 ## Threads
 
@@ -1185,10 +1199,19 @@ benchmarks.
 go test ./...                              # unit, round-trip and conformance tests
 go test -tags purego ./...                 # the same on the pure Go code path
 go test -tags interop ./...                # also compare with cwebp/dwebp (libwebp tools in PATH)
+ANIM_RAW=/tmp/anim_raw make interop      # also animations against libwebp's WebPAnimDecoder
 go test -run '^$' -fuzz FuzzDecode ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
+
+`anim_raw` is `decoder/testdata/anim/anim_raw.c` built against libwebp
+1.6.0, as `decoder/testdata/anim/gen.sh` shows. With it,
+`TestInteropReplayCorpus` replays the seeds and committed corpora of the
+fuzz targets through libwebp and this package and compares the verdicts,
+the frame tables and the posters; `REPLAY_CORPUS` adds directories, such
+as the corpus of a local fuzzing run
+(`$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2`).
 
 CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the
