@@ -60,6 +60,9 @@ func (c VP8StatusCode) String() (label string) {
 	return
 }
 
+// The values of Vp8EncStatus.
+//
+// Deprecated: nothing returns a Vp8EncStatus; see Vp8EncStatus.
 const (
 	Vp8EncOk Vp8EncStatus = iota
 	Vp8EncErrorOutOfMemory
@@ -75,6 +78,12 @@ const (
 	Vp8EncErrorLast
 )
 
+// Vp8EncStatus is libwebp's WebPEncodingError.
+//
+// Deprecated: nothing in this module returns a Vp8EncStatus, and nothing in
+// v1 did: an encoding failure is reported as in v1, with the text "cannot
+// encode webppicture", and unwraps (errors.Unwrap) to its cause. It is kept
+// for compatibility.
 type Vp8EncStatus int
 
 func (c Vp8EncStatus) String() (label string) {

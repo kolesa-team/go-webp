@@ -81,8 +81,8 @@ func TestNewDecoder(t *testing.T) {
 				},
 			},
 		})
-		if want := "data is empty"; err == nil || err.Error() != want {
-			t.Fatalf("NewDecoder(invalid.webp): error %v, want %q", err, want)
+		if want := "data is empty"; err != ErrEmptyInput || err.Error() != want {
+			t.Fatalf("NewDecoder(invalid.webp): error %v, want ErrEmptyInput (%q)", err, want)
 		}
 	})
 	t.Run("not a webp file", func(t *testing.T) {

@@ -150,7 +150,8 @@ func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 		return nil, err
 	}
 	if len(data) == 0 {
-		return nil, errors.New("data is empty")
+		// v2.0.3 returned errors.New("data is empty"): the same text.
+		return nil, ErrEmptyInput
 	}
 	if options == nil {
 		options = &Options{}

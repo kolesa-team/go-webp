@@ -26,7 +26,6 @@ package decoder
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"image"
 	"io"
 	"math"
@@ -51,8 +50,9 @@ type Decoder struct {
 }
 
 // statusError formats like v1 ("<prefix>: VP8_STATUS_...") and unwraps to
-// the underlying *status.Error, which carries the libwebp status code and a
-// more detailed message.
+// the underlying error, usually a *status.Error, which carries the libwebp
+// status code and a more detailed message. Its own StatusCode is the code
+// its text shows, so that StatusCode and the text always agree.
 type statusError struct {
 	prefix string
 	err    error
@@ -68,6 +68,10 @@ func (e *statusError) Error() string {
 }
 
 func (e *statusError) Unwrap() error { return e.err }
+
+// StatusCode returns the code that Error shows: that of the wrapped error,
+// or VP8_STATUS_BITSTREAM_ERROR when it carries none (status.CodeOf).
+func (e *statusError) StatusCode() utils.VP8StatusCode { return status.CodeOf(e.err) }
 
 // NewDecoder reads the picture from r and checks its headers like
 // GetFeatures; the Decode methods decode the pixels. It reads r to EOF, so
@@ -137,7 +141,7 @@ func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
 // when readAll stopped reading it early (data is then the part read).
 func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err error) {
 	if len(data) == 0 {
-		return nil, errors.New("data is empty")
+		return nil, ErrEmptyInput
 	}
 
 	if options == nil {

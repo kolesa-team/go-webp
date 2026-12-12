@@ -55,8 +55,8 @@ func TestNewDecoderBytes(t *testing.T) {
 	}
 	for _, data := range [][]byte{nil, {}} {
 		d, err := NewDecoderBytes(data, nil)
-		if want := "data is empty"; d != nil || err == nil || err.Error() != want {
-			t.Errorf("NewDecoderBytes(%#v) = %v, %v; want %q", data, d, err, want)
+		if want := "data is empty"; d != nil || err != ErrEmptyInput || err.Error() != want {
+			t.Errorf("NewDecoderBytes(%#v) = %v, %v; want ErrEmptyInput (%q)", data, d, err, want)
 		}
 	}
 }

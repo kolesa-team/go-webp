@@ -26,7 +26,6 @@ package webp
 
 import (
 	"context"
-	"errors"
 	"image"
 	"image/color"
 	"io"
@@ -102,14 +101,16 @@ func GetFeatures(r io.Reader) (utils.BitstreamFeatures, error) {
 }
 
 // featuresError formats like decoder.NewDecoder's errors and unwraps to the
-// underlying *status.Error.
+// underlying *status.Error. Its StatusCode is the code its text shows.
 type featuresError struct{ err error }
 
 func (e *featuresError) Error() string {
-	return "cannot fetch features: " + status.CodeOf(e.err).String()
+	return "cannot fetch features: " + e.StatusCode().String()
 }
 
 func (e *featuresError) Unwrap() error { return e.err }
+
+func (e *featuresError) StatusCode() utils.VP8StatusCode { return status.CodeOf(e.err) }
 
 // readFeatures reads a growing prefix of r until the WebP headers up to the
 // VP8/VP8L frame header can be parsed (or r ends), and returns the same
@@ -129,7 +130,7 @@ func readFeatures(r io.Reader) (container.Features, error) {
 			}
 		}
 		if len(buf) == 0 {
-			return container.Features{}, errors.New("data is empty")
+			return container.Features{}, decoder.ErrEmptyInput
 		}
 		f, done, err := container.GetFeaturesPrefix(buf)
 		if !done && eof {

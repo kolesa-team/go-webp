@@ -323,7 +323,7 @@ func (a *lazyAlpha) decodeRows(rowEnd int) error {
 			if status.CodeOf(err) == utils.Vp8StatusOutOfMemory {
 				return err
 			}
-			return status.Bitstream("could not decode alpha data: " + err.Error())
+			return status.Wrap(utils.Vp8StatusBitstreamError, "could not decode alpha data", err)
 		}
 		if a.hdr.Filter != alpha.FilterNone {
 			var prev []byte

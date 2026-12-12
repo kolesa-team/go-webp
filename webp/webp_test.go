@@ -262,8 +262,8 @@ func TestDecodeConfig(t *testing.T) {
 	}
 
 	_, err := DecodeConfig(bytes.NewReader(nil), nil)
-	if want := "data is empty"; err == nil || err.Error() != want {
-		t.Fatalf("DecodeConfig(empty) error = %v, want %q", err, want)
+	if want := "data is empty"; err != ErrEmptyInput || err.Error() != want {
+		t.Fatalf("DecodeConfig(empty) error = %v, want ErrEmptyInput (%q)", err, want)
 	}
 	_, err = DecodeConfig(bytes.NewReader([]byte("RIFF\x16\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")), nil)
 	if want := "cannot fetch features: VP8_STATUS_BITSTREAM_ERROR"; err == nil || err.Error() != want {
