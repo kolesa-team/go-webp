@@ -28,6 +28,7 @@
 // They test only the fixtures and the oracle, not the Go code, so they do
 // not run again with -tags purego.
 // Run with: go test -tags interop -run Interop ./decoder
+// and, to check gen.sh (TestAnimFixturesRegen), make anim-fixtures.
 
 package decoder
 
@@ -303,15 +304,6 @@ func TestInteropAnimRawRequired(t *testing.T) {
 	}
 	broken := script("broken", "exit 3")
 	other := script("other", "echo decoder 1.7.0 demux 1.7.0")
-	var env []string
-	for _, kv := range os.Environ() {
-		switch strings.SplitN(kv, "=", 2)[0] {
-		case "ANIM_RAW", "CI", "PATH", "ANIM_MANIFEST_UPDATE":
-		default:
-			env = append(env, kv)
-		}
-	}
-	env = append(env, "PATH="+dir)
 	for _, c := range []struct {
 		env  []string
 		skip bool
@@ -323,13 +315,79 @@ func TestInteropAnimRawRequired(t *testing.T) {
 		{[]string{"ANIM_RAW=" + other}, false},
 		{[]string{"ANIM_RAW=" + other, "CI=true"}, false},
 	} {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestInteropAnimManifest$", "-test.v")
-		cmd.Env = append(append([]string(nil), env...), c.env...)
-		out, err := cmd.CombinedOutput()
-		skipped := bytes.Contains(out, []byte("--- SKIP: TestInteropAnimManifest"))
-		failed := bytes.Contains(out, []byte("--- FAIL: TestInteropAnimManifest"))
-		if c.skip && (err != nil || !skipped) || !c.skip && (err == nil || !failed) {
-			t.Errorf("%v: skipped %v, failed %v (%v), want skipped %v\n%s", c.env, skipped, failed, err, c.skip, out)
+		out, skipped, failed := runAnimTest(t, "TestInteropAnimManifest", dir, c.env)
+		if c.skip && !skipped || !c.skip && !failed {
+			t.Errorf("%v: skipped %v, failed %v, want skipped %v\n%s", c.env, skipped, failed, c.skip, out)
+		}
+	}
+}
+
+// runAnimTest runs the test binary on the test name alone, with the PATH
+// path, the variables of env and none of those the animated fixtures'
+// tests read otherwise, and reports whether the test was skipped (and the
+// binary exited 0) or failed (and it did not).
+func runAnimTest(t *testing.T, name, path string, env []string) (out []byte, skipped, failed bool) {
+	t.Helper()
+	var base []string
+	for _, kv := range os.Environ() {
+		switch strings.SplitN(kv, "=", 2)[0] {
+		case "ANIM_RAW", "ANIM_MANIFEST_UPDATE", "ANIM_FIXTURES_STRICT", "CI", "PATH":
+		default:
+			base = append(base, kv)
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$", "-test.v")
+	cmd.Env = append(append(base, "PATH="+path), env...)
+	out, err := cmd.CombinedOutput()
+	skipped = err == nil && bytes.Contains(out, []byte("--- SKIP: "+name))
+	failed = err != nil && bytes.Contains(out, []byte("--- FAIL: "+name))
+	return out, skipped, failed
+}
+
+// animToolVersion returns what the tool at path prints for -version, as
+// gen.sh reads it.
+func animToolVersion(path string) (string, error) {
+	out, err := exec.Command(path, "-version").CombinedOutput()
+	return string(out), err
+}
+
+// TestInteropAnimFixturesTools checks when TestAnimFixturesRegen skips:
+// with the tools missing or from another release of libwebp it is
+// skipped, and fails only when CI or ANIM_FIXTURES_STRICT=1 is set. It
+// runs the test binary on TestAnimFixturesRegen with a PATH that holds
+// only stand-ins for the tools, so gen.sh never runs.
+func TestInteropAnimFixturesTools(t *testing.T) {
+	tools := func(versions ...string) string {
+		dir := t.TempDir()
+		for i, tool := range []string{"cwebp", "webpmux", "img2webp", "gif2webp"} {
+			body := "#!/bin/sh\necho " + versions[i] + "\n"
+			if err := os.WriteFile(filepath.Join(dir, tool), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	empty := t.TempDir()
+	ubuntu := tools("1.3.2", "1.3.2", "1.3.2", "1.3.2")
+	mixed := tools("1.6.0", "1.7.0", "1.6.0", "1.6.0")
+	for _, c := range []struct {
+		tools, path string
+		env         []string
+		skip        bool
+		why         string
+	}{
+		{"none", empty, nil, true, "cwebp: "},
+		{"none", empty, []string{"CI=true"}, false, "cwebp: "},
+		{"1.3.2", ubuntu, nil, true, "cwebp is not libwebp 1.6.0: 1.3.2"},
+		{"1.3.2", ubuntu, []string{"CI=true"}, false, "cwebp is not libwebp 1.6.0: 1.3.2"},
+		{"1.3.2", ubuntu, []string{"ANIM_FIXTURES_STRICT=1"}, false, "cwebp is not libwebp 1.6.0: 1.3.2"},
+		{"webpmux 1.7.0", mixed, nil, true, "webpmux is not libwebp 1.6.0: 1.7.0"},
+		{"webpmux 1.7.0", mixed, []string{"ANIM_FIXTURES_STRICT=1"}, false, "webpmux is not libwebp 1.6.0: 1.7.0"},
+	} {
+		out, skipped, failed := runAnimTest(t, "TestAnimFixturesRegen", c.path, c.env)
+		if c.skip && !skipped || !c.skip && !failed || !bytes.Contains(out, []byte(c.why)) {
+			t.Errorf("tools %s, %v: skipped %v, failed %v, want skipped %v for %q\n%s",
+				c.tools, c.env, skipped, failed, c.skip, c.why, out)
 		}
 	}
 }
@@ -370,18 +428,25 @@ func TestInteropAnimHintOffBlends(t *testing.T) {
 	}
 }
 
-// TestInteropAnimFixtures runs gen.sh and requires the fixtures it writes
-// to be the committed ones, byte for byte: the recipe, the Go generators
-// and libwebp 1.6.0's tools give the same files on macOS arm64,
-// linux/amd64 and linux/arm64.
-func TestInteropAnimFixtures(t *testing.T) {
-	for _, tool := range []string{"cwebp", "webpmux", "img2webp", "gif2webp", "go"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			if os.Getenv("CI") != "" {
-				t.Fatalf("%s: %v", tool, err)
-			}
-			t.Skipf("%s: %v", tool, err)
+// TestAnimFixturesRegen runs gen.sh and requires the fixtures it writes to
+// be the committed ones, byte for byte: the recipe, the Go generators and
+// libwebp 1.6.0's tools give the same files on macOS arm64, linux/amd64
+// and linux/arm64.
+//
+// It checks the recipe, and is not a gate: the committed fixtures and the
+// manifest are the reference, and another runner image or Go release may
+// change what gen.sh writes without changing them. So its name keeps it
+// out of "-run Interop" (make interop and the interop steps of CI); CI
+// runs it in a step of its own that may fail without failing the job,
+// and make anim-fixtures runs it here. Tools that are missing, or are
+// another release than libwebp 1.6.0 (Ubuntu's webp package, a later
+// Homebrew), skip it, unless CI or ANIM_FIXTURES_STRICT=1 is set.
+func TestAnimFixturesRegen(t *testing.T) {
+	if err := checkAnimFixtureTools(exec.LookPath, animToolVersion); err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("ANIM_FIXTURES_STRICT") == "1" {
+			t.Fatalf("%v; CI or ANIM_FIXTURES_STRICT=1 is set, so gen.sh must run", err)
 		}
+		t.Skipf("%v; gen.sh needs libwebp 1.6.0's tools", err)
 	}
 	dir := t.TempDir()
 	cmd := exec.Command("sh", filepath.Join(animDir, "gen.sh"), dir)

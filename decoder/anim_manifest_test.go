@@ -751,3 +751,77 @@ func TestFindAnimRaw(t *testing.T) {
 		}
 	}
 }
+
+// checkAnimFixtureTools reports why gen.sh cannot regenerate the fixtures
+// here (TestAnimFixturesRegen): a tool it runs is missing from PATH, or is
+// not libwebp 1.6.0 by its -version output (gen.sh's own check, which
+// fails the script). nil means it can run.
+func checkAnimFixtureTools(lookPath func(string) (string, error), version func(path string) (string, error)) error {
+	for _, tool := range []string{"cwebp", "webpmux", "img2webp", "gif2webp"} {
+		path, err := lookPath(tool)
+		if err != nil {
+			return fmt.Errorf("%s: %w", tool, err)
+		}
+		v, err := version(path)
+		if err != nil {
+			return fmt.Errorf("%s -version: %v", tool, err)
+		}
+		if !strings.Contains(v, "1.6.0") {
+			return fmt.Errorf("%s is not libwebp 1.6.0: %s", tool, strings.TrimSpace(v))
+		}
+	}
+	if _, err := lookPath("go"); err != nil {
+		return fmt.Errorf("go: %w", err)
+	}
+	return nil
+}
+
+func TestCheckAnimFixtureTools(t *testing.T) {
+	// What libwebp 1.6.0's tools print for -version.
+	v160 := map[string]string{
+		"cwebp":    "1.6.0\nlibsharpyuv: 0.4.2\n",
+		"webpmux":  "1.6.0\n",
+		"img2webp": "[no output file specified]   [0 frames, 0 bytes].\nWebP Encoder version: 1.6.0\nWebP Mux version: 1.6.0\nlibsharpyuv: 0.4.2\n",
+		"gif2webp": "WebP Encoder version: 1.6.0\nWebP Mux version: 1.6.0\nlibsharpyuv: 0.4.2\n",
+	}
+	for _, c := range []struct {
+		name    string
+		missing string            // tool not in PATH
+		version map[string]string // -version output that replaces v160's
+		fail    string            // -version fails for this tool
+		err     string            // "" for nil
+	}{
+		{name: "1.6.0"},
+		{name: "no cwebp", missing: "cwebp", err: "cwebp: "},
+		{name: "no gif2webp", missing: "gif2webp", err: "gif2webp: "},
+		{name: "no go", missing: "go", err: "go: "},
+		{name: "ubuntu", version: map[string]string{"cwebp": "1.3.2\n"}, err: "cwebp is not libwebp 1.6.0: 1.3.2"},
+		{name: "1.7.0", version: map[string]string{"img2webp": "WebP Encoder version: 1.7.0\nWebP Mux version: 1.7.0\n"},
+			err: "img2webp is not libwebp 1.6.0: WebP Encoder version: 1.7.0"},
+		{name: "broken", fail: "webpmux", err: "webpmux -version: "},
+	} {
+		lookPath := func(name string) (string, error) {
+			if name == c.missing {
+				return "", exec.ErrNotFound
+			}
+			return "/bin/" + name, nil
+		}
+		version := func(path string) (string, error) {
+			tool := filepath.Base(path)
+			if tool == c.fail {
+				return "", errors.New("exit status 1")
+			}
+			if v, ok := c.version[tool]; ok {
+				return v, nil
+			}
+			return v160[tool], nil
+		}
+		err := checkAnimFixtureTools(lookPath, version)
+		if c.err == "" && err != nil || c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)) {
+			t.Errorf("%s: checkAnimFixtureTools = %v, want %q", c.name, err, c.err)
+		}
+		if c.missing != "" && !errors.Is(err, exec.ErrNotFound) {
+			t.Errorf("%s: error %v, want one wrapping exec.ErrNotFound", c.name, err)
+		}
+	}
+}

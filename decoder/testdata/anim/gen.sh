@@ -3,8 +3,10 @@
 # 1.6.0 command line tools (cwebp, webpmux, img2webp and gif2webp, from
 # PATH) and two Go programs: gen draws the source pictures, craft makes the
 # craft_* files by mutating bytes. The output is the same, byte for byte, on
-# macOS, linux/amd64 and linux/arm64; TestInteropAnimFixtures runs this
-# script and compares.
+# macOS, linux/amd64 and linux/arm64; TestAnimFixturesRegen
+# (decoder/anim_interop_test.go, make anim-fixtures) runs this script and
+# compares. That check is informational: the committed fixtures and
+# manifest.txt are the reference, and CI does not fail on it.
 #
 #   usage: gen.sh [outdir]      (outdir defaults to this directory)
 #
