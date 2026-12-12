@@ -253,7 +253,7 @@ func TestContractK10Limits(t *testing.T) {
 					}
 					ref := outcome(refImg, refErr)
 					refused := e.ycbcr && !in.ycbcr || e.nycbcra && !in.nycbcra
-					if code, _ := StatusCode(refErr); refused != (code == utils.Vp8StatusUnsupportedFeature) && in.name != "animated" {
+					if code, _ := StatusCode(refErr); refused != (code == utils.Vp8StatusUnsupportedFeature) {
 						t.Errorf("%s: %s", msg, ref)
 					}
 					passes := passes // image.Decode replaces them for itself only

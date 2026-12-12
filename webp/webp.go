@@ -61,6 +61,11 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // animation) exceeds options.Limits.MaxPixels; DecodeConfig still reports
 // that size. image.Decode, which calls Decode, always uses the default
 // limits.
+//
+// For an animated file Decode, and so image.Decode, returns the poster:
+// the first frame on a transparent image of the canvas size (see
+// decoder.Decoder.Decode). GetFeatures().HasAnimation tells animated files
+// apart.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {

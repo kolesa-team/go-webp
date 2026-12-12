@@ -39,7 +39,8 @@ import (
 //
 // Like Decode, DecodeInto fails with a *decoder.LimitError, before
 // allocating or writing pixels, when the area of the input exceeds
-// options.Limits.MaxPixels; DecodeConfig still reports that size.
+// options.Limits.MaxPixels; DecodeConfig still reports that size. For an
+// animated file it returns the poster, as Decode does.
 func DecodeInto(r io.Reader, dst *image.NRGBA, options *decoder.Options) (*image.NRGBA, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
@@ -55,6 +56,7 @@ func DecodeInto(r io.Reader, dst *image.NRGBA, options *decoder.Options) (*image
 // cancelled decode, without reading r any further. The fields of dst are
 // then unchanged, as after every error of DecodeInto. A Read already
 // blocked in r is not interrupted: see DecodeContext for how to bound it.
+// For an animated file it returns the poster, as Decode does.
 func DecodeIntoContext(ctx context.Context, r io.Reader, dst *image.NRGBA, options *decoder.Options) (*image.NRGBA, error) {
 	dec, err := newDecoderContext(ctx, r, options)
 	if err != nil {
@@ -69,7 +71,8 @@ func DecodeIntoContext(ctx context.Context, r io.Reader, dst *image.NRGBA, optio
 // the error of a cancelled decode (see decoder.Decoder.DecodeContext),
 // without reading r any further. Like Decode, it fails with a
 // *decoder.LimitError, before allocating pixels, when the area of the
-// input exceeds options.Limits.MaxPixels.
+// input exceeds options.Limits.MaxPixels, and returns the poster of an
+// animated file.
 //
 // A Read already blocked in r is not interrupted: with a client that stops
 // sending, DecodeContext returns only when that Read does. Bound the read at
