@@ -275,13 +275,14 @@ func TestMaxPixelsNoAllocation(t *testing.T) {
 		want float64
 	}{
 		// NewDecoderBytes with nil options: the Options, the Decoder and
-		// its Config. DecodeInto: the container.Image, the sink and its
-		// result, the *image.NRGBA. The alpha plane adds its lazy
-		// decoder, the method value that hands it to VP8 and its VP8L
-		// decoder.
-		{"../internal/container/testdata/grad_17x33_q70.webp", 7},
-		{"../internal/container/testdata/grada_17x33_q70.webp", 10},
-		{"../internal/container/testdata/grada_17x33_ll.webp", 7},
+		// its Config. DecodeInto: the sink and its result, the
+		// *image.NRGBA; the container.Image stays on the stack, as
+		// container.Parse, a wrapper of ParseInto, is inlined. The alpha
+		// plane adds its lazy decoder, the method value that hands it to
+		// VP8 and its VP8L decoder.
+		{"../internal/container/testdata/grad_17x33_q70.webp", 6},
+		{"../internal/container/testdata/grada_17x33_q70.webp", 9},
+		{"../internal/container/testdata/grada_17x33_ll.webp", 6},
 	} {
 		data := readPath(t, c.file)
 		var dst image.NRGBA
