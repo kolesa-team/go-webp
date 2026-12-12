@@ -272,6 +272,96 @@ func TestMetadataNoChunk(t *testing.T) {
 	}
 }
 
+// TestMetadataExits checks that without a chunk the Encoder frames its
+// file by the exits of v2.1.0, the branch for Metadata being taken before
+// them (§8.3 of the design): a VP8L payload, and a VP8 one without alpha,
+// are framed in place, in the headroom before them, and a VP8 payload with
+// alpha is assembled by WriteLossy into a buffer with 64 bytes of room for
+// the headers. The bytes alone cannot tell: WriteExtended writes the same
+// ones, but into a new buffer, which costs every encode without metadata
+// a copy of its file. With a chunk, the file is assembled into a new
+// buffer of its exact size.
+func TestMetadataExits(t *testing.T) {
+	rnd := rand.New(rand.NewSource(2))
+	r := image.Rect(0, 0, 21, 13)
+	opaque, alpha := image.NewNRGBA(r), image.NewNRGBA(r)
+	rnd.Read(opaque.Pix)
+	rnd.Read(alpha.Pix)
+	for i := 3; i < len(opaque.Pix); i += 4 {
+		opaque.Pix[i] = 0xff
+	}
+	metas := []*utils.Metadata{
+		nil,
+		{},
+		{ICCProfile: []byte{}, EXIF: []byte{}, XMP: []byte{}},
+		{XMP: []byte("<x/>")},
+		{ICCProfile: []byte("icc"), EXIF: []byte("exif")},
+	}
+	for _, c := range []struct {
+		name     string
+		src      image.Image
+		lossless bool
+		headroom int
+	}{
+		{"lossless", opaque, true, container.LosslessHeaderSize},
+		{"lossless with alpha", alpha, true, container.LosslessHeaderSize},
+		{"lossy", opaque, false, container.LossyHeaderSize},
+		{"lossy with alpha", alpha, false, 0},
+	} {
+		o := lossyOrLossless(t, c.lossless)
+		plain, err := encodeOnce(c.src, o)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		parsed, err := container.Parse(plain)
+		if err != nil {
+			t.Fatalf("%s: container.Parse: %v", c.name, err)
+		}
+		payload := parsed.Chunk()
+		if (parsed.ALPH != nil) != (c.headroom == 0) {
+			t.Fatalf("%s: ALPH chunk %v", c.name, parsed.ALPH != nil)
+		}
+		for i, m := range metas {
+			om := *o
+			om.Metadata = m
+			e, err := NewEncoder(c.src, &om)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// What the encoders pass: the payload after the headroom, with
+			// room for the padding byte of an odd payload.
+			buf := make([]byte, c.headroom+len(payload), c.headroom+len(payload)+1)
+			copy(buf[c.headroom:], payload)
+			out, err := e.file(buf, c.headroom, parsed.ALPH)
+			e.Release()
+			if err != nil {
+				t.Fatalf("%s: file: %v", c.name, err)
+			}
+			want := plain
+			if hasChunk(m) {
+				want = withMetadata(plain, r.Dx(), r.Dy(), *m)
+			}
+			if !bytes.Equal(out, want) {
+				t.Errorf("%s, Metadata %d: file gives other bytes than Encode", c.name, i)
+			}
+			switch {
+			case hasChunk(m):
+				if &out[0] == &buf[0] || cap(out) != len(out) {
+					t.Errorf("%s, Metadata %d: the file is not assembled into a new buffer of its size", c.name, i)
+				}
+			case c.headroom > 0:
+				if &out[0] != &buf[0] {
+					t.Errorf("%s, Metadata %d: the file is not framed in place", c.name, i)
+				}
+			default:
+				if &out[0] == &buf[0] || cap(out) != len(payload)+len(parsed.ALPH)+64 {
+					t.Errorf("%s, Metadata %d: the file is not assembled by WriteLossy (capacity %d)", c.name, i, cap(out))
+				}
+			}
+		}
+	}
+}
+
 // TestMetadataCopy checks that NewEncoder copies the bytes of Metadata:
 // changing the caller's Metadata, its bytes or its Options afterwards
 // changes nothing, and the copies do not alias them.
