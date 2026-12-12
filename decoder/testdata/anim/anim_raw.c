@@ -37,6 +37,10 @@
 // package directory without cgo breaks the build when cgo is enabled.
 // BlendNP is a copy of BlendPixelNonPremult in libwebp's
 // src/demux/anim_decode.c (BSD-3-Clause, see the NOTICE file).
+//
+// anim_opts.c includes this file after defining ANIM_RAW_OPTIONS and the
+// functions OptionsFlag (parses one of its extra flags) and OptionsApply
+// (sets them in the WebPDecoderOptions of the frames).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +95,9 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "-premult")) premult = 1;
     else if (!strcmp(argv[i], "-naive")) naive = 1;
     else if (!strcmp(argv[i], "-mt")) mt = 1;
+#ifdef ANIM_RAW_OPTIONS
+    else if (OptionsFlag(argc, argv, &i)) {}
+#endif
     else if (!strcmp(argv[i], "-version")) {
       const int d = WebPGetDecoderVersion(), m = WebPGetDemuxVersion();
       printf("decoder %d.%d.%d demux %d.%d.%d\n", d >> 16, (d >> 8) & 0xff, d & 0xff, m >> 16,
@@ -140,6 +147,9 @@ int main(int argc, char** argv) {
     o.use_threads = mt;
     WebPAnimDecoder* dec = WebPAnimDecoderNew(&data, &o);
     if (!dec) { fprintf(info, "animdec_new_error\n"); fclose(info); return 1; }
+#ifdef ANIM_RAW_OPTIONS
+    OptionsApply(&dec->config.options);
+#endif
     int k = 0;
     while (WebPAnimDecoderHasMoreFrames(dec)) {
       uint8_t* px; int ts;
@@ -164,6 +174,9 @@ int main(int argc, char** argv) {
         WebPDecoderConfig cfg;
         WebPInitDecoderConfig(&cfg);
         cfg.output.colorspace = premult ? MODE_rgbA : MODE_RGBA;
+#ifdef ANIM_RAW_OPTIONS
+        OptionsApply(&cfg.options);
+#endif
         if (WebPDecode(it.fragment.bytes, it.fragment.size, &cfg) != VP8_STATUS_OK) { rc = 1; break; }
         w = cfg.output.width; h = cfg.output.height;
         fr = (uint32_t*)malloc((size_t)w * h * 4);
