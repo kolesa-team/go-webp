@@ -176,6 +176,9 @@ func demuxCases() []demuxCase {
 		{name: "chunk_exceeds_riff", data: dmxAnim(dmxF(0, 0), chunkSized("XXXX", 100, 0, 0, 0, 0)), frames: -1},
 		{name: "chunk_size_max", data: dmxAnim(dmxF(0, 0), chunkSized("XXXX", math.MaxUint32)), frames: -1},
 		{name: "first_chunk_alph", data: riffOf(dmxA1, dmxV1), frames: -1},
+		// WebPGetFeatures takes a raw bitstream after the RIFF header;
+		// WebPDemux finds no known first chunk.
+		{name: "first_chunk_raw_vp8l", data: riffOf(dmxVP8L1), frames: -1},
 		// VP8X.
 		{name: "vp8x_size_12", data: riffOf(metaChunk("VP8X", append(vp8xOf(0x12, 4, 4)[8:], 0, 0)), animOf(0, 0), dmxF(0, 0)), frames: -1},
 		{name: "vp8x_reserved_01", data: riffOf(vp8xOf(0x13, 4, 4), animOf(0, 0), dmxF(0, 0)), frames: -1},
