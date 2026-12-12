@@ -30,6 +30,8 @@ import (
 	"math/rand"
 	"os"
 	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // TestFileIdentity pins the whole files the Encoder wrote at v2.1.0
@@ -46,11 +48,19 @@ import (
 // the small pictures are also compared with the one-shot encode of
 // webp.Encode.
 //
+// Every encode is also done with a Metadata that has no chunk, which must
+// write the same bytes: &utils.Metadata{} and, for the small pictures, one
+// whose three slices are empty but not nil.
+//
 // Set ENCODER_PRINT_FILE_HASHES to print the hashes.
 func TestFileIdentity(t *testing.T) {
 	cases := fileIdentityCases(t)
 	got := make([]string, len(cases))
 	for i, c := range cases {
+		noChunk := []*utils.Metadata{{}}
+		if c.oneShot { // the small pictures
+			noChunk = append(noChunk, &utils.Metadata{ICCProfile: []byte{}, EXIF: []byte{}, XMP: make([]byte, 0, 8)})
+		}
 		h := sha256.New()
 		for _, o := range c.opts {
 			b, err := encodeOnce(c.src, o)
@@ -61,6 +71,22 @@ func TestFileIdentity(t *testing.T) {
 				if one := encodeOneShot(t, c.src, o); !bytes.Equal(one, b) {
 					t.Fatalf("%s, method %d exact %d: the one-shot encode (%d bytes) differs from the snapshot's (%d bytes)",
 						c.name, o.Method, o.Exact, len(one), len(b))
+				}
+			}
+			for _, m := range noChunk {
+				om := *o
+				om.Metadata = m
+				mb, err := encodeOnce(c.src, &om)
+				if err != nil {
+					t.Fatalf("%s: Encode with Metadata %+v: %v", c.name, m, err)
+				}
+				if !bytes.Equal(mb, b) {
+					t.Fatalf("%s, method %d exact %d: Metadata %+v changes the file", c.name, o.Method, o.Exact, m)
+				}
+				if c.oneShot {
+					if one := encodeOneShot(t, c.src, &om); !bytes.Equal(one, b) {
+						t.Fatalf("%s, method %d exact %d: Metadata %+v changes the one-shot file", c.name, o.Method, o.Exact, m)
+					}
 				}
 			}
 			h.Write(b)

@@ -36,6 +36,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/oneshot"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8lenc"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // maxDimension is the largest width or height of a WebP image.
@@ -47,6 +48,8 @@ var ErrReleased = errors.New("encoder: Encode called after Release")
 
 // Encoder stores information to encode image
 type Encoder struct {
+	// options is the caller's: Encode reads none of it, and Options.Metadata
+	// in particular only from the copy in snap.
 	options *Options
 	config  *Config
 	// img is the picture to encode. Like v1 (which imported the source into
@@ -76,15 +79,19 @@ type Encoder struct {
 	mu       sync.RWMutex
 	released bool
 	// snap is the pooled storage of the snapshot (img's pixels, or pic and
-	// its alpha plane), if any. Release hands it back to the pools; if
-	// Release is never called, it is ordinary garbage once the Encoder is
-	// unreachable. Slices live here, behind a pointer, and not in the
+	// its alpha plane), if any, and the copy of Options.Metadata, if it
+	// has a chunk: a picture that is not copied (an *image.NRGBA, or the
+	// source of a one-shot lossless encode) has a snapshot only for that
+	// copy. Release hands the storage back to the pools and drops the copy;
+	// if Release is never called, it is ordinary garbage once the Encoder
+	// is unreachable. Slices live here, behind a pointer, and not in the
 	// Encoder itself, so that Encoder values stay comparable, as they were
 	// up to v2.0.3.
 	snap *snapshot
 }
 
-// snapshot is the pooled storage of an Encoder's copy of its source.
+// snapshot is the pooled storage of an Encoder's copy of its source, and
+// its copy of Options.Metadata.
 //
 // Up to v2.0.2 a runtime.AddCleanup cleanup on the Encoder also handed it
 // back to the pools once the Encoder was unreachable, as a safety net for
@@ -106,6 +113,11 @@ type snapshot struct {
 	// with pic, Dx() bytes per row, from planePool; nil if every sample is
 	// 0xff.
 	alpha []byte
+	// meta is NewEncoder's copy of Options.Metadata, the bytes and not
+	// only the slices, so that the caller may change or reuse them; nil if
+	// Options.Metadata has no chunk. (A pointer keeps the snapshot of the
+	// pictures without metadata at its size.)
+	meta *utils.Metadata
 }
 
 func (s *snapshot) release() {
@@ -115,6 +127,7 @@ func (s *snapshot) release() {
 	s.pic = nil
 	planePool.Put(s.alpha)
 	s.alpha = nil
+	s.meta = nil
 	snapshotsReleased.Add(1)
 }
 
@@ -164,10 +177,34 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 		e.img, s.pix = pooledNRGBA(e.bounds.Dx(), e.bounds.Dy())
 		convertNRGBA(e.img, src)
 	}
-	if s.pix != nil || s.pic != nil {
+	if m := options.Metadata; hasChunk(m) {
+		s.meta = copyMetadata(m)
+	}
+	if s.pix != nil || s.pic != nil || s.meta != nil {
 		e.snap = s
 	}
 	return e, nil
+}
+
+// hasChunk reports whether m has a metadata chunk to write: a non-empty
+// slice.
+func hasChunk(m *utils.Metadata) bool {
+	return m != nil && len(m.ICCProfile)+len(m.EXIF)+len(m.XMP) > 0
+}
+
+// copyMetadata returns a copy of m, whose bytes are copied into a single
+// buffer.
+func copyMetadata(m *utils.Metadata) *utils.Metadata {
+	buf := make([]byte, 0, len(m.ICCProfile)+len(m.EXIF)+len(m.XMP))
+	part := func(p []byte) []byte {
+		if len(p) == 0 {
+			return nil
+		}
+		start := len(buf)
+		buf = append(buf, p...)
+		return buf[start:len(buf):len(buf)]
+	}
+	return &utils.Metadata{ICCProfile: part(m.ICCProfile), EXIF: part(m.EXIF), XMP: part(m.XMP)}
 }
 
 func validDimensions(r image.Rectangle) bool {
@@ -211,9 +248,10 @@ func (e *Encoder) EncodeContext(ctx context.Context, w io.Writer) error {
 }
 
 // Release hands the Encoder's copy of its source picture back to internal
-// pools, so that later encodes can reuse the memory. Encode and
-// EncodeContext return ErrReleased afterwards. Release waits for the encodes
-// in progress on other goroutines; calling it again does nothing.
+// pools, so that later encodes can reuse the memory, and drops its copy of
+// Options.Metadata. Encode and EncodeContext return ErrReleased
+// afterwards. Release waits for the encodes in progress on other
+// goroutines; calling it again does nothing.
 //
 // Calling Release is optional: otherwise the garbage collector reclaims the
 // copy like any other memory once the Encoder is unreachable, as with v1,
@@ -322,9 +360,7 @@ func (e *Encoder) encodeLossless(interrupt func() bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The payload was written after LosslessHeaderSize bytes of headroom:
-	// add the RIFF headers in place instead of copying it.
-	return container.FrameLossless(buf)
+	return e.file(buf, container.LosslessHeaderSize, nil)
 }
 
 func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
@@ -414,12 +450,48 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if headroom > 0 {
-		return container.FrameLossy(payload)
-	}
+	return e.file(payload, headroom, alph)
+}
 
-	sw := sliceWriter{b: make([]byte, 0, len(payload)+len(alph)+64)}
-	if err := container.WriteLossy(&sw, e.bounds.Dx(), e.bounds.Dy(), payload, alph); err != nil {
+// file returns the WebP file of the coded picture: buf is headroom bytes
+// of headroom followed by the VP8L or VP8 payload, and alph the ALPH
+// payload of a lossy picture with alpha, whose buf has no headroom.
+//
+// Without metadata the file is written as up to v2.1.0, by one of three
+// exits: VP8L and VP8 without alpha are framed in place, in the headroom,
+// and VP8 with alpha is assembled into a new buffer. With metadata, the
+// one branch taken before them, every file is assembled into a buffer of
+// its exact size, which costs one copy of the payloads.
+func (e *Encoder) file(buf []byte, headroom int, alph []byte) ([]byte, error) {
+	lossless := e.config.Lossless
+	if s := e.snap; s != nil && s.meta != nil {
+		still := container.Still{
+			Width:    e.bounds.Dx(),
+			Height:   e.bounds.Dy(),
+			Lossless: lossless,
+			Image:    buf[headroom:],
+			ALPH:     alph,
+		}
+		n, err := container.ExtendedSize(&still, s.meta)
+		if err != nil {
+			return nil, err
+		}
+		sw := sliceWriter{b: make([]byte, 0, n)}
+		if err := container.WriteExtended(&sw, &still, s.meta); err != nil {
+			return nil, err
+		}
+		return sw.b, nil
+	}
+	switch {
+	case lossless:
+		// The payload was written after LosslessHeaderSize bytes of
+		// headroom: add the RIFF headers in place instead of copying it.
+		return container.FrameLossless(buf)
+	case headroom > 0:
+		return container.FrameLossy(buf)
+	}
+	sw := sliceWriter{b: make([]byte, 0, len(buf)+len(alph)+64)}
+	if err := container.WriteLossy(&sw, e.bounds.Dx(), e.bounds.Dy(), buf, alph); err != nil {
 		return nil, err
 	}
 	return sw.b, nil

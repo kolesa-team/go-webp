@@ -24,6 +24,8 @@ package encoder
 import (
 	"errors"
 	"fmt"
+
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // Default libwebp image hints
@@ -83,6 +85,15 @@ type (
 		Exact           int
 		UseDeltaPalette bool
 		UseSharpYuv     bool
+
+		// Metadata, if not nil, is written with the picture (v2.2.0): ICC before
+		// the image data (in an animation, before ANIM), EXIF and XMP after it.
+		// NewEncoder and NewAnimationEncoder copy the bytes it refers to, not only
+		// *Metadata: the caller may change or reuse them once the constructor has
+		// returned. An empty slice means no chunk; a nil Metadata, or one whose
+		// three slices are empty, writes no chunk and changes no byte of the
+		// output. A pointer keeps Options comparable.
+		Metadata *utils.Metadata
 	}
 )
 
