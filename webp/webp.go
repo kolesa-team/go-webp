@@ -55,6 +55,12 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // image for all of them: the output is nearly all of a decode's memory (4
 // bytes per pixel), and reusing it removes most of the garbage collector's
 // work.
+//
+// Decode fails with a *decoder.LimitError, before allocating pixels, when
+// the area of the input (the frame of a still picture, the canvas of an
+// animation) exceeds options.Limits.MaxPixels; DecodeConfig still reports
+// that size. image.Decode, which calls Decode, always uses the default
+// limits.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
@@ -65,7 +71,11 @@ func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 
 // DecodeConfig returns the dimensions of a WebP picture without decoding its
 // pixels. Only the headers up to the VP8/VP8L frame header are read from r;
-// they are validated like decoder.NewDecoder does.
+// they are validated like decoder.NewDecoder does. options are checked
+// first (a field of Limits negative other than decoder.NoLimit is
+// VP8_STATUS_INVALID_PARAM), but the limits do not apply: DecodeConfig
+// reports the size of an input that Decode refuses with a
+// *decoder.LimitError.
 //
 // For compatibility with v1 the reported ColorModel is color.RGBAModel,
 // although Decode returns an *image.NRGBA.

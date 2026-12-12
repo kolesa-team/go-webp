@@ -31,6 +31,13 @@ import (
 // "data is empty"; its status is VP8_STATUS_NOT_ENOUGH_DATA.
 var ErrEmptyInput = decoder.ErrEmptyInput
 
+// ErrLimitExceeded is decoder.ErrLimitExceeded, matched (errors.Is) by the
+// *decoder.LimitError of a decode function whose input exceeds
+// Options.Limits.MaxPixels. The status of that error is
+// VP8_STATUS_OUT_OF_MEMORY, as for the allocation cap: test
+// errors.Is(err, ErrLimitExceeded) first, and do not retry the same input.
+var ErrLimitExceeded = decoder.ErrLimitExceeded
+
 // StatusCode is decoder.StatusCode: it returns the libwebp status code
 // carried by err or by an error it wraps, and whether there is one. Errors
 // of the reader (for example a network failure) carry none: ok is false.
