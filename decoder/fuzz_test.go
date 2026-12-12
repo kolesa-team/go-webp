@@ -23,6 +23,7 @@ package decoder
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"io"
 	"math/rand/v2"
@@ -106,6 +107,27 @@ func FuzzDecode(f *testing.F) {
 			t.Fatal("empty image without error")
 		}
 
+		// MaxPixels at the area of the input changes nothing; one pixel
+		// lower gives a *LimitError, unless the decode fails before (the
+		// container), with the same error.
+		if area := int64(feat.Width) * int64(feat.Height); area > 1 {
+			lo := *o
+			lo.Limits = Limits{MaxPixels: area}
+			img2, err2 := newDec(t, data, &lo).Decode()
+			if errText(err) != errText(err2) || err == nil && !bytes.Equal(img.(*image.NRGBA).Pix, img2.(*image.NRGBA).Pix) {
+				t.Fatalf("MaxPixels at the area: %v, without limit: %v", err2, err)
+			}
+			lo.Limits.MaxPixels = area - 1
+			_, err2 = newDec(t, data, &lo).Decode()
+			if le, ok := errors.AsType[*LimitError](err2); ok {
+				if *le != (LimitError{LimitPixels, area, area - 1}) {
+					t.Fatalf("MaxPixels below the area: %+v", *le)
+				}
+			} else if err == nil || errText(err) != errText(err2) {
+				t.Fatalf("MaxPixels below the area: %v, without limit: %v", err2, err)
+			}
+		}
+
 		// DecodeInto a dirty buffer that is just large enough must give the
 		// same pixels (every output byte is written) and the same error.
 		n := 64
@@ -128,6 +150,14 @@ func FuzzDecode(f *testing.F) {
 			t.Fatal("empty Y'CbCr image without error")
 		}
 	})
+}
+
+// errText is the text of err, "" for nil.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // FuzzNewDecoderStream reads arbitrary inputs as streams of pieces of

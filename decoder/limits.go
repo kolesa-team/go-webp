@@ -167,3 +167,13 @@ func invalidLimit(name Limit, v int64) error {
 	return status.InvalidParam("invalid Limits." + string(name) + " " + strconv.FormatInt(v, 10) +
 		" (want 0 for the default, NoLimit, or a positive bound)")
 }
+
+// checkPixels returns a *LimitError when an input of w x h pixels (a still
+// frame, or the canvas of an animation) exceeds d's MaxPixels. It allocates
+// only on failure.
+func (d *Decoder) checkPixels(w, h int) error {
+	if n := int64(w) * int64(h); n > d.limits.MaxPixels {
+		return &LimitError{Limit: LimitPixels, Value: n, Max: d.limits.MaxPixels}
+	}
+	return nil
+}

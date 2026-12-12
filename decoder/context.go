@@ -36,6 +36,11 @@ import (
 // and the error satisfies errors.Is(err, context.Canceled) (or
 // context.DeadlineExceeded); its status code is VP8_STATUS_USER_ABORT.
 // Helper goroutines (UseThreads) have exited when DecodeContext returns.
+//
+// Like Decode, DecodeContext fails with a *LimitError, before allocating
+// pixels, when the area of the input (the frame of a still picture, the
+// canvas of an animation) exceeds Options.Limits.MaxPixels; DecodeConfig
+// still reports that size.
 func (d *Decoder) DecodeContext(ctx context.Context) (image.Image, error) {
 	img, err := d.decodeInto(call{ctx: ctx})
 	if err != nil {

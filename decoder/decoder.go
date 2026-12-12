@@ -331,6 +331,10 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 // pictures, use DecodeInto with one image for all of them: the output is
 // nearly all of a decode's memory (4 bytes per pixel), and reusing it
 // removes most of the garbage collector's work.
+//
+// Decode fails with a *LimitError, before allocating pixels, when the area of
+// the input (the frame of a still picture, the canvas of an animation)
+// exceeds Options.Limits.MaxPixels; DecodeConfig still reports that size.
 func (d *Decoder) Decode() (image.Image, error) {
 	img, err := d.decode(call{})
 	if err != nil {
@@ -355,6 +359,10 @@ func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
+		return nil, err
+	}
+	// The frame, or the canvas of an animation: before any pixel memory.
+	if err := d.checkPixels(parsed.Width, parsed.Height); err != nil {
 		return nil, err
 	}
 	if parsed.HasAnimation {
