@@ -28,6 +28,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -265,8 +266,11 @@ func canvasRef(t testing.TB, p Params, src *image.NRGBA, frame image.Rectangle, 
 // TestFrameRows checks that FrameRows gives the output of the whole canvas
 // fed to NewSink, for random frames on random canvases, with Crop, Scale
 // (with and without premultiplied rescaling), Flip and a dirty Dst, with
-// decoders that stop at NeedRows or deliver rows past it, and that it
-// writes nothing beyond the bytes of Dst it is given.
+// decoders that stop at NeedRows or deliver rows past it, and with
+// decoders that deliver premultiplied rows (a palette image) when
+// AcceptPremultiplied lets them, which it does exactly for premultiplied
+// rescaling; and that it writes nothing beyond the bytes of Dst it is
+// given.
 func TestFrameRows(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	for i := 0; i < 3000; i++ {
@@ -312,10 +316,26 @@ func TestFrameRows(t *testing.T) {
 			t.Fatalf("%+v, frame %v: NeedRows %d", p, frame, s.NeedRows())
 		}
 		if s.NeedRows() > 0 {
-			feedOver(t, s, src, r, r.Intn(2)*8)
+			rows := src
+			if r.Intn(2) == 0 {
+				accepted := s.AcceptPremultiplied()
+				if accepted != (p.ScaleW > 0 && p.Premultiply) {
+					t.Fatalf("%+v, frame %v: AcceptPremultiplied %v", p, frame, accepted)
+				}
+				if accepted {
+					pre := *src
+					pre.Pix = bytes.Clone(src.Pix)
+					resample.PremultiplyRGBA(pre.Pix)
+					rows = &pre
+				}
+			}
+			feedOver(t, s, rows, r, r.Intn(2)*8)
 		}
 		s.Done()
 		fill()
+		if s.AcceptPremultiplied() {
+			t.Fatalf("%+v, frame %v: AcceptPremultiplied once every row is out", p, frame)
+		}
 		got := result()
 		if got.Rect != want.Rect || !bytes.Equal(got.Pix, want.Pix) {
 			t.Fatalf("%+v, frame %v: output differs", p, frame)

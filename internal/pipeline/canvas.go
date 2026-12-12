@@ -231,8 +231,9 @@ func (s *CanvasSink) NeedRows() int { return s.need }
 // no memory besides that of the output sink (O(width) rows, and the output
 // image).
 //
-// FrameRows does not implement PremultipliedSink: the output sink
-// premultiplies the rows it rescales itself, transparent ones included.
+// FrameRows implements PremultipliedSink for the frame decoder when the
+// output sink premultiplies (Scale with Premultiply): see
+// AcceptPremultiplied.
 type FrameRows struct {
 	out           Sink
 	frame         image.Rectangle // on the canvas
@@ -304,6 +305,23 @@ func (s *FrameRows) Buffer(y, n int) []byte {
 
 // Stride implements Sink.
 func (s *FrameRows) Stride() int { return s.out.Stride() }
+
+// AcceptPremultiplied implements PremultipliedSink. The output sink accepts
+// premultiplied rows only before its first row (scaleSink), but the rows
+// FrameRows has fed it before the frame are transparent black, which
+// premultiplying leaves as they are, and all committed: from the frame
+// on, every row can come premultiplied, the columns beside the frame and
+// the rows below it being transparent too. The output sink then no longer
+// premultiplies; call it before the first Buffer call, as the interface
+// says.
+func (s *FrameRows) AcceptPremultiplied() bool {
+	out, ok := s.out.(*scaleSink)
+	if !ok || !out.premult || out.done {
+		return false
+	}
+	out.preDone = true
+	return true
+}
 
 // Commit implements Sink.
 func (s *FrameRows) Commit(y, n int) error {
