@@ -322,6 +322,9 @@ img, err := webp.DecodeContext(ctx, body, nil)
 code, ok := webp.StatusCode(err)
 switch {
 case err == nil:
+case errors.Is(err, webp.ErrLimitExceeded):
+	// The input is larger than Options.Limits allows (VP8_STATUS_OUT_OF_MEMORY).
+	// Deterministic, do not retry; a 413 or 422.
 case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 	// The client went away, or the time is up.
 case errors.As(err, new(*http.MaxBytesError)):
@@ -344,6 +347,7 @@ default:
 
 | Situation | How to tell | Code |
 |---|---|---|
+| input larger than `Options.Limits` allows (`MaxPixels`: the area of the picture, or of the canvas of an animation; also through `image.Decode`, which uses the default limits) | `errors.Is(err, webp.ErrLimitExceeded)` (the same error as `decoder.ErrLimitExceeded`); `errors.As` to a `*decoder.LimitError` gives the limit, the value and the bound (`cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (4294901760 > 268435456)`). Deterministic: answer 413 or 422 and do not retry. Check it first: its code is that of the allocation cap | `VP8_STATUS_OUT_OF_MEMORY` |
 | `ctx` cancelled or past its deadline | `errors.Is(err, context.Canceled)`, `errors.Is(err, context.DeadlineExceeded)` | `VP8_STATUS_USER_ABORT` once reading or decoding has started (`cannot decode picture: VP8_STATUS_USER_ABORT: context canceled`), also when the `Read` that saw it returned an error or `io.EOF`; none from `webp.DecodeContext` and `webp.DecodeIntoContext` when `ctx` is done before the call, and from `EncodeContext`: they return `ctx.Err()` itself. The cause given to `context.WithCancelCause` is not part of the error: see `context.Cause(ctx)` |
 | body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
@@ -354,7 +358,7 @@ default:
 | animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
 | truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
 | broken file, or not WebP at all (from a stream, reading stops at the first bytes that show it, so a later error of the reader is not seen) | `StatusCode` | `VP8_STATUS_BITSTREAM_ERROR` |
-| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
+| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`, a field of `Options.Limits` negative other than `decoder.NoLimit`) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
 | any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
 
 The encoder keeps v1's texts: `cannot validate config` for invalid

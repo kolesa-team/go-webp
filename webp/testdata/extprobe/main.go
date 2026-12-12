@@ -29,6 +29,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -59,6 +60,9 @@ func classify(err error) string {
 	switch {
 	case err == nil:
 		return "ok"
+	case errors.Is(err, webp.ErrLimitExceeded):
+		// Before the codes: its code is VP8_STATUS_OUT_OF_MEMORY.
+		return "limit exceeded"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -160,6 +164,15 @@ func main() {
 		panic(err)
 	}
 	jpg := jb.Bytes()
+	// An animation of one 1x1 frame on a 65536x65535 canvas: 84 bytes.
+	bomb, err := hex.DecodeString("524946464c00000057454250565038580a00000012000000ffff00feff00414e494d06" +
+		"000000000000000000414e4d4620000000000000000000000000000000640000005650" +
+		"384c080000002f00000000888808")
+	if err != nil {
+		panic(err)
+	}
+	tight := &decoder.Options{Limits: decoder.Limits{MaxPixels: 64*48 - 1}}
+	invalid := &decoder.Options{Limits: decoder.Limits{MaxFrames: -2}}
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -209,6 +222,37 @@ func main() {
 		}},
 		{"scale above cap", func() error {
 			_, err := webp.Decode(bytes.NewReader(lossy), &decoder.Options{Scale: image.Rect(0, 0, 1<<20, 1<<20)})
+			return err
+		}},
+		{"limit exceeded", func() error {
+			_, err := webp.Decode(bytes.NewReader(lossy), tight)
+			return err
+		}},
+		{"limit exceeded ycbcr", func() error {
+			d, err := decoder.NewDecoderBytes(lossy, tight)
+			if err != nil {
+				return err
+			}
+			_, err = d.DecodeYCbCr()
+			return err
+		}},
+		{"limit exceeded image.Decode", func() error {
+			_, _, err := image.Decode(bytes.NewReader(bomb))
+			return err
+		}},
+		{"limit not applied to DecodeConfig", func() error {
+			c, err := webp.DecodeConfig(bytes.NewReader(bomb), tight)
+			if err == nil && (c.Width != 65536 || c.Height != 65535) {
+				return fmt.Errorf("DecodeConfig %dx%d", c.Width, c.Height)
+			}
+			return err
+		}},
+		{"invalid limits", func() error {
+			_, err := webp.Decode(bytes.NewReader(lossy), invalid)
+			return err
+		}},
+		{"invalid limits empty", func() error {
+			_, err := webp.Decode(bytes.NewReader(nil), invalid)
 			return err
 		}},
 		{"canceled before", func() error {
@@ -309,5 +353,9 @@ func main() {
 			cs = code.String()
 		}
 		fmt.Printf("%s: %s %s: %v\n", p.name, classify(err), cs, err)
+		var le *decoder.LimitError
+		if errors.As(err, &le) {
+			fmt.Printf("%s: %s %d > %d\n", p.name, le.Limit, le.Value, le.Max)
+		}
 	}
 }

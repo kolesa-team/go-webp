@@ -112,6 +112,15 @@ not webp: corrupt VP8_STATUS_BITSTREAM_ERROR: cannot fetch features: VP8_STATUS_
 crop outside: invalid options VP8_STATUS_INVALID_PARAM: cannot decode picture: VP8_STATUS_INVALID_PARAM
 ycbcr of lossless: unsupported VP8_STATUS_UNSUPPORTED_FEATURE: cannot decode picture: VP8_STATUS_UNSUPPORTED_FEATURE
 scale above cap: out of memory (cap or broken ALPH) VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY
+limit exceeded: limit exceeded VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (3072 > 3071)
+limit exceeded: MaxPixels 3072 > 3071
+limit exceeded ycbcr: limit exceeded VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (3072 > 3071)
+limit exceeded ycbcr: MaxPixels 3072 > 3071
+limit exceeded image.Decode: limit exceeded VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (4294901760 > 268435456)
+limit exceeded image.Decode: MaxPixels 4294901760 > 268435456
+limit not applied to DecodeConfig: ok -: <nil>
+invalid limits: invalid options VP8_STATUS_INVALID_PARAM: VP8_STATUS_INVALID_PARAM: invalid Limits.MaxFrames -2 (want 0 for the default, NoLimit, or a positive bound)
+invalid limits empty: empty VP8_STATUS_NOT_ENOUGH_DATA: data is empty
 canceled before: canceled -: context canceled
 canceled before into: canceled -: context canceled
 canceled while reading: canceled VP8_STATUS_USER_ABORT: cannot decode picture: VP8_STATUS_USER_ABORT: context canceled

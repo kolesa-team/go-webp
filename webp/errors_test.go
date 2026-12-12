@@ -44,6 +44,7 @@ import (
 // The rows of the classification table (README, "Telling errors apart"),
 // as classify names them.
 const (
+	rowLimit        = "limit exceeded"                     // errors.Is(err, ErrLimitExceeded)
 	rowCanceled     = "canceled"                           // errors.Is(err, context.Canceled)
 	rowDeadline     = "deadline"                           // errors.Is(err, context.DeadlineExceeded)
 	rowBodyTooLarge = "body too large"                     // errors.As(err, new(*http.MaxBytesError))
@@ -65,16 +66,16 @@ const encodeFailedText = "cannot encode webppicture"
 
 // classify is what a service writes: the rows of the table, in order; the
 // first that matches decides. The rows recognized by errors.Is and
-// errors.As come before those of StatusCode, so that the cancelled decodes
-// (VP8_STATUS_USER_ABORT) and the empty input (VP8_STATUS_NOT_ENOUGH_DATA)
-// are told apart.
+// errors.As come before those of StatusCode, so that the limits of
+// Options.Limits (VP8_STATUS_OUT_OF_MEMORY, like the allocation cap), the
+// cancelled decodes (VP8_STATUS_USER_ABORT) and the empty input
+// (VP8_STATUS_NOT_ENOUGH_DATA) are told apart.
 func classify(err error) string {
 	switch {
 	case err == nil:
 		return "ok"
-	// The limits of Options.Limits come first, once they exist:
-	// errors.Is(err, ErrLimitExceeded), VP8_STATUS_OUT_OF_MEMORY like the
-	// allocation cap.
+	case errors.Is(err, ErrLimitExceeded):
+		return rowLimit
 	case errors.Is(err, context.Canceled):
 		return rowCanceled
 	case errors.Is(err, context.DeadlineExceeded):
@@ -254,9 +255,44 @@ func classCases(t *testing.T) []classCase {
 	const (
 		userAbort = utils.Vp8StatusUserAbort
 		abortText = "cannot decode picture: VP8_STATUS_USER_ABORT: "
+		limitText = "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels "
+		badLimits = "VP8_STATUS_INVALID_PARAM: invalid Limits.MaxPixels -2 (want 0 for the default, NoLimit, or a positive bound)"
 	)
+	bomb := animBomb(t)
+	tight := &decoder.Options{Limits: decoder.Limits{MaxPixels: 100*150 - 1}}
+	invalid := &decoder.Options{Limits: decoder.Limits{MaxPixels: -2}}
+	broken := bytes.Clone(lossy[:200])
+	broken[bytes.Index(broken, []byte{0x9d, 0x01, 0x2a})] = 0 // the VP8 start code
+	limitIs := []error{ErrLimitExceeded, decoder.ErrLimitExceeded}
 
 	return []classCase{
+		// A limit of Options.Limits: VP8_STATUS_OUT_OF_MEMORY, like the
+		// allocation cap, told apart by ErrLimitExceeded (first row). The
+		// text names the limit, the area of the input and the bound.
+		{name: "Decode, MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(15000 > 14999)", is: limitIs,
+			err: func(*testing.T) error { return decode(bytes.NewReader(small), tight) }},
+		{name: "DecodeIntoContext, MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(15000 > 14999)", is: limitIs,
+			err: func(*testing.T) error {
+				_, err := DecodeIntoContext(context.Background(), bytes.NewReader(lossless), nil, tight)
+				return err
+			}},
+		{name: "DecodeNYCbCrA, MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(15000 > 14999)", is: limitIs,
+			err: func(*testing.T) error { return decodeBytes(small, tight, nycbcra) }},
+		{name: "image.Decode, animation canvas above the default MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(4294901760 > 268435456)", is: limitIs,
+			err: func(*testing.T) error { _, _, err := image.Decode(bytes.NewReader(bomb)); return err }},
+		{name: "DecodeContext, animation canvas above the default MaxPixels, stream", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(4294901760 > 268435456)", is: limitIs, isNot: []error{context.Canceled},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, errAfter(bomb, io.EOF), nil)
+				return err
+			}},
+
 		// Cancellation, first form: ctx done before the call gives
 		// ctx.Err() itself, without a code.
 		{name: "DecodeContext, canceled before", row: rowCanceled, same: context.Canceled,
@@ -305,6 +341,18 @@ func classCases(t *testing.T) []classCase {
 				r := &hookReader{r: bytes.NewReader(lossy), hook: func() { cancel(errCause) }}
 				_, err := DecodeContext(ctx, r, nil)
 				return err
+			}},
+		{name: "DecodeContext, canceled before, invalid Limits", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error { _, err := DecodeContext(canceled, bytes.NewReader(lossy), invalid); return err }},
+		{name: "DecodeContext, canceled before, MaxPixels", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error { _, err := DecodeContext(canceled, bytes.NewReader(bomb), nil); return err }},
+		{name: "Decoder.DecodeContext, canceled, MaxPixels", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled}, isNot: limitIs,
+			err: func(*testing.T) error {
+				return decodeBytes(bomb, nil, func(d *decoder.Decoder) error {
+					_, err := d.DecodeContext(canceled)
+					return err
+				})
 			}},
 		{name: "DecodeContext, canceled with a cause before", row: rowCanceled, same: context.Canceled,
 			err: func(*testing.T) error {
@@ -484,6 +532,21 @@ func classCases(t *testing.T) []classCase {
 			err: func(*testing.T) error {
 				return decodeBytes(lossy, &decoder.Options{Scale: image.Rect(0, 0, 50, 75)}, ycbcr)
 			}},
+		// A field of Limits negative other than NoLimit, refused by
+		// GetConfig, so before the headers are parsed (contract K7): also
+		// for a broken header, and from DecodeConfig.
+		{name: "NewDecoder, invalid Limits", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { _, err := decoder.NewDecoder(bytes.NewReader(lossy), invalid); return err }},
+		{name: "Decode, invalid Limits", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { return decode(bytes.NewReader(bomb), invalid) }},
+		{name: "DecodeConfig, invalid Limits", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { _, err := DecodeConfig(bytes.NewReader(lossy), invalid); return err }},
+		{name: "NewDecoder, invalid Limits, broken header", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { _, err := decoder.NewDecoder(bytes.NewReader(broken), invalid); return err }},
+		{name: "NewDecoderBytes, invalid Limits, broken header", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { _, err := decoder.NewDecoderBytes(broken, invalid); return err }},
+		{name: "DecodeConfig, invalid Limits, empty", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error { _, err := DecodeConfig(bytes.NewReader(nil), invalid); return err }},
 
 		// Empty input: the v1 text, VP8_STATUS_NOT_ENOUGH_DATA.
 		{name: "NewDecoder, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
@@ -512,6 +575,20 @@ func classCases(t *testing.T) []classCase {
 			}},
 		{name: "DecodeConfig, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
 			err: func(*testing.T) error { _, err := DecodeConfig(bytes.NewReader(nil), nil); return err }},
+		// The empty input comes before invalid Limits (but in DecodeConfig).
+		{name: "NewDecoderBytes(nil), invalid Limits", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoderBytes(nil, invalid); return err }},
+		{name: "NewDecoder, empty, invalid Limits", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoder(errAfter(nil, io.EOF), invalid); return err }},
+		{name: "Decode, empty, invalid Limits", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { return decode(bytes.NewReader(nil), invalid) }},
+		{name: "DecodeContext, empty, invalid Limits", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, bytes.NewReader(nil), invalid)
+				return err
+			}},
 		{name: "GetFeatures, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
 			err: func(*testing.T) error { _, err := GetFeatures(bytes.NewReader(nil)); return err }},
 
@@ -529,6 +606,10 @@ func classCases(t *testing.T) []classCase {
 		// Other errors of the reader: returned as they are, without a code.
 		{name: "Decode, reader error", row: rowOther, same: errReaderFailed,
 			err: func(*testing.T) error { return decode(errAfter(lossy[:64], errReaderFailed), nil) }},
+		{name: "Decode, reader error, invalid Limits", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error { return decode(errAfter(lossy[:64], errReaderFailed), invalid) }},
+		{name: "Decode, reader error after the headers, MaxPixels", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error { return decode(errAfter(bomb, errReaderFailed), nil) }},
 		{name: "NewDecoder, reader error in the header", row: rowOther, same: errReaderFailed,
 			err: func(*testing.T) error {
 				_, err := decoder.NewDecoder(errAfter(lossy[:5], errReaderFailed), nil)
@@ -632,6 +713,26 @@ func TestErrorClassification(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestErrLimitExceeded checks that webp re-exports decoder's sentinel, its
+// text, and that only a *LimitError matches it: neither the allocation cap
+// nor another error of code VP8_STATUS_OUT_OF_MEMORY does.
+func TestErrLimitExceeded(t *testing.T) {
+	if ErrLimitExceeded != decoder.ErrLimitExceeded {
+		t.Fatal("webp.ErrLimitExceeded is not decoder.ErrLimitExceeded")
+	}
+	if got, want := ErrLimitExceeded.Error(), "decoder: input exceeds a limit"; got != want {
+		t.Errorf("text %q, want %q", got, want)
+	}
+	if code, ok := StatusCode(ErrLimitExceeded); ok {
+		t.Errorf("StatusCode(ErrLimitExceeded) = %v, want none (the *LimitError carries the code)", code)
+	}
+	for _, c := range classCases(t) {
+		if err := c.err(t); errors.Is(err, ErrLimitExceeded) != (c.row == rowLimit) {
+			t.Errorf("%s: errors.Is(%v, ErrLimitExceeded) = %v", c.name, err, !(c.row == rowLimit))
+		}
 	}
 }
 
