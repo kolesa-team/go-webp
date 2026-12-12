@@ -44,6 +44,10 @@ type Options struct {
 	Flip                   bool
 	DitheringStrength      int
 	AlphaDitheringStrength int
+
+	// Limits bound the input of every decode call; the zero value means the
+	// defaults. image.Decode always uses the defaults.
+	Limits Limits
 }
 
 // Config is the decoding configuration built by Options.GetConfig. It mirrors
@@ -97,12 +101,16 @@ type Config struct {
 
 // GetConfig builds the decoder configuration (the equivalent of libwebp's
 // WebPDecoderConfig options). A nil *Options yields the default
-// configuration.
+// configuration. It fails with VP8_STATUS_INVALID_PARAM when a field of
+// Limits is negative other than NoLimit.
 func (o *Options) GetConfig() (*Config, error) {
-	config := &Config{}
 	if o == nil {
-		return config, nil
+		return &Config{}, nil
 	}
+	if err := o.Limits.check(); err != nil {
+		return nil, err
+	}
+	config := &Config{}
 
 	config.BypassFiltering = o.BypassFiltering
 	config.NoFancyUpsampling = o.NoFancyUpsampling

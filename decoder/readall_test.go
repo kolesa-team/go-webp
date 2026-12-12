@@ -143,7 +143,7 @@ func TestReadAllLargeStream(t *testing.T) {
 
 // refNewDecoder is NewDecoder of v2.0.3, before it stopped reading early: it
 // reads all of r and only then checks the input. Its errors are the ones
-// NewDecoder must return.
+// NewDecoder must return. Since v2.2.0 it also takes the effective limits.
 func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 	data, err := refReadAll(r)
 	if err != nil {
@@ -160,6 +160,7 @@ func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 	if d.config, err = options.GetConfig(); err != nil {
 		return nil, err
 	}
+	d.limits = options.Limits.Effective()
 	if d.features, err = container.GetFeatures(data); err != nil {
 		return nil, &statusError{prefix: "cannot fetch features", err: err}
 	}
@@ -370,6 +371,9 @@ func sameResult(d *Decoder, err error, want *Decoder, wantErr error) string {
 	}
 	if d.features != want.features {
 		return fmt.Sprintf("features %+v, want %+v", d.features, want.features)
+	}
+	if d.limits != want.limits {
+		return fmt.Sprintf("limits %+v, want %+v", d.limits, want.limits)
 	}
 	if !bytes.Equal(d.data, want.data) {
 		return fmt.Sprintf("data of %d bytes differs from the %d-byte input", len(d.data), len(want.data))

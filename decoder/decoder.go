@@ -26,6 +26,7 @@ package decoder
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"image"
 	"io"
 	"math"
@@ -46,6 +47,7 @@ type Decoder struct {
 	options  *Options
 	config   *Config
 	features container.Features
+	limits   Limits // options.Limits.Effective(), taken with config
 }
 
 // statusError formats like v1 ("<prefix>: VP8_STATUS_...") and unwraps to
@@ -62,6 +64,10 @@ func (e *statusError) Error() string {
 	if code == utils.Vp8StatusUserAbort {
 		// Cancelled through a context: say why.
 		return e.prefix + ": " + code.String() + ": " + e.err.Error()
+	}
+	if le, ok := errors.AsType[*LimitError](e.err); ok {
+		// A limit: name it, and the field that raises it.
+		return e.prefix + ": " + code.String() + ": " + le.Error()
 	}
 	return e.prefix + ": " + code.String()
 }
@@ -152,6 +158,7 @@ func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err e
 	if d.config, err = d.options.GetConfig(); err != nil {
 		return nil, err
 	}
+	d.limits = d.options.Limits.Effective()
 
 	// получаем WebPBitstreamFeatures
 	if invalid == nil {
