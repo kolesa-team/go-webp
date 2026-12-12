@@ -64,9 +64,11 @@ func TestRecordTablesFillTheirRoom(t *testing.T) {
 		{bufferConfigs[4], 160, 11, 4, kindShrink4Z16},
 		{bufferConfigs[4], 1 << 16, 1<<14 + 1, 4, kindShrink4Z16},
 	} {
-		restore := SetLevelForTest(tc.cfg.level, tc.cfg.vbmi)
-		r, err := New(tc.sw, 3, tc.dw, 2, tc.c)
-		restore()
+		var (
+			r   *Rescaler
+			err error
+		)
+		tc.cfg.run(func() { r, err = New(tc.sw, 3, tc.dw, 2, tc.c) })
 		if err != nil {
 			t.Fatal(err)
 		}

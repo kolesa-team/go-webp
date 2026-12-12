@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"runtime/debug"
 	"testing"
 	"unsafe"
 
@@ -51,13 +52,67 @@ var rescalerConfigs = []struct {
 	{"avx512-vbmi", cpuinfo.AVX512, true},
 }
 
-// forEachRescalerConfig runs f in every configuration of rescalerConfigs.
+// forEachRescalerConfig runs f as a subtest in every configuration of
+// rescalerConfigs.
 func forEachRescalerConfig(t *testing.T, f func(t *testing.T, name string)) {
+	t.Helper()
 	for _, cfg := range rescalerConfigs {
-		restore := resample.SetLevelForTest(cfg.level, cfg.vbmi)
-		f(t, cfg.name)
-		restore()
+		t.Run(cfg.name, func(t *testing.T) {
+			withLevel(cfg.level, cfg.vbmi, func() { f(t, cfg.name) })
+		})
 	}
+}
+
+// withLevel runs f with the rescalers' kernel level forced to level (and
+// VBMI), and restores the level when f returns or ends its goroutine (as
+// t.Fatal does): left forced to a level the CPU lacks, it would make the
+// next tests of the package run kernels the CPU cannot execute.
+func withLevel(level cpuinfo.Level, vbmi bool, f func()) {
+	defer resample.SetLevelForTest(level, vbmi)()
+	f()
+}
+
+// TestWithLevelRestores checks that withLevel restores the kernel level
+// in every configuration of rescalerConfigs, also when f ends its
+// goroutine with runtime.Goexit, as t.Fatal does. The level shows in the
+// sizes of the rescaler buffers (the AVX-512 VBMI tables, on amd64).
+func TestWithLevelRestores(t *testing.T) {
+	sizes := func() [2]uint64 { return [2]uint64{resample.BufferBytes(1, 4), resample.BufferBytes(17, 1)} }
+	want := sizes()
+	forced := map[string][2]uint64{}
+	for _, cfg := range rescalerConfigs {
+		for _, exit := range []bool{false, true} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				withLevel(cfg.level, cfg.vbmi, func() {
+					forced[cfg.name] = sizes()
+					if exit {
+						runtime.Goexit()
+					}
+				})
+			}()
+			<-done
+			if got := sizes(); got != want {
+				t.Errorf("%s (runtime.Goexit %v): after withLevel the buffers take %v bytes, want %v as before", cfg.name, exit, got, want)
+			}
+		}
+	}
+	// On amd64 with assembly, the VBMI configuration differs; other
+	// builds have a single level.
+	t.Logf("buffer sizes per configuration: %v", forced)
+}
+
+// allocatedBytes returns the bytes the runtime counts as allocated while
+// f runs, with the garbage collector off: a collection started by large
+// buffers could allocate on its own (a few KiB under the race detector).
+func allocatedBytes(f func()) uint64 {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	f()
+	runtime.ReadMemStats(&m1)
+	return m1.TotalAlloc - m0.TotalAlloc
 }
 
 // pathName names the rows a sink gets: RGBA, or Y'CbCr(A) planes.
@@ -102,9 +157,10 @@ var rescalerGeometries = []struct{ sw, sh, dw, dh int }{
 // planes announced or not. The buffers are measured twice: as the
 // capacities of the buffers the sink holds (the RGBA work buffer from
 // NewSink, then the planes' work buffer and output rows from the first
-// CommitYUV), and as the bytes the runtime counts as allocated meanwhile,
-// which may exceed them only by the sink's own small objects and the
-// rounding of the allocator (at most 32 KiB in all).
+// CommitYUV), and as the bytes the runtime counts as allocated meanwhile
+// (the garbage collector off), which may exceed them only by the sink's
+// own small objects and the rounding of the allocator (at most 32 KiB in
+// all).
 func TestRescalerBytesMatchesBuffers(t *testing.T) {
 	forEachRescalerConfig(t, func(t *testing.T, name string) {
 		// Process-wide tables (those of the AVX-512 VBMI shrink) are
@@ -128,20 +184,28 @@ func TestRescalerBytesMatchesBuffers(t *testing.T) {
 					// Two collections empty the work buffer pool.
 					runtime.GC()
 					runtime.GC()
-					var m0, m1 runtime.MemStats
-					runtime.ReadMemStats(&m0)
-					s, _, err := NewSink(p)
+					var (
+						ss          *scaleSink
+						rgba        []uint32
+						err, errYUV error
+					)
+					a := allocatedBytes(func() {
+						var s Sink
+						if s, _, err = NewSink(p); err != nil {
+							return
+						}
+						ss = s.(*scaleSink)
+						rgba = *ss.work
+						if planes > 0 {
+							errYUV = initPlanes(s, planes)
+						}
+					})
 					if err != nil {
 						t.Fatalf("%s: NewSink: %v", what, err)
 					}
-					ss := s.(*scaleSink)
-					rgba := *ss.work
-					if planes > 0 {
-						if err := initPlanes(s, planes); err != nil {
-							t.Fatalf("%s: CommitYUV: %v", what, err)
-						}
+					if errYUV != nil {
+						t.Fatalf("%s: CommitYUV: %v", what, errYUV)
 					}
-					runtime.ReadMemStats(&m1)
 
 					got := 4 * uint64(cap(rgba))
 					tight := want
@@ -165,7 +229,7 @@ func TestRescalerBytesMatchesBuffers(t *testing.T) {
 					} else if got != tight {
 						t.Errorf("%s: the rescalers take %d bytes with an empty pool, rescalerBytes = %d (want %d)", what, got, want, tight)
 					}
-					if a := m1.TotalAlloc - m0.TotalAlloc; a < got || a > got+32<<10 {
+					if a < got || a > got+32<<10 {
 						t.Errorf("%s: %d bytes allocated, want %d plus at most 32 KiB", what, a, got)
 					}
 				}
@@ -210,14 +274,12 @@ func TestRescalerLimitBoundary(t *testing.T) {
 				ss := s.(*scaleSink)
 				rgba := *ss.work
 				for i := 0; i < 2; i++ {
-					var m0, m1 runtime.MemStats
-					runtime.ReadMemStats(&m0)
-					err := initPlanes(s, planes)
-					runtime.ReadMemStats(&m1)
+					var err error
+					a := allocatedBytes(func() { err = initPlanes(s, planes) })
 					if status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
 						t.Errorf("%s: CommitYUV with one more column, planes not announced: %v, want %v", what, err, utils.Vp8StatusOutOfMemory)
 					}
-					if a := m1.TotalAlloc - m0.TotalAlloc; a > 1<<10 {
+					if a > 1<<10 {
 						t.Errorf("%s: the refused CommitYUV allocated %d bytes", what, a)
 					}
 					if q := &ss.yuv; q.init || q.rowY != nil || unsafe.SliceData(*ss.work) != unsafe.SliceData(rgba) {

@@ -24,6 +24,7 @@ package resample
 import (
 	"math"
 	"reflect"
+	"runtime"
 	"runtime/debug"
 	"testing"
 	"unsafe"
@@ -51,6 +52,55 @@ var bufferConfigs = []bufferConfig{
 	{"avx512-vbmi", cpuinfo.AVX512, true},
 }
 
+// forEachBufferConfig runs f as a subtest in every configuration of
+// bufferConfigs.
+func forEachBufferConfig(t *testing.T, f func(t *testing.T, cfg bufferConfig)) {
+	t.Helper()
+	for _, cfg := range bufferConfigs {
+		t.Run(cfg.name, func(t *testing.T) { cfg.run(func() { f(t, cfg) }) })
+	}
+}
+
+// run runs f with the level of cfg forced, and restores the level when f
+// returns or ends its goroutine (as t.Fatal does): left forced to a level
+// the CPU lacks, it would make the next tests of the package run kernels
+// the CPU cannot execute.
+func (cfg bufferConfig) run(f func()) {
+	defer SetLevelForTest(cfg.level, cfg.vbmi)()
+	f()
+}
+
+// TestBufferConfigRestoresLevel checks that bufferConfig.run restores the
+// kernel level in every configuration, also when f ends its goroutine
+// with runtime.Goexit, as t.Fatal does. The level shows in the sizes of
+// the work buffers (the AVX-512 VBMI tables, on amd64).
+func TestBufferConfigRestoresLevel(t *testing.T) {
+	sizes := func() [2]uint64 { return [2]uint64{BufferBytes(1, 4), BufferBytes(17, 1)} }
+	want := sizes()
+	forced := map[string][2]uint64{}
+	for _, cfg := range bufferConfigs {
+		for _, exit := range []bool{false, true} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				cfg.run(func() {
+					forced[cfg.name] = sizes()
+					if exit {
+						runtime.Goexit()
+					}
+				})
+			}()
+			<-done
+			if got := sizes(); got != want {
+				t.Errorf("%s (runtime.Goexit %v): after run the buffers take %v bytes, want %v as before", cfg.name, exit, got, want)
+			}
+		}
+	}
+	// On amd64 with assembly, the VBMI configuration differs; other
+	// builds have a single level.
+	t.Logf("buffer sizes per configuration: %v", forced)
+}
+
 // bufferWidths are destination widths from 1 to the largest Init accepts,
 // around the record sizes (4 and 8 pixels) and where BufferSize overflows
 // a 32-bit int.
@@ -67,8 +117,7 @@ var bufferWidths = []int{
 // limit of internal/pipeline relies on: 40 to 48 (plus 536) for 4
 // channels, 16 to 40 (plus 72) for 1.
 func TestBufferBytes(t *testing.T) {
-	for _, cfg := range bufferConfigs {
-		restore := SetLevelForTest(cfg.level, cfg.vbmi)
+	forEachBufferConfig(t, func(t *testing.T, cfg bufferConfig) {
 		for c := 1; c <= 4; c++ {
 			for _, w := range bufferWidths {
 				uw, uc := uint64(w), uint64(c)
@@ -93,8 +142,7 @@ func TestBufferBytes(t *testing.T) {
 				}
 			}
 		}
-		restore()
-	}
+	})
 }
 
 // bufferGeometries are rescaler geometries (source width, destination
@@ -121,8 +169,7 @@ var bufferGeometries = []struct{ sw, dw, c int }{
 // Rescaler), which holds every record table the selected kernel uses.
 // Given a buffer of BufferSize cells, it allocates nothing.
 func TestInitAllocatesBufferBytes(t *testing.T) {
-	for _, cfg := range bufferConfigs {
-		restore := SetLevelForTest(cfg.level, cfg.vbmi)
+	forEachBufferConfig(t, func(t *testing.T, cfg bufferConfig) {
 		for _, g := range bufferGeometries {
 			r, err := New(g.sw, 3, g.dw, 2, g.c)
 			if err != nil {
@@ -145,8 +192,7 @@ func TestInitAllocatesBufferBytes(t *testing.T) {
 			}
 			checkTablesInside(t, cfg.name, r)
 		}
-		restore()
-	}
+	})
 }
 
 // allocsNoGC is testing.AllocsPerRun with the garbage collector off: a
