@@ -83,6 +83,13 @@ type DemuxLimits struct {
 	// other check of the demuxer, so that the verdict depends only on the
 	// features: an input whose features pass GetFeatures and exceed
 	// MaxPixels fails with the limit, whatever follows its headers.
+	//
+	// That holds for every input GetFeatures accepts: an animation, a
+	// still image with or without VP8X, a raw bitstream. So a still image
+	// that ends after its VP8X chunk fails with the limit, where Parse
+	// fails with NOT_ENOUGH_DATA. A caller that must report Parse's error
+	// for such a file checks the area of a still image after Parse, and
+	// sets MaxPixels for animations only.
 	MaxPixels int64
 	// MaxFrames bounds the number of frames. It is exceeded by frame
 	// MaxFrames+1.

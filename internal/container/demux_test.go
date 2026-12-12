@@ -872,6 +872,61 @@ func TestDemuxPixelsFirst(t *testing.T) {
 	}
 }
 
+// bigStill is a still image or raw bitstream larger than 2^28 pixels, or
+// about that large.
+type bigStill struct {
+	name   string
+	data   []byte
+	w, h   int64
+	accept bool // by the demuxer without limits
+}
+
+// bigStills returns an input of each kind that GetFeatures accepts but a
+// VP8X animation: raw bitstreams, simple and VP8X stills, and a still that
+// ends after its VP8X chunk (30 bytes), which the demuxer rejects.
+func bigStills() []bigStill {
+	vp8l := vp8lOf(16384, 16384, false, make([]byte, 31)...) // 36 bytes
+	vp8 := bytes.Clone(dmxVP81)
+	copy(vp8[6:], []byte{0xff, 0x3f, 0xff, 0x3f}) // 16383×16383
+	return []bigStill{
+		{"raw VP8L", vp8l, 16384, 16384, true},
+		{"raw VP8", vp8, 16383, 16383, true},
+		{"simple VP8L", riffOf(metaChunk("VP8L", vp8l)), 16384, 16384, true},
+		{"simple VP8", riffOf(metaChunk("VP8 ", vp8)), 16383, 16383, true},
+		{"VP8X still", riffOf(vp8xOf(0, 16384, 16384), metaChunk("VP8L", vp8l)), 16384, 16384, true},
+		{"VP8X only", riffOf(vp8xOf(0, 65536, 65535)), 65536, 65535, false},
+	}
+}
+
+// TestDemuxPixelsStill checks that MaxPixels holds, on the area that
+// GetFeatures reports, for every kind of input it accepts, not only VP8X
+// animations (bigStills).
+func TestDemuxPixelsStill(t *testing.T) {
+	for _, tt := range bigStills() {
+		area := tt.w * tt.h
+		for _, mode := range []func([]byte, *DemuxLimits) (Demuxed, error){Demux, DemuxFirst} {
+			var calls []limitCall
+			lim := sentinelLimits(&calls)
+			lim.MaxPixels = area - 1
+			if _, err := mode(tt.data, lim); err != errSentinel || len(calls) != 1 || calls[0] != (limitCall{LimitPixels, area, area - 1}) {
+				t.Errorf("%s: %v, calls %v; want Exceeded(LimitPixels, %d, %d)", tt.name, err, calls, area, area-1)
+			}
+			lim.MaxPixels = area
+			d, err := mode(tt.data, lim)
+			if (err == nil) != tt.accept || len(calls) != 1 || tt.accept && int64(d.CanvasWidth)*int64(d.CanvasHeight) != area {
+				t.Errorf("%s with MaxPixels at its area: %+v, %v, calls %v", tt.name, d, err, calls)
+			}
+		}
+	}
+	// The 30-byte file of the design, which Parse rejects with
+	// NOT_ENOUGH_DATA, unlike the demuxer under MaxPixels.
+	if d := riffOf(vp8xOf(0, 65536, 65535)); len(d) != 30 {
+		t.Errorf("VP8X only: %d bytes, want 30", len(d))
+	} else if _, err := Parse(d); code(err) != utils.Vp8StatusNotEnoughData {
+		t.Errorf("Parse of VP8X only: %v, want NOT_ENOUGH_DATA", err)
+	}
+}
+
 // TestDemuxErrorCodes checks the codes of the demuxer's errors, and the
 // messages of those that the verdict alone does not tell apart.
 func TestDemuxErrorCodes(t *testing.T) {
@@ -929,26 +984,33 @@ func expectLimited(d demuxer, lim *DemuxLimits) (l Limit, value, bound int64) {
 	return 0, 0, 0
 }
 
-// checkDemuxLimits checks Demux and DemuxFirst on data under MaxFrames
-// and MaxTotalPixels against expectLimited.
-func checkDemuxLimits(data []byte, maxFrames, maxTotal, output int64) error {
+// checkDemuxLimits checks Demux and DemuxFirst on data under the limits:
+// MaxPixels exceeded by GetFeatures' area, if GetFeatures accepts data,
+// whatever follows; else MaxFrames and MaxTotalPixels as expectLimited
+// says.
+func checkDemuxLimits(data []byte, maxPixels, maxFrames, maxTotal, output int64) error {
 	d, _ := demuxCount(data)
+	feat, ferr := GetFeatures(data)
+	area := int64(feat.Width) * int64(feat.Height)
 	for _, mode := range []func([]byte, *DemuxLimits) (Demuxed, error){Demux, DemuxFirst} {
 		var calls []limitCall
 		lim := sentinelLimits(&calls)
-		lim.MaxFrames, lim.MaxTotalPixels, lim.OutputPixels = maxFrames, maxTotal, output
+		lim.MaxPixels, lim.MaxFrames, lim.MaxTotalPixels, lim.OutputPixels = maxPixels, maxFrames, maxTotal, output
 		got, err := mode(data, lim)
 		l, value, bound := expectLimited(d, lim)
+		if ferr == nil && maxPixels > 0 && area > maxPixels {
+			l, value, bound = LimitPixels, area, maxPixels
+		}
 		if l != 0 {
 			if err != errSentinel || len(calls) != 1 || calls[0] != (limitCall{l, value, bound}) {
-				return fmt.Errorf("limits %d/%d/%d: %v, calls %v; want %v (%d > %d)", maxFrames, maxTotal, output, err, calls, l, value, bound)
+				return fmt.Errorf("limits %d/%d/%d/%d: %v, calls %v; want %v (%d > %d)", maxPixels, maxFrames, maxTotal, output, err, calls, l, value, bound)
 			}
 			continue
 		}
 		want, werr := mode(data, nil)
 		if len(calls) != 0 || (err == nil) != (werr == nil) || err != nil && err.Error() != werr.Error() ||
 			err == nil && (!sameDemuxed(got, want) || len(got.Frames) != len(want.Frames)) {
-			return fmt.Errorf("limits %d/%d/%d: %+v, %v (calls %v); without limits: %+v, %v", maxFrames, maxTotal, output, got, err, calls, want, werr)
+			return fmt.Errorf("limits %d/%d/%d/%d: %+v, %v (calls %v); without limits: %+v, %v", maxPixels, maxFrames, maxTotal, output, got, err, calls, want, werr)
 		}
 	}
 	return nil
@@ -986,7 +1048,7 @@ func TestDemuxLimits(t *testing.T) {
 		{append(bytes.Clone(dmxVP8L1), make([]byte, 12)...), 0, 9, 10, LimitTotalPixels, 10},
 		{append(bytes.Clone(dmxVP8L1), make([]byte, 12)...), 0, 10, 10, 0, 0},
 	} {
-		if err := checkDemuxLimits(tt.data, tt.maxFrames, tt.maxTotal, tt.outPx); err != nil {
+		if err := checkDemuxLimits(tt.data, 0, tt.maxFrames, tt.maxTotal, tt.outPx); err != nil {
 			t.Error(err)
 		}
 		var calls []limitCall
@@ -1216,14 +1278,19 @@ func TestDemuxChangedInput(t *testing.T) {
 // (verdict, canvas, flags, loop, background, every frame and its fragment);
 // frames lie inside the canvas, fragments inside the input and its RIFF
 // payload, with GetFeatures of a fragment giving the frame's size; still
-// images that Parse accepts have Parse's size and format. The limits
-// derived from the input's tail hold as checkDemuxLimits expects.
+// images that Parse accepts have Parse's size and format. The limits hold
+// as checkDemuxLimits expects: MaxFrames, MaxTotalPixels and OutputPixels
+// from the input's tail, with MaxPixels one below GetFeatures' area, which
+// must fail every input GetFeatures accepts, and at that area.
 func FuzzDemux(f *testing.F) {
 	for _, c := range demuxCases() {
 		f.Add(c.data)
 	}
 	for _, data := range demuxInputs(f) {
 		f.Add(data)
+	}
+	for _, s := range bigStills() {
+		f.Add(s.data)
 	}
 	// The tokens of libwebp's tests/fuzzer/fuzz.dict.
 	for _, tok := range []string{"ALPH", "ANIM", "ANMF", "EXIF", "ICCP", "RIFF", "VP8 ", "VP8L", "VP8X", "WEBP", "XMP ", "\x9D\x01\x2A"} {
@@ -1233,12 +1300,20 @@ func FuzzDemux(f *testing.F) {
 		if err := checkDemux(data); err != nil {
 			t.Fatal(err)
 		}
-		if len(data) < 3 {
-			return
+		var maxFrames, maxTotal, output int64
+		if len(data) >= 3 {
+			tail := data[len(data)-3:]
+			maxFrames, maxTotal, output = int64(tail[0]%8), int64(tail[1]), int64(tail[2])
 		}
-		tail := data[len(data)-3:]
-		if err := checkDemuxLimits(data, int64(tail[0]%8), int64(tail[1]), int64(tail[2])); err != nil {
-			t.Fatal(err)
+		pixels := []int64{0}
+		if feat, err := GetFeatures(data); err == nil {
+			area := int64(feat.Width) * int64(feat.Height)
+			pixels = []int64{area - 1, area}
+		}
+		for _, maxPixels := range pixels {
+			if err := checkDemuxLimits(data, maxPixels, maxFrames, maxTotal, output); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }
