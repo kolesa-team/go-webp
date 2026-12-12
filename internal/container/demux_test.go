@@ -872,24 +872,35 @@ func TestDemuxPixelsFirst(t *testing.T) {
 	}
 }
 
-// TestDemuxErrorCodes checks the codes of the demuxer's errors.
+// TestDemuxErrorCodes checks the codes of the demuxer's errors, and the
+// messages of those that the verdict alone does not tell apart.
 func TestDemuxErrorCodes(t *testing.T) {
 	basic := dmxAnim(dmxF(0, 0))
+	noImage := "demux: frame without an image"
+	alphaAfter := "demux: ALPH chunk after the image chunk"
 	for _, tt := range []struct {
 		name string
 		data []byte
 		code utils.VP8StatusCode
+		msg  string // the end of the error's text, if not empty
 	}{
-		{"empty", nil, utils.Vp8StatusNotEnoughData},
-		{"truncated", basic[:len(basic)-1], utils.Vp8StatusNotEnoughData},
-		{"raw shorter than 20 bytes", append(bytes.Clone(dmxVP8L1), make([]byte, 4)...), utils.Vp8StatusNotEnoughData},
-		{"no frames", dmxAnim(), utils.Vp8StatusBitstreamError},
-		{"tail", dmxAnim(dmxF(0, 0), []byte{0, 0}), utils.Vp8StatusBitstreamError},
-		{"bad frame", dmxAnim(anmfOf(0, 0, 1, 1, 0, 0, metaChunk("VP8L", []byte{0x2f, 0}))), utils.Vp8StatusBitstreamError},
+		{"empty", nil, utils.Vp8StatusNotEnoughData, ""},
+		{"truncated", basic[:len(basic)-1], utils.Vp8StatusNotEnoughData, ""},
+		{"raw shorter than 20 bytes", append(bytes.Clone(dmxVP8L1), make([]byte, 4)...), utils.Vp8StatusNotEnoughData, ""},
+		{"no frames", dmxAnim(), utils.Vp8StatusBitstreamError, "demux: no frames"},
+		{"tail", dmxAnim(dmxF(0, 0), []byte{0, 0}), utils.Vp8StatusBitstreamError, ""},
+		{"bad frame", dmxAnim(anmfOf(0, 0, 1, 1, 0, 0, metaChunk("VP8L", []byte{0x2f, 0}))), utils.Vp8StatusBitstreamError, ""},
+		// A frame with an ALPH chunk and no image chunk is incomplete
+		// (libwebp's !complete), whatever the size its ANMF chunk gives.
+		{"ANMF with ALPH only", dmxAnim(anmfOf(0, 0, 1, 1, 100, 0, dmxA1), dmxF(0, 0)), utils.Vp8StatusBitstreamError, noImage},
+		{"ANMF with ALPH, unknown, VP8", dmxAnim(anmfOf(0, 0, 1, 1, 100, 0, dmxA1, dmxX4, dmxV1)), utils.Vp8StatusBitstreamError, noImage},
+		{"still with ALPH, unknown, VP8", riffOf(vp8xOf(alphaFlag, 1, 1), dmxA1, dmxX4, dmxV1), utils.Vp8StatusBitstreamError, noImage},
+		{"ANMF with VP8, ALPH", dmxAnim(anmfOf(0, 0, 1, 1, 100, 0, dmxV1, dmxA1)), utils.Vp8StatusBitstreamError, alphaAfter},
+		{"still with VP8, ALPH", riffOf(vp8xOf(alphaFlag, 1, 1), dmxV1, dmxA1), utils.Vp8StatusBitstreamError, alphaAfter},
 	} {
 		for _, mode := range []func([]byte, *DemuxLimits) (Demuxed, error){Demux, DemuxFirst} {
-			if _, err := mode(tt.data, nil); code(err) != tt.code {
-				t.Errorf("%s: %v, want %v", tt.name, err, tt.code)
+			if _, err := mode(tt.data, nil); code(err) != tt.code || tt.msg != "" && !strings.HasSuffix(err.Error(), tt.msg) {
+				t.Errorf("%s: %v, want %v %q", tt.name, err, tt.code, tt.msg)
 			}
 		}
 	}

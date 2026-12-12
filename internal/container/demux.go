@@ -592,13 +592,17 @@ func (d *demuxer) storeFrame(num int, f *demuxFrame) error {
 // checks a frame, counts it and checks the limits; then it keeps f if it
 // is frame 1 or a table is being filled.
 //
-// Three checks of IsValidExtendedFormat cannot fail here, so they are not
-// made: a frame without an image chunk (!complete_) has no size; only
+// libwebp rejects a frame that is not complete (!complete_): in complete
+// input, one without an image chunk. An ANMF frame with only an ALPH
+// chunk has the size of its ANMF chunk, so the check is on the image
+// chunk, not on the size; the size check, which cannot fail after
+// GetFeatures, stays as a guard for frame. Two more checks of
+// IsValidExtendedFormat cannot fail here, so they are not made: only
 // parseSingleImage adds a frame to a still image, and only once; and
 // GetFeatures has checked that the image of a still VP8X file, its first
 // image chunk, has the size of the canvas (CheckFrameBounds, exact).
 func (d *demuxer) addFrame(f *demuxFrame) error {
-	if f.w <= 0 || f.h <= 0 {
+	if f.imgSize == 0 || f.w <= 0 || f.h <= 0 {
 		return errDemux("frame without an image")
 	}
 	if d.isExt {
