@@ -85,8 +85,11 @@ func canceledCtx() context.Context {
 }
 
 // TestErrEmptyInput checks that both constructors return ErrEmptyInput for
-// an empty input, also under a context (webp.DecodeContext), and that
-// ErrEmptyInput comes before the options and the headers are checked.
+// an empty input, also under a context (webp.DecodeContext), and not an
+// error of the headers, which an empty input lacks. Its order against the
+// options (ErrEmptyInput first, then VP8_STATUS_INVALID_PARAM from
+// Options.GetConfig) is not tested: GetConfig cannot fail yet, so the
+// options passed here are valid ones.
 func TestErrEmptyInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -111,7 +111,7 @@ truncated headers: truncated VP8_STATUS_NOT_ENOUGH_DATA: cannot fetch features: 
 not webp: corrupt VP8_STATUS_BITSTREAM_ERROR: cannot fetch features: VP8_STATUS_BITSTREAM_ERROR
 crop outside: invalid options VP8_STATUS_INVALID_PARAM: cannot decode picture: VP8_STATUS_INVALID_PARAM
 ycbcr of lossless: unsupported VP8_STATUS_UNSUPPORTED_FEATURE: cannot decode picture: VP8_STATUS_UNSUPPORTED_FEATURE
-scale above cap: output too large VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY
+scale above cap: out of memory (cap or broken ALPH) VP8_STATUS_OUT_OF_MEMORY: cannot decode picture: VP8_STATUS_OUT_OF_MEMORY
 canceled before: canceled -: context canceled
 canceled before into: canceled -: context canceled
 canceled while reading: canceled VP8_STATUS_USER_ABORT: cannot decode picture: VP8_STATUS_USER_ABORT: context canceled
@@ -125,6 +125,7 @@ jpeg body too large: corrupt VP8_STATUS_BITSTREAM_ERROR: cannot fetch features: 
 read deadline: read deadline -: read pipe: i/o timeout
 reader error: other -: connection reset
 encode after release: released -: encoder: Encode called after Release
+encode bad dimension: encode failed -: cannot encode webppicture
 invalid encoder options: other -: cannot validate config
 own coded error: code VP8_STATUS_SUSPENDED VP8_STATUS_SUSPENDED: resize: my error
 `

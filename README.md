@@ -310,7 +310,9 @@ status code that an error carries, and `ok == false` for an error without
 one, such as an error of the reader: a network failure does not look like a
 broken file. An error carries a code when it, or an error it wraps, has a
 method `StatusCode() utils.VP8StatusCode`; the decoder's errors show their
-code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`).
+code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`),
+except `ErrEmptyInput`; the encoder's keep v1's texts, which show none
+(below).
 For a service, check the rows in this order; the first that matches
 decides:
 
@@ -330,7 +332,10 @@ case errors.Is(err, webp.ErrEmptyInput):
 case !ok:
 	// Any other error of the reader (network).
 case code == utils.Vp8StatusOutOfMemory:
-	// The output exceeds the allocation cap: deterministic, do not retry.
+	// The output exceeds the allocation cap, or the alpha chunk (ALPH) is
+	// too short or its header cannot be read: libwebp reports both as
+	// OUT_OF_MEMORY, with the same text. Deterministic, do not retry; not
+	// a 413.
 default:
 	// A truncated, broken or unsupported file, or invalid options (below).
 }
@@ -343,7 +348,8 @@ default:
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
 | empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
 | encoder used after `Release` | `errors.Is(err, encoder.ErrReleased)` | none |
-| output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm) | `StatusCode`; deterministic, do not retry | `VP8_STATUS_OUT_OF_MEMORY` |
+| encode failed (`Encode`, `EncodeContext` and the `Encoder` methods; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code, or none (a dimension out of range, an invalid `AlphaCompression`) |
+| output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
 | animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
 | truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
 | broken file, or not WebP at all (from a stream, reading stops at the first bytes that show it, so a later error of the reader is not seen) | `StatusCode` | `VP8_STATUS_BITSTREAM_ERROR` |
@@ -351,9 +357,10 @@ default:
 | any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
 
 The encoder keeps v1's texts: `cannot validate config` for invalid
-options, without a code, and `cannot encode webppicture` for a failed
-encode, which unwraps (`errors.Unwrap`) to the detailed cause (`StatusCode`
-reports the code of that cause, if it has one).
+options (`NewEncoder`), without a code, and `cannot encode webppicture` for
+a failed encode, which unwraps (`errors.Unwrap`) to the detailed cause:
+`StatusCode` reports the code of that cause, if it has one, although the
+text shows none.
 
 ## Threads
 

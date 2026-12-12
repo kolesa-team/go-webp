@@ -24,8 +24,10 @@ package webp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
+	"image/color"
 	"io"
 	"net"
 	"net/http"
@@ -42,19 +44,24 @@ import (
 // The rows of the classification table (README, "Telling errors apart"),
 // as classify names them.
 const (
-	rowCanceled     = "canceled"         // errors.Is(err, context.Canceled)
-	rowDeadline     = "deadline"         // errors.Is(err, context.DeadlineExceeded)
-	rowBodyTooLarge = "body too large"   // errors.As(err, new(*http.MaxBytesError))
-	rowReadDeadline = "read deadline"    // errors.Is(err, os.ErrDeadlineExceeded)
-	rowEmpty        = "empty"            // errors.Is(err, ErrEmptyInput)
-	rowReleased     = "released"         // errors.Is(err, encoder.ErrReleased)
-	rowCap          = "output too large" // VP8_STATUS_OUT_OF_MEMORY
-	rowUnsupported  = "unsupported"      // VP8_STATUS_UNSUPPORTED_FEATURE
-	rowTruncated    = "truncated"        // VP8_STATUS_NOT_ENOUGH_DATA
-	rowCorrupt      = "corrupt"          // VP8_STATUS_BITSTREAM_ERROR
-	rowInvalid      = "invalid options"  // VP8_STATUS_INVALID_PARAM
-	rowOther        = "other"            // no code: the reader's own errors
+	rowCanceled     = "canceled"                           // errors.Is(err, context.Canceled)
+	rowDeadline     = "deadline"                           // errors.Is(err, context.DeadlineExceeded)
+	rowBodyTooLarge = "body too large"                     // errors.As(err, new(*http.MaxBytesError))
+	rowReadDeadline = "read deadline"                      // errors.Is(err, os.ErrDeadlineExceeded)
+	rowEmpty        = "empty"                              // errors.Is(err, ErrEmptyInput)
+	rowReleased     = "released"                           // errors.Is(err, encoder.ErrReleased)
+	rowEncode       = "encode failed"                      // an encode: the code of the cause, or none
+	rowOutOfMemory  = "out of memory (cap or broken ALPH)" // VP8_STATUS_OUT_OF_MEMORY
+	rowUnsupported  = "unsupported"                        // VP8_STATUS_UNSUPPORTED_FEATURE
+	rowTruncated    = "truncated"                          // VP8_STATUS_NOT_ENOUGH_DATA
+	rowCorrupt      = "corrupt"                            // VP8_STATUS_BITSTREAM_ERROR
+	rowInvalid      = "invalid options"                    // VP8_STATUS_INVALID_PARAM
+	rowOther        = "other"                              // no code: the reader's own errors
 )
+
+// encodeFailedText is the text of every failed encode (encoder's
+// encodeError), v1's, which shows no code.
+const encodeFailedText = "cannot encode webppicture"
 
 // classify is what a service writes: the rows of the table, in order; the
 // first that matches decides. The rows recognized by errors.Is and
@@ -80,6 +87,12 @@ func classify(err error) string {
 		return rowEmpty
 	case errors.Is(err, encoder.ErrReleased):
 		return rowReleased
+	// A service tells a failed encode by the call it made; classify, which
+	// takes the errors of every entry point, tells it by v1's text. Its
+	// code, if any, is that of the cause: VP8_STATUS_OUT_OF_MEMORY there is
+	// not the decoder's allocation cap.
+	case err.Error() == encodeFailedText:
+		return rowEncode
 	}
 	code, ok := StatusCode(err)
 	if !ok {
@@ -87,7 +100,7 @@ func classify(err error) string {
 	}
 	switch code {
 	case utils.Vp8StatusOutOfMemory:
-		return rowCap
+		return rowOutOfMemory
 	case utils.Vp8StatusUnsupportedFeature:
 		return rowUnsupported
 	case utils.Vp8StatusNotEnoughData:
@@ -160,6 +173,47 @@ var errReaderFailed = errors.New("connection reset by peer")
 // errCause is the cause given to context.WithCancelCause.
 var errCause = errors.New("client went away")
 
+// lossyAlpha returns a small lossy WebP file with an alpha channel: a
+// VP8X file with a compressed ALPH chunk.
+func lossyAlpha(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 48))
+	for y := range 48 {
+		for x := range 64 {
+			img.SetNRGBA(x, y, color.NRGBA{uint8(4 * x), uint8(5 * y), uint8(x ^ y), uint8(4 * x)})
+		}
+	}
+	o, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := Encode(&b, img, o); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// modifyALPH returns a copy of file with f applied to the payload of its
+// ALPH chunk; the sizes of the chunk and of the RIFF file follow.
+func modifyALPH(t *testing.T, file []byte, f func([]byte) []byte) []byte {
+	t.Helper()
+	i := bytes.Index(file, []byte("ALPH"))
+	if i < 12 {
+		t.Fatal("no ALPH chunk")
+	}
+	n := int(binary.LittleEndian.Uint32(file[i+4:]))
+	p := f(bytes.Clone(file[i+8 : i+8+n]))
+	out := binary.LittleEndian.AppendUint32(bytes.Clone(file[:i+4]), uint32(len(p)))
+	out = append(out, p...)
+	if len(p)&1 == 1 {
+		out = append(out, 0)
+	}
+	out = append(out, file[i+8+n+n&1:]...)
+	binary.LittleEndian.PutUint32(out[4:], uint32(len(out)-8))
+	return out
+}
+
 // classCases returns the errors of the classification table: every row
 // that v2.2.0 has so far, through the entry points that return it, with
 // the cases of v2.1.0 (webp.DecodeIntoContext with a done ctx,
@@ -170,6 +224,10 @@ func classCases(t *testing.T) []classCase {
 	small := readTestFile(t, "100x150_lossy.webp")
 	lossless := readTestFile(t, "100x150_lossless.webp")
 	jpg := readTestFile(t, "logo.jpg")
+	alpha := lossyAlpha(t)
+	if !bytes.Equal(modifyALPH(t, alpha, func(p []byte) []byte { return p }), alpha) {
+		t.Fatal("modifyALPH does not keep the file it is given")
+	}
 	anim, err := os.ReadFile("../internal/container/testdata/anim.webp")
 	if err != nil {
 		t.Fatal(err)
@@ -341,15 +399,32 @@ func classCases(t *testing.T) []classCase {
 
 		// An output above the allocation cap: deterministic, also on 32-bit
 		// targets and wasm, whose cap is lower.
-		{name: "Decode, Scale above the cap (lossy)", row: rowCap, code: utils.Vp8StatusOutOfMemory, ok: true,
+		{name: "Decode, Scale above the cap (lossy)", row: rowOutOfMemory, code: utils.Vp8StatusOutOfMemory, ok: true,
 			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
 			err: func(*testing.T) error {
 				return decode(bytes.NewReader(small), &decoder.Options{Scale: image.Rect(0, 0, 1<<20, 1<<20)})
 			}},
-		{name: "DecodeInto, Scale above the cap (lossless)", row: rowCap, code: utils.Vp8StatusOutOfMemory, ok: true,
+		{name: "DecodeInto, Scale above the cap (lossless)", row: rowOutOfMemory, code: utils.Vp8StatusOutOfMemory, ok: true,
 			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
 			err: func(*testing.T) error {
 				_, err := DecodeInto(bytes.NewReader(lossless), nil, &decoder.Options{Scale: image.Rect(0, 0, 1<<29, 1)})
+				return err
+			}},
+		// A small, broken file whose alpha chunk (ALPH) is too short or
+		// has a header that cannot be read: libwebp's ALPHInit fails and
+		// it reports VP8_STATUS_OUT_OF_MEMORY (dwebp: "Status:
+		// 1(OUT_OF_MEMORY)"), with the same text as the cap.
+		{name: "Decode, broken ALPH header", row: rowOutOfMemory, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
+			err: func(t *testing.T) error {
+				data := modifyALPH(t, alpha, func(p []byte) []byte { p[0] = 0xff; return p })
+				return decode(bytes.NewReader(data), nil)
+			}},
+		{name: "DecodeInto, ALPH chunk of 1 byte", row: rowOutOfMemory, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
+			err: func(t *testing.T) error {
+				data := modifyALPH(t, alpha, func(p []byte) []byte { return p[:1] })
+				_, err := DecodeInto(bytes.NewReader(data), nil, &decoder.Options{UseThreads: true})
 				return err
 			}},
 
@@ -480,9 +555,22 @@ func classCases(t *testing.T) []classCase {
 				_, err := encoder.NewEncoder(src, &encoder.Options{Quality: 200})
 				return err
 			}},
-		{name: "Encode, bad dimension", row: rowOther, text: "cannot encode webppicture",
+		// A failed encode keeps v1's text; it unwraps to a cause, here
+		// without a code. (A cause with a code, vp8enc.ErrTooManyTokens,
+		// takes a picture close to the maximum size: see
+		// internal/vp8enc's TestEncodeTooManyTokensStatusCode.)
+		{name: "Encode, bad dimension", row: rowEncode, text: encodeFailedText,
 			err: func(*testing.T) error {
 				return Encode(io.Discard, image.NewNRGBA(image.Rect(0, 0, 16384, 1)), nil)
+			}},
+		{name: "EncodeContext, invalid AlphaCompression", row: rowEncode, text: encodeFailedText,
+			err: func(t *testing.T) error {
+				o, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 75)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.AlphaCompression = 2
+				return EncodeContext(context.Background(), io.Discard, src, o)
 			}},
 	}
 }
@@ -495,7 +583,9 @@ var statusName = regexp.MustCompile(`VP8_STATUS_[A-Z_]+`)
 // that its case names, through the sentinels and types of its row and
 // StatusCode, and its text agrees with StatusCode: a code shown in the text
 // is the code StatusCode reports, and an error without a code shows none.
-// ErrEmptyInput keeps v1's text, "data is empty", which shows no code.
+// Two errors keep v1's texts, which show no code although StatusCode may
+// report one: ErrEmptyInput ("data is empty") and a failed encode
+// ("cannot encode webppicture", the code of its cause).
 func TestErrorClassification(t *testing.T) {
 	for _, c := range classCases(t) {
 		t.Run(c.name, func(t *testing.T) {
@@ -523,7 +613,9 @@ func TestErrorClassification(t *testing.T) {
 					t.Errorf("text %q shows %s; StatusCode = %v, %v", text, n, code, ok)
 				}
 			}
-			if ok && len(names) == 0 && err != ErrEmptyInput {
+			// The exceptions keep v1's texts; the README says that their
+			// code does not show.
+			if ok && len(names) == 0 && err != ErrEmptyInput && text != encodeFailedText {
 				t.Errorf("text %q shows no code; StatusCode = %v", text, code)
 			}
 			if c.same != nil && err != c.same {

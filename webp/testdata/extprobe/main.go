@@ -71,6 +71,10 @@ func classify(err error) string {
 		return "empty"
 	case errors.Is(err, encoder.ErrReleased):
 		return "released"
+	case err.Error() == "cannot encode webppicture":
+		// A service knows an encode by the call it made; the code, if
+		// any, is that of the cause.
+		return "encode failed"
 	}
 	code, ok := webp.StatusCode(err)
 	if !ok {
@@ -78,7 +82,7 @@ func classify(err error) string {
 	}
 	switch code {
 	case utils.Vp8StatusOutOfMemory:
-		return "output too large"
+		return "out of memory (cap or broken ALPH)"
 	case utils.Vp8StatusUnsupportedFeature:
 		return "unsupported"
 	case utils.Vp8StatusNotEnoughData:
@@ -279,6 +283,9 @@ func main() {
 			}
 			e.Release()
 			return e.Encode(io.Discard)
+		}},
+		{"encode bad dimension", func() error {
+			return webp.Encode(io.Discard, image.NewNRGBA(image.Rect(0, 0, 16384, 1)), nil)
 		}},
 		{"invalid encoder options", func() error {
 			_, err := encoder.NewEncoder(img, &encoder.Options{Quality: 200})
