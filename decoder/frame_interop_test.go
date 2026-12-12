@@ -62,6 +62,15 @@ func dwebpPath(t *testing.T) string {
 // webpmux refuses craft_vp8x_alpha_flag_off, whose VP8X alpha flag is
 // cleared while its frames have alpha (WebPMuxCreate validates the flags;
 // the demuxer does not), so its frames are left out.
+//
+// Dithering acts on few pictures: libwebp dithers a VP8 picture only where
+// its uv quantizer index is below 12 (VP8InitDithering), and an alpha
+// plane only when its ALPH header says the levels were quantized (as the
+// encoder writes for an alpha quality below 100). No frame of the
+// fixtures is such a picture, so the frames of
+// ditherAnim are decoded too. Each mode must change dwebp's output on at
+// least one frame: a mode that changes nothing would not see decodeFrame
+// drop its option.
 func TestInteropDecodeFrame(t *testing.T) {
 	muxRejects := map[string]bool{"craft_vp8x_alpha_flag_off.webp": true}
 	webpmux, dwebp := webpmuxPath(t), dwebpPath(t)
@@ -73,72 +82,115 @@ func TestInteropDecodeFrame(t *testing.T) {
 		{"", Config{}},
 		{"-nofancy", Config{NoFancyUpsampling: true}},
 		{"-nofilter", Config{BypassFiltering: true}},
-		{"-dither 100 -alpha_dither -mt", Config{DitheringStrength: 100, AlphaDitheringStrength: 100, UseThreads: true}},
+		{"-dither 100", Config{DitheringStrength: 100}},
+		{"-alpha_dither", Config{AlphaDitheringStrength: 100}},
+		{"-dither 50 -alpha_dither -mt", Config{DitheringStrength: 50, AlphaDitheringStrength: 100, UseThreads: true}},
 	}
 	compared, failures := 0, 0
-	for _, e := range readAnimManifest(t) {
-		if e.ErrFrame == -1 {
-			continue
-		}
-		path := filepath.Join(animDir, e.Name)
+	changed := make([]int, len(modes)) // frames on which modes[i] changed dwebp's output
+	var parsed container.Image
+	// check compares the frames of the animated file at path, from the
+	// first to frame last (from 0); frame errFrame must fail in both
+	// decoders.
+	check := func(name, path string, last, errFrame int) {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		frags, err := anmfFragments(data)
 		if err != nil {
-			t.Fatalf("%s: %v", e.Name, err)
+			t.Fatalf("%s: %v", name, err)
 		}
-		var parsed container.Image
-		for k, f := range e.Frames {
-			if e.ErrFrame >= 0 && k > e.ErrFrame {
-				break
-			}
-			frame := filepath.Join(dir, "frame.webp")
+		if last >= len(frags) {
+			t.Fatalf("%s: %d fragments, want at least %d", name, len(frags), last+1)
+		}
+		frame, pam := filepath.Join(dir, "frame.webp"), filepath.Join(dir, "frame.pam")
+		for k := 0; k <= last; k++ {
 			if msg, err := exec.Command(webpmux, "-get", "frame", strconv.Itoa(k+1), path, "-o", frame).CombinedOutput(); err != nil {
-				if muxRejects[e.Name] {
-					t.Logf("%s: left out, webpmux refuses it: %s", e.Name, bytes.TrimSpace(msg))
-					break
+				if muxRejects[name] {
+					t.Logf("%s: left out, webpmux refuses it: %s", name, bytes.TrimSpace(msg))
+					return
 				}
-				t.Fatalf("%s: webpmux -get frame %d: %v\n%s", e.Name, k+1, err, msg)
+				t.Fatalf("%s: webpmux -get frame %d: %v\n%s", name, k+1, err, msg)
 			}
 			if err := container.ParseInto(frags[k], &parsed); err != nil {
-				t.Fatalf("%s: frame %d: ParseInto: %v", e.Name, k+1, err)
+				t.Fatalf("%s: frame %d: ParseInto: %v", name, k+1, err)
 			}
-			for _, m := range modes {
-				pam := filepath.Join(dir, "frame.pam")
+			var plain []byte // dwebp's pixels without options
+			for i, m := range modes {
 				os.Remove(pam)
 				args := append(strings.Fields(m.flags), frame, "-pam", "-o", pam)
 				msg, derr := exec.Command(dwebp, args...).CombinedOutput()
 				img, err := decodeFrameNRGBA(&parsed, &m.c, call{})
-				name := fmt.Sprintf("%s: frame %d %q", e.Name, k+1, m.flags)
-				if k == e.ErrFrame {
+				what := fmt.Sprintf("%s: frame %d %q", name, k+1, m.flags)
+				if k == errFrame {
 					if derr == nil || err == nil {
-						t.Errorf("%s: dwebp error %v, decodeFrame error %v; both must fail", name, derr, err)
+						t.Errorf("%s: dwebp error %v, decodeFrame error %v; both must fail", what, derr, err)
 					}
 					continue
 				}
 				if derr != nil {
-					t.Fatalf("%s: dwebp: %v\n%s", name, derr, msg)
+					t.Fatalf("%s: dwebp: %v\n%s", what, derr, msg)
 				}
 				if err != nil {
-					t.Fatalf("%s: decodeFrame: %v", name, err)
+					t.Fatalf("%s: decodeFrame: %v", what, err)
 				}
-				want := readFramePAM(t, pam, f.W, f.H)
+				want := readFramePAM(t, pam, parsed.Width, parsed.Height)
 				if !bytes.Equal(img.Pix, want) {
-					t.Errorf("%s: the pixels differ from dwebp's", name)
+					t.Errorf("%s: the pixels differ from dwebp's", what)
+				}
+				if i == 0 {
+					plain = want
+				} else if !bytes.Equal(want, plain) {
+					changed[i]++
 				}
 				compared++
 			}
-			if k == e.ErrFrame {
+			if k == errFrame {
 				failures++
 			}
 		}
 	}
-	t.Logf("%d frame decodes compared, %d failures", compared, failures)
-	if compared < 4*80 || failures < 2 {
-		t.Errorf("%d frame decodes compared and %d failures, want at least %d and 2", compared, failures, 4*80)
+	for _, e := range readAnimManifest(t) {
+		if e.ErrFrame == -1 {
+			continue
+		}
+		last := len(e.Frames) - 1
+		if e.ErrFrame >= 0 {
+			last = e.ErrFrame
+		}
+		check(e.Name, filepath.Join(animDir, e.Name), last, e.ErrFrame)
 	}
+	check("ditherAnim", ditherAnim(t, webpmux, dir), 2, animNoError)
+	t.Logf("%d frame decodes compared, %d failures; frames each mode changed: %v", compared, failures, changed)
+	if compared < len(modes)*80 || failures < 2 {
+		t.Errorf("%d frame decodes compared and %d failures, want at least %d and 2", compared, failures, len(modes)*80)
+	}
+	for i, m := range modes[1:] {
+		if changed[i+1] == 0 {
+			t.Errorf("%q changed dwebp's output on no frame: it checks nothing", m.flags)
+		}
+	}
+}
+
+// ditherAnim writes to dir, with webpmux, an animation of three frames
+// that dithering acts on, and returns its path. Frame 1 is a VP8 picture
+// whose uv quantizer index is below 12, which "-dither" changes; frames 2
+// (at an offset) and 3 have an ALPH chunk of quantized levels, which
+// "-alpha_dither" smooths.
+func ditherAnim(t *testing.T, webpmux, dir string) string {
+	t.Helper()
+	out := filepath.Join(dir, "dither.webp")
+	args := []string{
+		"-frame", filepath.Join("..", "internal", "vp8", "testdata", "grad_129x65_o7.webp"), "+100+0+0+0-b",
+		"-frame", filepath.Join("..", "internal", "vp8l", "testdata", "alpha", "alpha_64x64_aq30.webp"), "+100+10+10+1+b",
+		"-frame", filepath.Join("..", "internal", "vp8l", "testdata", "alpha", "pal4_257x129_aq10.webp"), "+100",
+		"-loop", "0", "-o", out,
+	}
+	if msg, err := exec.Command(webpmux, args...).CombinedOutput(); err != nil {
+		t.Fatalf("webpmux %v: %v\n%s", args, err, msg)
+	}
+	return out
 }
 
 // readFramePAM returns the pixels of the w x h RGBA PAM file that
