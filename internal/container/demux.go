@@ -100,8 +100,11 @@ type DemuxLimits struct {
 	// frames that follow, so that value is the count of the whole input:
 	// up to its end, or to the first error in its structure. If both are
 	// exceeded, l names the one exceeded first (MaxFrames, if both are by
-	// the same frame). A nil Exceeded makes a *status.Error with code
-	// VP8_STATUS_OUT_OF_MEMORY.
+	// the same frame).
+	//
+	// Exceeded must return an error. If it is nil, or returns nil, the
+	// demuxer returns a *status.Error with code VP8_STATUS_OUT_OF_MEMORY:
+	// an exceeded bound never lets the input through.
 	Exceeded func(l Limit, value, max int64) error
 	// Interrupt, if not nil, is called every 1024 ANMF chunks of a walk
 	// (Demux walks the input twice). An error it returns stops the
@@ -657,10 +660,13 @@ func (d *demuxer) frameCost() int64 {
 	return max(int64(d.canvasW)*int64(d.canvasH), d.lim.OutputPixels)
 }
 
-// exceeded returns the error for a limit l exceeded by value.
+// exceeded returns the error for a limit l exceeded by value: lim.Exceeded's
+// or, if it makes none, OUT_OF_MEMORY.
 func (lim *DemuxLimits) exceeded(l Limit, value, max int64) error {
 	if lim.Exceeded != nil {
-		return lim.Exceeded(l, value, max)
+		if err := lim.Exceeded(l, value, max); err != nil {
+			return err
+		}
 	}
 	return status.New(utils.Vp8StatusOutOfMemory, "demux: input exceeds "+l.String()+
 		" ("+strconv.FormatInt(value, 10)+" > "+strconv.FormatInt(max, 10)+")")

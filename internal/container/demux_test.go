@@ -1009,6 +1009,44 @@ func TestDemuxLimits(t *testing.T) {
 	}
 }
 
+// TestDemuxExceededNil checks that an Exceeded hook that returns nil does
+// not turn an exceeded limit into success: the demuxer returns its
+// default error then, and Demux allocates no table.
+func TestDemuxExceededNil(t *testing.T) {
+	const n = 10000
+	many := animMixedN(n)
+	for _, tt := range []struct {
+		name string
+		data []byte
+		lim  DemuxLimits
+		msg  string
+	}{
+		{"MaxPixels", bomb84(), DemuxLimits{MaxPixels: 1 << 28}, "MaxPixels (4294901760 > 268435456)"},
+		{"MaxFrames", many, DemuxLimits{MaxFrames: 5}, "MaxFrames (10000 > 5)"},
+		{"MaxTotalPixels", many, DemuxLimits{MaxTotalPixels: 5}, "MaxTotalPixels (10000 > 5)"},
+	} {
+		for _, mode := range []func([]byte, *DemuxLimits) (Demuxed, error){Demux, DemuxFirst} {
+			var calls []limitCall
+			lim := tt.lim
+			lim.Exceeded = func(l Limit, value, max int64) error {
+				calls = append(calls, limitCall{l, value, max})
+				return nil
+			}
+			var ms0, ms1 runtime.MemStats
+			runtime.ReadMemStats(&ms0)
+			d, err := mode(tt.data, &lim)
+			runtime.ReadMemStats(&ms1)
+			if code(err) != utils.Vp8StatusOutOfMemory || !strings.Contains(err.Error(), tt.msg) || len(calls) != 1 ||
+				d.Frames != nil || d.FrameCount != 0 {
+				t.Errorf("%s with a nil Exceeded error: %v (calls %v, %d frames); want the default error", tt.name, err, calls, d.FrameCount)
+			}
+			if got := ms1.TotalAlloc - ms0.TotalAlloc; !raceEnabled && got > 16<<10 {
+				t.Errorf("%s with a nil Exceeded error: %d bytes allocated, want no table (%d bytes)", tt.name, got, n*unsafe.Sizeof(Frame{}))
+			}
+		}
+	}
+}
+
 // TestDemuxLimitsBeforeTable checks that a limit exceeded in Demux is
 // reported before the table is allocated, and that the frames past it
 // are only counted: the allocations do not grow with the frames, of any
