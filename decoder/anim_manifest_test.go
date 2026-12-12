@@ -1,0 +1,581 @@
+// The MIT License (MIT)
+//
+// Copyright (c) 2019 Amangeldy Kadyl
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+package decoder
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The animated fixtures (testdata/anim/*.webp, made by testdata/anim/gen.sh)
+// and their golden manifest, testdata/anim/manifest.txt: what libwebp
+// 1.6.0's WebPAnimDecoder (MODE_RGBA) makes of each of them, as
+// testdata/anim/anim_raw.c dumps it. TestInteropAnimManifest writes the
+// manifest and checks that the committed one is what anim_raw gives; the
+// tests here check the manifest against the fixtures without any tool.
+
+const (
+	animDir          = "testdata/anim"
+	animManifestPath = "testdata/anim/manifest.txt"
+
+	// animNoError is the ErrFrame of a file whose every frame decoded.
+	animNoError = -2
+)
+
+// animFrameInfo is a frame as libwebp's demuxer sees it (WebPIterator).
+type animFrameInfo struct {
+	X, Y, W, H int
+	Duration   int
+	Dispose    bool // WEBP_MUX_DISPOSE_BACKGROUND
+	Blend      bool // WEBP_MUX_BLEND
+	HasAlpha   bool
+	Size       int // bytes of the frame's ALPH and VP8 chunks, or VP8L chunk
+}
+
+// animOutput is a canvas returned by WebPAnimDecoderGetNext.
+type animOutput struct {
+	Timestamp int
+	SHA256    string // of the canvas: W*H*4 bytes of non-premultiplied RGBA
+}
+
+// animManifestEntry is the record of one fixture.
+type animManifestEntry struct {
+	Name   string // file name in testdata/anim
+	Size   int
+	SHA256 string // of the file
+
+	// ErrFrame is where libwebp failed: -1 when WebPDemux or
+	// WebPAnimDecoderNew rejected the file (nothing else is recorded then),
+	// k >= 0 when WebPAnimDecoderGetNext failed on frame k (from 0) after
+	// returning Outputs[:k], animNoError when every frame decoded.
+	ErrFrame int
+
+	CanvasW, CanvasH int
+	Loop             int
+	Background       uint32 // 0xAARRGGBB, as WebPDemuxGetI returns it
+	FrameCount       int
+	Flags            uint32 // of VP8X
+	Frames           []animFrameInfo
+	Outputs          []animOutput
+}
+
+const animManifestHeader = `# What libwebp 1.6.0's WebPAnimDecoder (MODE_RGBA) makes of the fixtures
+# of this directory, as anim_raw.c dumps it. Written by
+# TestInteropAnimManifest (decoder/anim_interop_test.go) when
+# ANIM_MANIFEST_UPDATE=1; see gen.sh. One record per file:
+#
+# file NAME size BYTES sha256 HEX
+# error -1
+#     WebPDemux or WebPAnimDecoderNew rejected the file; or:
+# canvas W H loop N bgcolor 0xAARRGGBB frames N flags 0xVP8X_FLAGS
+# frame N x X y Y w W h H dur MS dispose 0|1 blend 0|1 alpha 0|1 size BYTES
+#     each frame (from 1) as WebPDemux sees it: dispose 1 is to the
+#     background, blend 1 is WEBP_MUX_BLEND, alpha is has_alpha, size the
+#     bytes of its ALPH and VP8 chunks or of its VP8L chunk
+# out K ts MS sha256 HEX
+#     each frame (from 0) that WebPAnimDecoderGetNext returned: its
+#     timestamp and the SHA-256 of the canvas, W*H*4 bytes of RGBA
+# error K
+#     GetNext failed on frame K (from 0), after the K frames before it
+`
+
+// formatAnimManifest writes the manifest of entries.
+func formatAnimManifest(entries []animManifestEntry) string {
+	var b strings.Builder
+	b.WriteString(animManifestHeader)
+	for _, e := range entries {
+		fmt.Fprintf(&b, "\nfile %s size %d sha256 %s\n", e.Name, e.Size, e.SHA256)
+		if e.ErrFrame == -1 {
+			b.WriteString("error -1\n")
+			continue
+		}
+		fmt.Fprintf(&b, "canvas %d %d loop %d bgcolor 0x%08x frames %d flags 0x%x\n",
+			e.CanvasW, e.CanvasH, e.Loop, e.Background, e.FrameCount, e.Flags)
+		for i, f := range e.Frames {
+			fmt.Fprintf(&b, "frame %d x %d y %d w %d h %d dur %d dispose %d blend %d alpha %d size %d\n",
+				i+1, f.X, f.Y, f.W, f.H, f.Duration, animBit(f.Dispose), animBit(f.Blend), animBit(f.HasAlpha), f.Size)
+		}
+		for k, o := range e.Outputs {
+			fmt.Fprintf(&b, "out %d ts %d sha256 %s\n", k, o.Timestamp, o.SHA256)
+		}
+		if e.ErrFrame >= 0 {
+			fmt.Fprintf(&b, "error %d\n", e.ErrFrame)
+		}
+	}
+	return b.String()
+}
+
+// animBit is 1 for true, 0 for false.
+func animBit(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// parseAnimManifest reads a manifest. Lines are split into fields
+// (strings.Fields), so CRLF line ends (a Windows checkout) are fine.
+func parseAnimManifest(r io.Reader) ([]animManifestEntry, error) {
+	var entries []animManifestEntry
+	sc := bufio.NewScanner(r)
+	n := 0
+	for sc.Scan() {
+		n++
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		var e *animManifestEntry
+		if len(entries) > 0 {
+			e = &entries[len(entries)-1]
+		}
+		if err := parseAnimManifestLine(&entries, e, f); err != nil {
+			return nil, fmt.Errorf("manifest line %d: %v", n, err)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		if err := entries[i].check(); err != nil {
+			return nil, fmt.Errorf("manifest: %s: %v", entries[i].Name, err)
+		}
+	}
+	return entries, nil
+}
+
+func parseAnimManifestLine(entries *[]animManifestEntry, e *animManifestEntry, f []string) error {
+	if f[0] != "file" && e == nil {
+		return fmt.Errorf("%q before the first file line", f[0])
+	}
+	if e != nil && e.ErrFrame != animNoError && f[0] != "file" {
+		return fmt.Errorf("%q after the error line", f[0])
+	}
+	switch f[0] {
+	case "file":
+		v, err := animFields(f, 2, "size", "sha256")
+		if err != nil {
+			return err
+		}
+		size, err := strconv.Atoi(v[0])
+		if err != nil {
+			return err
+		}
+		*entries = append(*entries, animManifestEntry{Name: f[1], Size: size, SHA256: v[1], ErrFrame: animNoError})
+	case "canvas":
+		if e.FrameCount != 0 || e.CanvasW != 0 {
+			return errors.New("second canvas line")
+		}
+		if len(f) < 3 {
+			return errors.New("short canvas line")
+		}
+		v, err := animFields(f, 3, "loop", "bgcolor", "frames", "flags")
+		if err != nil {
+			return err
+		}
+		if e.CanvasW, e.CanvasH, err = animAtoi2(f[1], f[2]); err != nil {
+			return err
+		}
+		if e.Loop, e.FrameCount, err = animAtoi2(v[0], v[2]); err != nil {
+			return err
+		}
+		bg, err := strconv.ParseUint(strings.TrimPrefix(v[1], "0x"), 16, 32)
+		if err != nil {
+			return err
+		}
+		flags, err := strconv.ParseUint(strings.TrimPrefix(v[3], "0x"), 16, 32)
+		if err != nil {
+			return err
+		}
+		e.Background, e.Flags = uint32(bg), uint32(flags)
+	case "frame":
+		v, err := animFields(f, 2, "x", "y", "w", "h", "dur", "dispose", "blend", "alpha", "size")
+		if err != nil {
+			return err
+		}
+		if f[1] != strconv.Itoa(len(e.Frames)+1) {
+			return fmt.Errorf("frame %s, want %d", f[1], len(e.Frames)+1)
+		}
+		var n [9]int
+		for i := range v {
+			if n[i], err = strconv.Atoi(v[i]); err != nil {
+				return err
+			}
+		}
+		for _, i := range []int{5, 6, 7} {
+			if n[i] != 0 && n[i] != 1 {
+				return fmt.Errorf("%s %d, want 0 or 1", []string{"dispose", "blend", "alpha"}[i-5], n[i])
+			}
+		}
+		e.Frames = append(e.Frames, animFrameInfo{
+			X: n[0], Y: n[1], W: n[2], H: n[3], Duration: n[4],
+			Dispose: n[5] == 1, Blend: n[6] == 1, HasAlpha: n[7] == 1, Size: n[8],
+		})
+	case "out":
+		v, err := animFields(f, 2, "ts", "sha256")
+		if err != nil {
+			return err
+		}
+		if f[1] != strconv.Itoa(len(e.Outputs)) {
+			return fmt.Errorf("out %s, want %d", f[1], len(e.Outputs))
+		}
+		ts, err := strconv.Atoi(v[0])
+		if err != nil {
+			return err
+		}
+		e.Outputs = append(e.Outputs, animOutput{Timestamp: ts, SHA256: v[1]})
+	case "error":
+		if len(f) != 2 {
+			return errors.New("malformed error line")
+		}
+		k, err := strconv.Atoi(f[1])
+		if err != nil {
+			return err
+		}
+		if k < -1 {
+			return fmt.Errorf("error %d", k)
+		}
+		e.ErrFrame = k
+	default:
+		return fmt.Errorf("unknown line %q", f[0])
+	}
+	return nil
+}
+
+// animFields checks that f[skip:] is the key-value pairs keys, in this
+// order, and returns their values.
+func animFields(f []string, skip int, keys ...string) ([]string, error) {
+	if len(f) != skip+2*len(keys) {
+		return nil, fmt.Errorf("%s line with %d fields, want %d", f[0], len(f), skip+2*len(keys))
+	}
+	v := make([]string, len(keys))
+	for i, k := range keys {
+		if f[skip+2*i] != k {
+			return nil, fmt.Errorf("%s line: %q where %q goes", f[0], f[skip+2*i], k)
+		}
+		v[i] = f[skip+2*i+1]
+	}
+	return v, nil
+}
+
+// animAtoi2 parses two decimal numbers.
+func animAtoi2(a, b string) (int, int, error) {
+	x, err := strconv.Atoi(a)
+	if err != nil {
+		return 0, 0, err
+	}
+	y, err := strconv.Atoi(b)
+	return x, y, err
+}
+
+// check checks that a record is complete: every frame of the demuxer
+// listed, and an output for each frame before the error, if any.
+func (e *animManifestEntry) check() error {
+	if len(e.SHA256) != 64 {
+		return fmt.Errorf("file sha256 %q", e.SHA256)
+	}
+	if e.ErrFrame == -1 {
+		if e.CanvasW != 0 || len(e.Frames) != 0 || len(e.Outputs) != 0 {
+			return errors.New("error -1 with a demuxed file")
+		}
+		return nil
+	}
+	if e.CanvasW <= 0 || e.CanvasH <= 0 {
+		return errors.New("no canvas line")
+	}
+	if len(e.Frames) != e.FrameCount {
+		return fmt.Errorf("%d frame lines, %d frames", len(e.Frames), e.FrameCount)
+	}
+	want := e.FrameCount
+	if e.ErrFrame >= 0 {
+		if e.ErrFrame >= e.FrameCount {
+			return fmt.Errorf("error %d with %d frames", e.ErrFrame, e.FrameCount)
+		}
+		want = e.ErrFrame
+	}
+	if len(e.Outputs) != want {
+		return fmt.Errorf("%d out lines, want %d", len(e.Outputs), want)
+	}
+	for k, o := range e.Outputs {
+		if len(o.SHA256) != 64 {
+			return fmt.Errorf("out %d: sha256 %q", k, o.SHA256)
+		}
+	}
+	return nil
+}
+
+// readAnimManifest reads testdata/anim/manifest.txt.
+func readAnimManifest(t testing.TB) []animManifestEntry {
+	t.Helper()
+	data, err := os.ReadFile(animManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := parseAnimManifest(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+// animSHA256 is the SHA-256 of b in hexadecimal.
+func animSHA256(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// TestAnimManifest checks the manifest against the fixtures: one record
+// per file, for the file's bytes, in the canonical form, with the
+// properties of libwebp's output that the decoder's tests rely on.
+func TestAnimManifest(t *testing.T) {
+	data, err := os.ReadFile(animManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := parseAnimManifest(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := formatAnimManifest(entries), strings.ReplaceAll(string(data), "\r\n", "\n"); got != want {
+		t.Errorf("the manifest is not in the form TestInteropAnimManifest writes it")
+	}
+
+	files, err := filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	if !slices.IsSorted(names) {
+		t.Errorf("manifest records not sorted by name: %v", names)
+	}
+	byName := map[string]animManifestEntry{}
+	for _, e := range entries {
+		if _, dup := byName[e.Name]; dup {
+			t.Errorf("%s: two records", e.Name)
+		}
+		byName[e.Name] = e
+	}
+	errFrames := map[int]int{}
+	for _, file := range files {
+		name := filepath.Base(file)
+		e, ok := byName[name]
+		if !ok {
+			t.Errorf("%s: no record in the manifest", name)
+			continue
+		}
+		delete(byName, name)
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) != e.Size || animSHA256(b) != e.SHA256 {
+			t.Errorf("%s: %d bytes, sha256 %s; the manifest has %d bytes, sha256 %s (regenerate it, see gen.sh)",
+				name, len(b), animSHA256(b), e.Size, e.SHA256)
+		}
+		errFrames[min(e.ErrFrame, 1)]++
+		checkAnimEntry(t, e)
+	}
+	for name := range byName {
+		t.Errorf("%s: in the manifest but not in %s", name, animDir)
+	}
+	// The manifest covers rejected files, a failure on frame 1 (no
+	// poster), a failure on a later frame (the poster decodes) and files
+	// that decode whole.
+	for k, what := range map[int]string{-1: "rejected", 0: "failing on frame 0", 1: "failing on a later frame", animNoError: "decoding whole"} {
+		if errFrames[k] == 0 {
+			t.Errorf("no fixture %s", what)
+		}
+	}
+}
+
+// checkAnimEntry checks properties of libwebp's demuxer and decoder that
+// hold for every file it accepts.
+func checkAnimEntry(t *testing.T, e animManifestEntry) {
+	t.Helper()
+	ts := 0
+	for i, f := range e.Frames {
+		if f.X < 0 || f.Y < 0 || f.W <= 0 || f.H <= 0 || f.X+f.W > e.CanvasW || f.Y+f.H > e.CanvasH {
+			t.Errorf("%s: frame %d (%d,%d)+%dx%d outside the %dx%d canvas", e.Name, i+1, f.X, f.Y, f.W, f.H, e.CanvasW, e.CanvasH)
+		}
+		if f.X%2 != 0 || f.Y%2 != 0 {
+			t.Errorf("%s: frame %d at odd offset (%d,%d)", e.Name, i+1, f.X, f.Y)
+		}
+		// The timestamp of a frame is the sum of the durations up to it.
+		ts += f.Duration
+		if i < len(e.Outputs) && e.Outputs[i].Timestamp != ts {
+			t.Errorf("%s: out %d at %d ms, want %d", e.Name, i, e.Outputs[i].Timestamp, ts)
+		}
+	}
+}
+
+// anmfFrame is a frame of an animated file as its ANMF chunk gives it.
+type anmfFrame struct {
+	x, y, w, h int
+	lossy      bool // VP8 (after ALPH or not); VP8L otherwise
+}
+
+// anmfFrames lists the ANMF frames of a well-formed animated file.
+func anmfFrames(data []byte) ([]anmfFrame, error) {
+	var frames []anmfFrame
+	for off := 12; off+8 <= len(data); {
+		tag := string(data[off : off+4])
+		size := int(binary.LittleEndian.Uint32(data[off+4:]))
+		if off+8+size > len(data) || tag == "ANMF" && size < 16+8 {
+			return nil, fmt.Errorf("chunk %q at %d: bad size %d", tag, off, size)
+		}
+		if tag == "ANMF" {
+			p := data[off+8:]
+			u24 := func(b []byte) int { return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 }
+			f := anmfFrame{x: 2 * u24(p), y: 2 * u24(p[3:]), w: 1 + u24(p[6:]), h: 1 + u24(p[9:])}
+			sub := string(p[16:20])
+			if sub == "ALPH" {
+				n := int(binary.LittleEndian.Uint32(p[20:]))
+				sub = string(p[24+n+n&1:][:4])
+			}
+			f.lossy = sub == "VP8 "
+			frames = append(frames, f)
+		}
+		off += 8 + size + size&1
+	}
+	return frames, nil
+}
+
+// TestAnimWideLossyFixtures checks that the fixtures keep lossy frames of
+// 130 px and more at non-zero offsets on a 160x96 canvas (§8.4 of the
+// design): the AVX-512 VBMI fancy upsampler only runs on rows of 65 px and
+// more (internal/vp8/yuv_amd64.go), and every other fixture is at most 64
+// px wide. One file has frame 1 at an offset, the other frame 1 over the
+// whole canvas.
+func TestAnimWideLossyFixtures(t *testing.T) {
+	manifest := map[string]animManifestEntry{}
+	for _, e := range readAnimManifest(t) {
+		manifest[e.Name] = e
+	}
+	for _, name := range []string{"mux_wide_lossy.webp", "mux_wide_lossy_full.webp"} {
+		data, err := os.ReadFile(filepath.Join(animDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := anmfFrames(data)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		e := manifest[name]
+		if e.ErrFrame != animNoError || e.CanvasW != 160 || e.CanvasH != 96 || len(e.Frames) != len(frames) {
+			t.Fatalf("%s: %+v, want a 160x96 animation that decodes, with %d frames", name, e, len(frames))
+		}
+		wide := 0
+		for i, f := range frames {
+			g := e.Frames[i]
+			if f.x != g.X || f.y != g.Y || f.w != g.W || f.h != g.H {
+				t.Errorf("%s: frame %d: ANMF (%d,%d)+%dx%d, demux (%d,%d)+%dx%d", name, i+1, f.x, f.y, f.w, f.h, g.X, g.Y, g.W, g.H)
+			}
+			if f.lossy && f.w >= 130 && f.x > 0 && f.y > 0 {
+				wide++
+			}
+		}
+		if wide < 2 {
+			t.Errorf("%s: %d lossy frames of 130 px and more at non-zero offsets, want 2 or more", name, wide)
+		}
+		if full := frames[0].w == 160 && frames[0].h == 96; full != (name == "mux_wide_lossy_full.webp") {
+			t.Errorf("%s: frame 1 covers the canvas: %v", name, full)
+		}
+	}
+}
+
+// findAnimRaw picks the anim_raw binary for TestInteropAnimManifest: the
+// file $ANIM_RAW names, else anim_raw from PATH. required reports whether
+// a missing anim_raw must fail the test rather than skip it: so it must
+// when ANIM_RAW or CI is set (GitHub Actions sets CI=true), where it means
+// that the step that builds anim_raw failed or did not export ANIM_RAW,
+// and a skip would let the gate pass unchecked.
+func findAnimRaw(getenv func(string) string, lookPath func(string) (string, error)) (path string, required bool, err error) {
+	env := getenv("ANIM_RAW")
+	required = env != "" || getenv("CI") != ""
+	name := "anim_raw"
+	if env != "" {
+		name = env
+	}
+	path, err = lookPath(name)
+	if err != nil {
+		return "", required, fmt.Errorf("anim_raw (ANIM_RAW=%q): %w", env, err)
+	}
+	return path, required, nil
+}
+
+func TestFindAnimRaw(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "anim_raw")
+	inPath := func(name string) (string, error) {
+		if name == "anim_raw" {
+			return bin, nil
+		}
+		if name == bin {
+			return name, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	notInPath := func(name string) (string, error) {
+		if name == bin {
+			return name, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	for _, c := range []struct {
+		env      map[string]string
+		lookPath func(string) (string, error)
+		path     string
+		required bool
+	}{
+		{nil, notInPath, "", false},
+		{nil, inPath, bin, false},
+		{map[string]string{"CI": "true"}, notInPath, "", true},
+		{map[string]string{"CI": "true"}, inPath, bin, true},
+		{map[string]string{"ANIM_RAW": bin}, notInPath, bin, true},
+		{map[string]string{"ANIM_RAW": filepath.Join(dir, "missing")}, inPath, "", true},
+		{map[string]string{"ANIM_RAW": filepath.Join(dir, "missing"), "CI": "true"}, inPath, "", true},
+	} {
+		path, required, err := findAnimRaw(func(k string) string { return c.env[k] }, c.lookPath)
+		if path != c.path || required != c.required || (err == nil) != (c.path != "") {
+			t.Errorf("env %v: findAnimRaw = %q, %v, %v; want %q, %v", c.env, path, required, err, c.path, c.required)
+		}
+		if err != nil && !errors.Is(err, exec.ErrNotFound) {
+			t.Errorf("env %v: error %v, want one wrapping exec.ErrNotFound", c.env, err)
+		}
+	}
+}

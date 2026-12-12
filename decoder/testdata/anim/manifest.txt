@@ -1,0 +1,283 @@
+# What libwebp 1.6.0's WebPAnimDecoder (MODE_RGBA) makes of the fixtures
+# of this directory, as anim_raw.c dumps it. Written by
+# TestInteropAnimManifest (decoder/anim_interop_test.go) when
+# ANIM_MANIFEST_UPDATE=1; see gen.sh. One record per file:
+#
+# file NAME size BYTES sha256 HEX
+# error -1
+#     WebPDemux or WebPAnimDecoderNew rejected the file; or:
+# canvas W H loop N bgcolor 0xAARRGGBB frames N flags 0xVP8X_FLAGS
+# frame N x X y Y w W h H dur MS dispose 0|1 blend 0|1 alpha 0|1 size BYTES
+#     each frame (from 1) as WebPDemux sees it: dispose 1 is to the
+#     background, blend 1 is WEBP_MUX_BLEND, alpha is has_alpha, size the
+#     bytes of its ALPH and VP8 chunks or of its VP8L chunk
+# out K ts MS sha256 HEX
+#     each frame (from 0) that WebPAnimDecoderGetNext returned: its
+#     timestamp and the SHA-256 of the canvas, W*H*4 bytes of RGBA
+# error K
+#     GetNext failed on frame K (from 0), after the K frames before it
+
+file craft_alph_unknown_vp8.webp size 1394 sha256 a687a027ae0a57946710ee2c2d3c7addad3b86105981495396137096544b6097
+error -1
+
+file craft_alph_vp8l.webp size 970 sha256 5500e53192a0c70de8245d90e5cf9b01685e3c48e47b959437d7c9b6cb823f1b
+error -1
+
+file craft_anim_flag_off.webp size 960 sha256 f256d76257982e46ef87e015d89af79904c4316a460741b4394a7d55eb29a339
+error -1
+
+file craft_anmf_dims_mismatch.webp size 960 sha256 678bfe0491181bf87b965fd1dee6846fada8dc6650f31fbf0d06043698edda77
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 3 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 40 y 0 w 16 h 16 dur 100 dispose 0 blend 0 alpha 1 size 62
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
+out 2 ts 300 sha256 c551f6181e83542615cad63fd8f2eded5780fad4a60febaf901eefac168b3db3
+out 3 ts 400 sha256 1b48d1c3177bd17362e00bb98963c69c5421f47249987d4d4b004fbe5821c92b
+out 4 ts 500 sha256 445f5a7910f068a2aba06157cd126293f6d467ed19afb0d4fb6576e1e4bf00ba
+
+file craft_frame_exceeds_canvas.webp size 960 sha256 fb3905091ff683c8bb831152e695ba79650749d52e35604bba9c9d9845906ef6
+error -1
+
+file craft_no_anim_chunk.webp size 946 sha256 39b6197faec592429241b3e08fe7273aa7f398e05a649f20cfe663f0153f07eb
+error -1
+
+file craft_offset_exceeds_canvas.webp size 960 sha256 e4e123cc1a1466fe4bb1573e197bfcbf5b15fab9e71b9b71212528bc26314349
+error -1
+
+file craft_truncated.webp size 950 sha256 0ecfcc876d67adac2e9b3969481ad415ec4be0ea3c2a128d9612b35c061c4411
+error -1
+
+file craft_unknown_in_anmf.webp size 970 sha256 9e81bfefd66a4ef60d0e3c738999129a1f4c17b7781954952b2fc21c87b87695
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 3 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 40 y 0 w 16 h 16 dur 100 dispose 0 blend 0 alpha 1 size 62
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
+out 2 ts 300 sha256 c551f6181e83542615cad63fd8f2eded5780fad4a60febaf901eefac168b3db3
+out 3 ts 400 sha256 1b48d1c3177bd17362e00bb98963c69c5421f47249987d4d4b004fbe5821c92b
+out 4 ts 500 sha256 445f5a7910f068a2aba06157cd126293f6d467ed19afb0d4fb6576e1e4bf00ba
+
+file craft_vp8l_alpha_hint_off.webp size 640 sha256 886fb48c16567ad85d5dc600098a8162d60bc2a52d2c5abf54fcb7e3c8a59484
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 168
+frame 3 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 8f86b1c9eb592daca1ef563f2c5fd6591ffa913cf132f48901b90ddcd1065f54
+out 2 ts 300 sha256 563976cb249d1ef8c9cf29322ddff4eb5f584f5082cb39c981236eda8de7e888
+
+file craft_vp8l_garbage_frame1.webp size 990 sha256 e1b350f164148a2fe2a428ec4f801810b486b947e38cc7fbb30ff9a897f70ac6
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 6 flags 0x12
+frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76
+frame 2 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 3 x 20 y 10 w 16 h 16 dur 100 dispose 1 blend 1 alpha 1 size 62
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 0 y 0 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76
+frame 6 x 6 y 4 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+error 0
+
+file craft_vp8l_garbage_frame2.webp size 960 sha256 e1a2c061ba938a84ba37d4b5a36f225b7c1cdd535d314e4c638e2135560602ac
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 3 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 40 y 0 w 16 h 16 dur 100 dispose 0 blend 0 alpha 1 size 62
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+error 1
+
+file craft_vp8x_alpha_flag_off.webp size 1038 sha256 71b0de0c827bd716ef0d0f4b4a381d378b6486b0034e43e523d90862638b7b3b
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x2
+frame 1 x 2 y 2 w 19 h 14 dur 60 dispose 1 blend 0 alpha 1 size 174
+frame 2 x 10 y 6 w 18 h 15 dur 60 dispose 1 blend 0 alpha 1 size 178
+frame 3 x 16 y 12 w 19 h 14 dur 60 dispose 1 blend 0 alpha 1 size 178
+frame 4 x 24 y 16 w 18 h 15 dur 60 dispose 1 blend 0 alpha 1 size 174
+frame 5 x 30 y 22 w 19 h 14 dur 60 dispose 0 blend 0 alpha 1 size 170
+out 0 ts 60 sha256 e9ad237d5d362ea2fde0f9f74a0ac69e9a56745ee37032407f826c3df7bb9d01
+out 1 ts 120 sha256 64c38dfdd4f12a5286996b34b30c0d9e8ea4a3ce60a727c4c255df78008cb11b
+out 2 ts 180 sha256 5aae02e84b69c84bb0633ad125631a42f7ec80e09507f5c583fce4b91eed8133
+out 3 ts 240 sha256 4381145eeca232aa26bc7ec5a93b6ecd54faf45223b466c8ff648ad9d2cded6b
+out 4 ts 300 sha256 1891b06242dccacd01e5ccd0176bdbf340c05d214452191d104328c13cc22285
+
+file craft_zero_frames.webp size 44 sha256 afa16e88194fa419818f63c19305f6e2bd90f5d15d20663908869568503aef3a
+error -1
+
+file gif_lossy.webp size 4232 sha256 a5b66d767d02e9005280ed195bec98e8b736c05ad006255c85515931047784b3
+canvas 50 40 loop 4 bgcolor 0x00000000 frames 5 flags 0x12
+frame 1 x 0 y 0 w 30 h 24 dur 100 dispose 0 blend 0 alpha 1 size 694
+frame 2 x 4 y 2 w 30 h 25 dur 100 dispose 0 blend 1 alpha 1 size 770
+frame 3 x 4 y 2 w 34 h 28 dur 30 dispose 0 blend 0 alpha 1 size 766
+frame 4 x 8 y 6 w 34 h 27 dur 70 dispose 0 blend 0 alpha 1 size 780
+frame 5 x 0 y 0 w 50 h 40 dur 250 dispose 0 blend 0 alpha 1 size 1058
+out 0 ts 100 sha256 65d2f0564c116217f6f4991f6d15b688de00e29d6eb035b3e6313194540165d6
+out 1 ts 200 sha256 f09bf42209836825cf91de3c3cf4412d599f81e9da7ec175f6b17a609795d75b
+out 2 ts 230 sha256 d2a13b2e0f5654bf11dcd2f40e0bb1b953cb03d3e3c1725fc05e7d8f93d2bd9a
+out 3 ts 300 sha256 0ee8f527ef78684c1d3c12b3f5c3f6f18121d9af25c57e5fab4e420931560662
+out 4 ts 550 sha256 7b2eae9dc1854c015dfd5445fb27e58b77dde944bc267f21e9b65913c690af03
+
+file mux_bg_then_fa.webp size 640 sha256 995f090941fbf2fe4be17ae28b55db728abc104ac2d1213dabdf7fd13f7bd23d
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 3 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 52f514c4a53c90b585d6891b9cb6957707d764fe8a54695a867891fe1cd478aa
+out 2 ts 300 sha256 a10b776fe2b26839c3fb55996e2df9193e5c4149810fd38b3b2c816483fc972c
+
+file mux_blend_over_opaque.webp size 960 sha256 f9044b5ea83cc26c02d539643b1ee808acddd1eeb53a1e97970c096576f2d3ec
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 3 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 40 y 0 w 16 h 16 dur 100 dispose 0 blend 0 alpha 1 size 62
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
+out 2 ts 300 sha256 c551f6181e83542615cad63fd8f2eded5780fad4a60febaf901eefac168b3db3
+out 3 ts 400 sha256 1b48d1c3177bd17362e00bb98963c69c5421f47249987d4d4b004fbe5821c92b
+out 4 ts 500 sha256 445f5a7910f068a2aba06157cd126293f6d467ed19afb0d4fb6576e1e4bf00ba
+
+file mux_blend_translucent.webp size 1196 sha256 55d6e1c024af6ce25fe10666152ae055fa1d15dfcc8f7a93baf889a97449a84f
+canvas 64 48 loop 3 bgcolor 0xffffffff frames 6 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 0 alpha 1 size 168
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 3 x 20 y 10 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 416
+frame 5 x 30 y 20 w 16 h 16 dur 100 dispose 1 blend 1 alpha 1 size 62
+frame 6 x 30 y 24 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+out 0 ts 100 sha256 8f86b1c9eb592daca1ef563f2c5fd6591ffa913cf132f48901b90ddcd1065f54
+out 1 ts 200 sha256 563976cb249d1ef8c9cf29322ddff4eb5f584f5082cb39c981236eda8de7e888
+out 2 ts 300 sha256 3ce97caee81042e0c782fff70d430a27f6cd3af8c450ff1f172801559039284a
+out 3 ts 400 sha256 64a64241895da6645a2d71ef662ab88fe587a61dd1a1d31666ef235b62fdbf2d
+out 4 ts 500 sha256 b6404f5496d45a527a68a26b2d6984bac25c2aeeef98c160f629b100dfdedf4f
+out 5 ts 600 sha256 2438e6244a178679968dcdf6a069d65862d36062938ab13d8bd1dff02a72b131
+
+file mux_durations_loop_bg.webp size 604 sha256 0b79b8eea2338cf271d8dd000a7364abae6fca4a432acfa407d79739bc8c8e45
+canvas 56 46 loop 65535 bgcolor 0x800a141e frames 4 flags 0x12
+frame 1 x 0 y 0 w 30 h 10 dur 0 dispose 0 blend 1 alpha 0 size 116
+frame 2 x 10 y 8 w 20 h 16 dur 1 dispose 1 blend 0 alpha 1 size 76
+frame 3 x 40 y 30 w 16 h 16 dur 16777215 dispose 0 blend 1 alpha 1 size 62
+frame 4 x 20 y 20 w 24 h 20 dur 7 dispose 0 blend 1 alpha 1 size 210
+out 0 ts 0 sha256 232e1690aa5f519007743c69d0efb9527e73e94aa6d647ce0705074884fde935
+out 1 ts 1 sha256 ef755c6f3b42bc4c2e3af9a78c914cadfa38f65ca6bca36db260f1954e65c397
+out 2 ts 16777216 sha256 ee68839d6037b7ec39630169e934222c51329895248b0b227261d62116d9031d
+out 3 ts 16777223 sha256 c42bed666bfd9c89eac0d48259ab8d3111507effb40981bbffb6d7b2bf50f071
+
+file mux_findblendrange.webp size 640 sha256 c1ac56d374b3b6e6101a14f0419bff9733f98a539183e1776214c5eb76be7ec1
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 0 size 280
+frame 2 x 10 y 8 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76
+frame 3 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
+out 2 ts 300 sha256 5012a983f0f97b89a007525e74988d92909dec2bef1cb985cf08d3ce36ecf3b8
+
+file mux_keyframe_dispose.webp size 990 sha256 a1a5d698dfcd8751862db0594f0c45ffd2168370c35be6be9e31e7409f89a299
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 6 flags 0x12
+frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76
+frame 2 x 30 y 20 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+frame 3 x 20 y 10 w 16 h 16 dur 100 dispose 1 blend 1 alpha 1 size 62
+frame 4 x 0 y 0 w 64 h 48 dur 100 dispose 0 blend 1 alpha 1 size 168
+frame 5 x 0 y 0 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76
+frame 6 x 6 y 4 w 24 h 20 dur 100 dispose 0 blend 1 alpha 1 size 210
+out 0 ts 100 sha256 18d7586363c74418ec28f0b54fb7441e3e0f6c470aa18b4a69f7e5600017975d
+out 1 ts 200 sha256 2484f31e71a2d492a2460195624484b4b9fd207c8fc8004f04ff0aed5220ef41
+out 2 ts 300 sha256 d530fdad19e44ceb954c1a5596aba38b2289cf077c094959cf1672827ae51e25
+out 3 ts 400 sha256 745a17b37196bcc5e592e8d5dedab33c2f27f0caa5a745e594676b1f1a057517
+out 4 ts 500 sha256 5b14713748bcb17b3a51e7a33f5799231e19cc9592174ccf8074e40ac271a474
+out 5 ts 600 sha256 3c7636dec1ab13b3be58c0e43a363043e88a8a3c5b5c6f306648cda07d0a38b6
+
+file mux_keyframe_full.webp size 1074 sha256 362b9e79796a353ceefcd96133bafec4375957c6c0042ca9d0bc75e205298b52
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 10 y 8 w 20 h 16 dur 50 dispose 0 blend 1 alpha 1 size 76
+frame 2 x 0 y 0 w 64 h 48 dur 50 dispose 0 blend 1 alpha 0 size 280
+frame 3 x 20 y 20 w 20 h 16 dur 50 dispose 0 blend 1 alpha 1 size 76
+frame 4 x 0 y 0 w 64 h 48 dur 50 dispose 0 blend 0 alpha 1 size 416
+frame 5 x 2 y 2 w 16 h 16 dur 50 dispose 0 blend 1 alpha 1 size 62
+out 0 ts 50 sha256 18d7586363c74418ec28f0b54fb7441e3e0f6c470aa18b4a69f7e5600017975d
+out 1 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc88021
+out 2 ts 150 sha256 67d225bd306637f26e897766f8e8e9bec59cb75d9556671e28b21be181cc37ee
+out 3 ts 200 sha256 692303b861ea26abb778e0f1682223c2c34d89350b61d0eb9d09d0c75c76a9e4
+out 4 ts 250 sha256 2634ac9a2ef722083bf9392add38b9a91a786c59908d34b5a8868e0017ffe71f
+
+file mux_odd_offsets.webp size 230 sha256 65b9738b524c9aef4cc87045af16d8aa0eb4ac10714a4d069d08d3a186d1765f
+canvas 30 24 loop 0 bgcolor 0xffffffff frames 2 flags 0x12
+frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 2 x 2 y 4 w 16 h 16 dur 100 dispose 0 blend 1 alpha 1 size 62
+out 0 ts 100 sha256 1a21ef95676b7a338ef236ebb16df6e22fb5971bfef6358cb0c390715f0d0da8
+out 1 ts 200 sha256 10f78c3c99de45610846c289df889df5dc4f98e0d2a8062ac0edf79d37d11ad9
+
+file mux_wide_lossy.webp size 3858 sha256 cc1a1eae5c9569001a57ab78c2dd13ff9b2ce57fa2ed3cd872283f6ffedbb37d
+canvas 160 96 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 12 y 8 w 136 h 64 dur 100 dispose 0 blend 1 alpha 1 size 1202
+frame 2 x 30 y 16 w 130 h 80 dur 100 dispose 1 blend 0 alpha 0 size 1214
+frame 3 x 26 y 38 w 133 h 57 dur 100 dispose 0 blend 1 alpha 1 size 1326
+out 0 ts 100 sha256 2b94b22c075a431921e9910dcd4ee42d6aec4689e616ff60177c405c1894b7c3
+out 1 ts 200 sha256 906970e274db8280dcdc9090d95da48acf9509d205432738844540ee6eb7cf76
+out 2 ts 300 sha256 3ac8a632da3d5bffff85a18834caf0e427c8d2d79659e3c68cb6d2a15fd38d81
+
+file mux_wide_lossy_full.webp size 5676 sha256 de1ff3b57cb20b637eee2eebcdb85aa8f885931c280470decdcddc804eb0397f
+canvas 160 96 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 0 y 0 w 160 h 96 dur 80 dispose 0 blend 0 alpha 1 size 3032
+frame 2 x 14 y 20 w 133 h 57 dur 80 dispose 1 blend 1 alpha 1 size 1326
+frame 3 x 24 y 32 w 136 h 64 dur 80 dispose 0 blend 1 alpha 1 size 1202
+out 0 ts 80 sha256 55d22956a51825425cad8948f2bc4205ccad8d38b9de4366dd157773426c4170
+out 1 ts 160 sha256 a7b6822f10327931ba786be896c39ab09d019869db4767e2ab8df0a7dad2758e
+out 2 ts 240 sha256 354437a90635709d24fd752fde450b8ec3be93c565ffdafb5336ff3d94fa70bc
+
+file seq_lossless_exact.webp size 4060 sha256 2357d207dfaf4c02fae2dc76439a9ab46dc70d0463054a16917aab4f524bd4bb
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 6 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 646
+frame 2 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 630
+frame 3 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 664
+frame 4 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 652
+frame 5 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 656
+frame 6 x 0 y 0 w 64 h 48 dur 80 dispose 0 blend 0 alpha 1 size 624
+out 0 ts 80 sha256 c9a0f34670af6788b7dda81573f08155ad0975d47aedbaef0492938816bf48ed
+out 1 ts 160 sha256 df7df64545e06e9d0231663f0c68242554313106d25c0595d9e6dbf4c7d039df
+out 2 ts 240 sha256 b11707596a9e16194b0ec669e2bfce7f069b35eb2551b09ba08876e25ccd4a40
+out 3 ts 320 sha256 797e01c5e90b80126fd33457a1a8bab8da8564730e5d4ceb4a9b38c35cc1090d
+out 4 ts 400 sha256 acc621879b42b895afaec7a1960ba6baf56ab38649decd22068d6f4a262fb635
+out 5 ts 480 sha256 0957e5fd3183d0ae4d4cd19dde2549eacf55e92b574fa03e78b95e69e3972db4
+
+file seq_minsize_dur.webp size 2196 sha256 67c8d60587974ab237acb9eef75a9d6a8476cfe6da8babed135af2837785f846
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 3 flags 0x12
+frame 1 x 0 y 0 w 64 h 48 dur 1 dispose 1 blend 0 alpha 1 size 688
+frame 2 x 0 y 0 w 38 h 48 dur 10 dispose 0 blend 0 alpha 1 size 708
+frame 3 x 0 y 0 w 64 h 48 dur 100000 dispose 0 blend 0 alpha 1 size 684
+out 0 ts 1 sha256 e7ca1173b18084773fe96b5b49bc968b1e425ac732e6f2fa6c3fab0622cc67e6
+out 1 ts 11 sha256 70931c6ad4b9909ea4dd8c9c8d1a728facb84ff6a47baf54e600317a54dcbc0c
+out 2 ts 100011 sha256 4905385c08365621433a7496f65daf3fd502c24ec1df3abb6963e1f3cf7f513d
+
+file spr_clear_lossy.webp size 1038 sha256 8121f17e062b641a813b7c654d385345cd69b9cc32e225b4922a97f6e61181f2
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 2 y 2 w 19 h 14 dur 60 dispose 1 blend 0 alpha 1 size 174
+frame 2 x 10 y 6 w 18 h 15 dur 60 dispose 1 blend 0 alpha 1 size 178
+frame 3 x 16 y 12 w 19 h 14 dur 60 dispose 1 blend 0 alpha 1 size 178
+frame 4 x 24 y 16 w 18 h 15 dur 60 dispose 1 blend 0 alpha 1 size 174
+frame 5 x 30 y 22 w 19 h 14 dur 60 dispose 0 blend 0 alpha 1 size 170
+out 0 ts 60 sha256 e9ad237d5d362ea2fde0f9f74a0ac69e9a56745ee37032407f826c3df7bb9d01
+out 1 ts 120 sha256 64c38dfdd4f12a5286996b34b30c0d9e8ea4a3ce60a727c4c255df78008cb11b
+out 2 ts 180 sha256 5aae02e84b69c84bb0633ad125631a42f7ec80e09507f5c583fce4b91eed8133
+out 3 ts 240 sha256 4381145eeca232aa26bc7ec5a93b6ecd54faf45223b466c8ff648ad9d2cded6b
+out 4 ts 300 sha256 1891b06242dccacd01e5ccd0176bdbf340c05d214452191d104328c13cc22285
+
+file spr_clear_mixed_k12.webp size 1178 sha256 0826a93abd643741d6b1e809ff3d6826f6dc24b1ce8bcbfcaca43a3316a35a28
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 5 flags 0x12
+frame 1 x 2 y 2 w 19 h 14 dur 60 dispose 1 blend 0 alpha 1 size 166
+frame 2 x 10 y 6 w 18 h 15 dur 60 dispose 1 blend 0 alpha 1 size 168
+frame 3 x 0 y 0 w 64 h 48 dur 60 dispose 0 blend 0 alpha 1 size 232
+frame 4 x 16 y 12 w 26 h 19 dur 60 dispose 1 blend 0 alpha 1 size 202
+frame 5 x 0 y 0 w 64 h 48 dur 60 dispose 0 blend 0 alpha 1 size 246
+out 0 ts 60 sha256 fbf32649bcc6cb85d7850f9cad3b028ec6129c75c4e14773f6e3bff6a8ac57ff
+out 1 ts 120 sha256 d1cc6c11e2da3046b02bfc4ca63f06c1a066edd1650498230a612f4a4f5f63a4
+out 2 ts 180 sha256 b9e77edb1155c6ff12014cc2811c189b867cbdd421b03f9ecd3ceec1facbd3ee
+out 3 ts 240 sha256 af392af274c147367c108517274aad7be3b7f9593d59db6f7b8d520c6d8cd32f
+out 4 ts 300 sha256 e03fd58fbfc548a42f5d5994924246253f6c09f00fb4eaa1c8936387b67aa262
