@@ -32,7 +32,7 @@ import (
 	"image"
 	"os"
 	"path/filepath"
-	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -104,10 +104,6 @@ func TestDecodeIdentity(t *testing.T) {
 			}
 		}
 		got[name] = hex.EncodeToString(h.Sum(nil)[:8])
-		if decodeIdentityArea(data) > 1<<24 {
-			// Reclaim the output of the bombs now.
-			runtime.GC()
-		}
 	}
 	if os.Getenv("DECODER_PRINT_DECODE_HASHES") != "" {
 		for _, name := range files {
@@ -220,8 +216,17 @@ func decodeIdentityOptions(data []byte) []*Options {
 // decodes again with DecodeIntoContext into a dirty image, with a
 // context that can be cancelled, and fails the test if the outcome
 // differs.
+//
+// The whole frame of a bomb (and of its truncated and corrupted copies)
+// is an output of up to 1 GiB, so for those each output is freed, and
+// returned to the operating system, before the next decode (compare
+// TestAlphaDecodedWithVP8Rows): on 32-bit targets the next GC goal
+// (twice the live heap seen while a frame was being filled) would
+// otherwise exceed the address space, and on 64-bit ones the test would
+// keep about 3 GB resident instead of about 1 GB.
 func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *Options, exact bool) {
 	t.Helper()
+	huge := decodeIdentityArea(data) > 1<<24
 	outcome := func(img *image.NRGBA, err error) string {
 		if err != nil {
 			s := "error " + status.CodeOf(err).String()
@@ -241,21 +246,35 @@ func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *O
 	if err != nil {
 		want = "new " + outcome(nil, err)
 	} else {
-		img, err := d.Decode()
-		var m *image.NRGBA
-		if err == nil {
-			m = img.(*image.NRGBA)
+		// Each decode in a function of its own, so that its output is
+		// unreachable once the function returns.
+		reclaim := func() {
+			if huge {
+				debug.FreeOSMemory()
+			}
 		}
-		want = outcome(m, err)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		dst := &image.NRGBA{Pix: make([]byte, 64, 1<<16)}
-		for i := range dst.Pix[:cap(dst.Pix)] {
-			dst.Pix[:cap(dst.Pix)][i] = byte(i)
-		}
-		into, err := d.DecodeIntoContext(ctx, dst)
-		cancel()
-		if got := outcome(into, err); got != want {
+		reclaim()
+		want = func() string {
+			img, err := d.Decode()
+			var m *image.NRGBA
+			if err == nil {
+				m = img.(*image.NRGBA)
+			}
+			return outcome(m, err)
+		}()
+		reclaim()
+		got := func() string {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dst := &image.NRGBA{Pix: make([]byte, 64, 1<<16)}
+			for i := range dst.Pix[:cap(dst.Pix)] {
+				dst.Pix[:cap(dst.Pix)][i] = byte(i)
+			}
+			into, err := d.DecodeIntoContext(ctx, dst)
+			return outcome(into, err)
+		}()
+		reclaim()
+		if got != want {
 			t.Errorf("%s %+v: DecodeIntoContext: %s, Decode: %s", name, o, got, want)
 		}
 	}
