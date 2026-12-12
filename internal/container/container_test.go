@@ -367,11 +367,18 @@ func TestWriteErrors(t *testing.T) {
 	}
 }
 
+// FuzzParse runs the parsers of the package on arbitrary input: Parse and
+// GetFeatures must agree, and MetadataChunks must agree with its model
+// (checkMetadataChunks).
 func FuzzParse(f *testing.F) {
 	for _, name := range []string{"grad_17x33_q70.webp", "grada_17x33_q70.webp", "grada_17x33_ll.webp", "anim.webp", "meta_exif.webp", "meta_xmp.webp"} {
 		f.Add(readFixture(f, name))
 	}
+	f.Add(metaFile(iccpFlag|exifFlag|xmpFlag|animationFlag, metaChunk("ICCP", []byte("icc")), metaChunk("ANIM", make([]byte, 6)),
+		metaChunk("ANMF", append(make([]byte, anmfHeaderSize), metaChunk("VP8L", []byte("\x2f\x00\x00\x00\x00"))...)),
+		metaChunk("EXIF", []byte("exif")), metaChunk("XMP ", []byte("xmp"))))
 	f.Fuzz(func(t *testing.T, data []byte) {
+		checkMetadataChunks(t, data)
 		feat, ferr := GetFeatures(data)
 		img, err := Parse(data)
 		if err != nil {
