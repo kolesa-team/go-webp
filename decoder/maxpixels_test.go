@@ -248,6 +248,59 @@ func TestMaxPixelsBeforeAllocation(t *testing.T) {
 	}
 }
 
+// TestMaxPixelsNoAllocation checks that the MaxPixels check allocates
+// nothing when the input passes (§6.2: a *LimitError is made only on
+// refusal): checkPixels itself, under, at and without the bound, and the
+// whole of NewDecoderBytes and DecodeInto into a warm image, whose count
+// of allocations is pinned. The counts are the same on arm64, amd64 at
+// the SSE4.1 and AVX2 levels, 386 and js/wasm, with and without purego.
+func TestMaxPixelsNoAllocation(t *testing.T) {
+	var err error
+	for _, l := range []Limits{{}, {MaxPixels: 1 << 28}, {MaxPixels: 1<<28 + 1}, {MaxPixels: NoLimit}} {
+		d := &Decoder{limits: l.Effective()}
+		if a := testing.AllocsPerRun(100, func() { err = d.checkPixels(16384, 16384) }); a != 0 || err != nil {
+			t.Errorf("%+v: checkPixels allocates %v times, %v", l, a, err)
+		}
+	}
+	d := &Decoder{limits: Limits{MaxPixels: 1}.Effective()}
+	if a := testing.AllocsPerRun(100, func() { err = d.checkPixels(2, 1) }); a != 1 || !errors.Is(err, ErrLimitExceeded) {
+		t.Errorf("refusal: checkPixels allocates %v times, %v; want 1, the *LimitError", a, err)
+	}
+
+	if raceEnabled {
+		return // sync.Pool drops the decoders' state at random
+	}
+	for _, c := range []struct {
+		file string
+		want float64
+	}{
+		// NewDecoderBytes with nil options: the Options, the Decoder and
+		// its Config. DecodeInto: the container.Image, the sink and its
+		// result, the *image.NRGBA. The alpha plane adds its lazy
+		// decoder, the method value that hands it to VP8 and its VP8L
+		// decoder.
+		{"../internal/container/testdata/grad_17x33_q70.webp", 7},
+		{"../internal/container/testdata/grada_17x33_q70.webp", 10},
+		{"../internal/container/testdata/grada_17x33_ll.webp", 7},
+	} {
+		data := readPath(t, c.file)
+		var dst image.NRGBA
+		decode := func() {
+			d, err := NewDecoderBytes(data, nil)
+			if err == nil {
+				_, err = d.DecodeInto(&dst)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		decode() // the output and the pools
+		if a := testing.AllocsPerRun(100, decode); a != c.want {
+			t.Errorf("%s: NewDecoderBytes and DecodeInto allocate %v times per call, want %v", c.file, a, c.want)
+		}
+	}
+}
+
 // TestMaxPixelsDefault checks that the default MaxPixels, 1<<28 inclusive,
 // rejects no still picture: a 16384x16384 one, the largest, decodes (here
 // windows of it: MaxPixels counts the input whatever Crop is), while a
