@@ -304,6 +304,57 @@ which saves 4 bytes per pixel (48 MB for a 12 MP picture). (`Encoder` now
 holds a `sync.RWMutex`: use it through a pointer, as `NewEncoder` returns
 it; `go vet` reports copies.)
 
+#### Telling errors apart
+`decoder.StatusCode(err)` (also `webp.StatusCode`) returns the libwebp
+status code that an error carries, and `ok == false` for an error without
+one, such as an error of the reader: a network failure does not look like a
+broken file. An error carries a code when it, or an error it wraps, has a
+method `StatusCode() utils.VP8StatusCode`; the decoder's errors show their
+code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`).
+For a service, check the rows in this order; the first that matches
+decides:
+
+```go
+img, err := webp.DecodeContext(ctx, body, nil)
+code, ok := webp.StatusCode(err)
+switch {
+case err == nil:
+case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	// The client went away, or the time is up.
+case errors.As(err, new(*http.MaxBytesError)):
+	// 413: the body is larger than http.MaxBytesReader allows.
+case errors.Is(err, os.ErrDeadlineExceeded):
+	// The read deadline ended a Read of the body.
+case errors.Is(err, webp.ErrEmptyInput):
+	// No data at all.
+case !ok:
+	// Any other error of the reader (network).
+case code == utils.Vp8StatusOutOfMemory:
+	// The output exceeds the allocation cap: deterministic, do not retry.
+default:
+	// A truncated, broken or unsupported file, or invalid options (below).
+}
+```
+
+| Situation | How to tell | Code |
+|---|---|---|
+| `ctx` cancelled or past its deadline | `errors.Is(err, context.Canceled)`, `errors.Is(err, context.DeadlineExceeded)` | `VP8_STATUS_USER_ABORT` once reading or decoding has started (`cannot decode picture: VP8_STATUS_USER_ABORT: context canceled`), also when the `Read` that saw it returned an error or `io.EOF`; none from `webp.DecodeContext` and `webp.DecodeIntoContext` when `ctx` is done before the call, and from `EncodeContext`: they return `ctx.Err()` itself. The cause given to `context.WithCancelCause` is not part of the error: see `context.Cause(ctx)` |
+| body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
+| read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
+| empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
+| encoder used after `Release` | `errors.Is(err, encoder.ErrReleased)` | none |
+| output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm) | `StatusCode`; deterministic, do not retry | `VP8_STATUS_OUT_OF_MEMORY` |
+| animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
+| truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
+| broken file, or not WebP at all (from a stream, reading stops at the first bytes that show it, so a later error of the reader is not seen) | `StatusCode` | `VP8_STATUS_BITSTREAM_ERROR` |
+| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
+| any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
+
+The encoder keeps v1's texts: `cannot validate config` for invalid
+options, without a code, and `cannot encode webppicture` for a failed
+encode, which unwraps (`errors.Unwrap`) to the detailed cause (`StatusCode`
+reports the code of that cause, if it has one).
+
 ## Threads
 
 By default every `Decode`/`Encode` call runs on the calling goroutine only.
@@ -599,9 +650,11 @@ error messages such as `cannot decode picture: VP8_STATUS_BITSTREAM_ERROR` or
 
 Other differences worth knowing:
 
-- Errors returned by the decoder can be unwrapped (`errors.As`) to an error
-  carrying the libwebp status code and a detailed message; encoder errors
-  unwrap (`errors.Unwrap`) to the detailed cause.
+- `decoder.StatusCode` (and `webp.StatusCode`) returns the libwebp status
+  code of the decoder's errors, also when they are wrapped (see [Telling
+  errors apart](#telling-errors-apart)); the errors unwrap to one with a
+  detailed message. Encoder errors unwrap (`errors.Unwrap`) to the
+  detailed cause.
 - `webp.DecodeConfig` reads only the file headers instead of the whole input.
   As in v1 it reports `color.RGBAModel`, although decoded images are
   `*image.NRGBA`.

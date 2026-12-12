@@ -23,12 +23,525 @@ package webp
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"image"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
 	"testing"
+	"time"
 
 	"github.com/kolesa-team/go-webp/v2/decoder"
+	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
+
+// The rows of the classification table (README, "Telling errors apart"),
+// as classify names them.
+const (
+	rowCanceled     = "canceled"         // errors.Is(err, context.Canceled)
+	rowDeadline     = "deadline"         // errors.Is(err, context.DeadlineExceeded)
+	rowBodyTooLarge = "body too large"   // errors.As(err, new(*http.MaxBytesError))
+	rowReadDeadline = "read deadline"    // errors.Is(err, os.ErrDeadlineExceeded)
+	rowEmpty        = "empty"            // errors.Is(err, ErrEmptyInput)
+	rowReleased     = "released"         // errors.Is(err, encoder.ErrReleased)
+	rowCap          = "output too large" // VP8_STATUS_OUT_OF_MEMORY
+	rowUnsupported  = "unsupported"      // VP8_STATUS_UNSUPPORTED_FEATURE
+	rowTruncated    = "truncated"        // VP8_STATUS_NOT_ENOUGH_DATA
+	rowCorrupt      = "corrupt"          // VP8_STATUS_BITSTREAM_ERROR
+	rowInvalid      = "invalid options"  // VP8_STATUS_INVALID_PARAM
+	rowOther        = "other"            // no code: the reader's own errors
+)
+
+// classify is what a service writes: the rows of the table, in order; the
+// first that matches decides. The rows recognized by errors.Is and
+// errors.As come before those of StatusCode, so that the cancelled decodes
+// (VP8_STATUS_USER_ABORT) and the empty input (VP8_STATUS_NOT_ENOUGH_DATA)
+// are told apart.
+func classify(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	// The limits of Options.Limits come first, once they exist:
+	// errors.Is(err, ErrLimitExceeded), VP8_STATUS_OUT_OF_MEMORY like the
+	// allocation cap.
+	case errors.Is(err, context.Canceled):
+		return rowCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return rowDeadline
+	case errors.As(err, new(*http.MaxBytesError)):
+		return rowBodyTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return rowReadDeadline
+	case errors.Is(err, ErrEmptyInput):
+		return rowEmpty
+	case errors.Is(err, encoder.ErrReleased):
+		return rowReleased
+	}
+	code, ok := StatusCode(err)
+	if !ok {
+		return rowOther
+	}
+	switch code {
+	case utils.Vp8StatusOutOfMemory:
+		return rowCap
+	case utils.Vp8StatusUnsupportedFeature:
+		return rowUnsupported
+	case utils.Vp8StatusNotEnoughData:
+		return rowTruncated
+	case utils.Vp8StatusBitstreamError:
+		return rowCorrupt
+	case utils.Vp8StatusInvalidParam:
+		return rowInvalid
+	}
+	return "unexpected " + code.String()
+}
+
+// classCase is an error of the table: the row that classifies it and the
+// code StatusCode reports (ok false: none).
+type classCase struct {
+	name string
+	err  func(t *testing.T) error
+	row  string
+	code utils.VP8StatusCode
+	ok   bool
+	// text, when not empty, is the exact text of the error.
+	text string
+	// is and isNot list errors that errors.Is must and must not find.
+	is, isNot []error
+	// same, when not nil, is the error itself (not wrapped).
+	same error
+}
+
+// hookReader calls hook before each Read of r.
+type hookReader struct {
+	r    io.Reader
+	hook func()
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	h.hook()
+	return h.r.Read(p)
+}
+
+// lastReadReader returns data, calling last before the Read that returns
+// its end, which then also returns err (io.EOF or a failure of the reader).
+type lastReadReader struct {
+	data []byte
+	last func()
+	err  error
+}
+
+func (l *lastReadReader) Read(p []byte) (int, error) {
+	n := copy(p, l.data)
+	l.data = l.data[n:]
+	if len(l.data) == 0 {
+		l.last()
+		return n, l.err
+	}
+	return n, nil
+}
+
+// errAfter returns the bytes of data, then err.
+func errAfter(data []byte, err error) io.Reader {
+	return io.MultiReader(bytes.NewReader(data), &failReader{err})
+}
+
+type failReader struct{ err error }
+
+func (f *failReader) Read([]byte) (int, error) { return 0, f.err }
+
+// errReaderFailed is the failure of a network reader.
+var errReaderFailed = errors.New("connection reset by peer")
+
+// errCause is the cause given to context.WithCancelCause.
+var errCause = errors.New("client went away")
+
+// classCases returns the errors of the classification table: every row
+// that v2.2.0 has so far, through the entry points that return it, with
+// the cases of v2.1.0 (webp.DecodeIntoContext with a done ctx,
+// cancellation while reading, NewDecoderBytes(nil), Scale above the cap, a
+// JPEG through http.MaxBytesReader).
+func classCases(t *testing.T) []classCase {
+	lossy := readTestFile(t, "m4_q75.webp")
+	small := readTestFile(t, "100x150_lossy.webp")
+	lossless := readTestFile(t, "100x150_lossless.webp")
+	jpg := readTestFile(t, "logo.jpg")
+	anim, err := os.ReadFile("../internal/container/testdata/anim.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	src := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+
+	decode := func(r io.Reader, o *decoder.Options) error {
+		_, err := Decode(r, o)
+		return err
+	}
+	decodeBytes := func(data []byte, o *decoder.Options, f func(*decoder.Decoder) error) error {
+		d, err := decoder.NewDecoderBytes(data, o)
+		if err != nil {
+			return err
+		}
+		return f(d)
+	}
+	ycbcr := func(d *decoder.Decoder) error { _, err := d.DecodeYCbCr(); return err }
+	nycbcra := func(d *decoder.Decoder) error { _, err := d.DecodeNYCbCrA(); return err }
+	const (
+		userAbort = utils.Vp8StatusUserAbort
+		abortText = "cannot decode picture: VP8_STATUS_USER_ABORT: "
+	)
+
+	return []classCase{
+		// Cancellation, first form: ctx done before the call gives
+		// ctx.Err() itself, without a code.
+		{name: "DecodeContext, canceled before", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error { _, err := DecodeContext(canceled, bytes.NewReader(lossy), nil); return err }},
+		{name: "DecodeIntoContext, canceled before", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error {
+				_, err := DecodeIntoContext(canceled, bytes.NewReader(lossy), nil, nil)
+				return err
+			}},
+		{name: "EncodeContext, canceled before", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error { return EncodeContext(canceled, io.Discard, src, nil) }},
+		// Second form: ctx done while reading or decoding gives
+		// VP8_STATUS_USER_ABORT, which matches ctx.Err().
+		{name: "DecodeContext, canceled while reading", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, &hookReader{r: bytes.NewReader(lossy), hook: cancel}, nil)
+				return err
+			}},
+		{name: "DecodeContext, canceled in the Read that ends the input", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, &lastReadReader{data: lossy, last: cancel, err: io.EOF}, nil)
+				return err
+			}},
+		{name: "DecodeIntoContext, canceled in a Read that fails", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled}, isNot: []error{errReaderFailed},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				r := &lastReadReader{data: lossy[:100], last: cancel, err: errReaderFailed}
+				_, err := DecodeIntoContext(ctx, r, nil, nil)
+				return err
+			}},
+		// The cause of context.WithCancelCause is not part of the error:
+		// ctx.Err() is context.Canceled.
+		{name: "DecodeContext, canceled with a cause while reading", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled}, isNot: []error{errCause},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				r := &hookReader{r: bytes.NewReader(lossy), hook: func() { cancel(errCause) }}
+				_, err := DecodeContext(ctx, r, nil)
+				return err
+			}},
+		{name: "DecodeContext, canceled with a cause before", row: rowCanceled, same: context.Canceled,
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				cancel(errCause)
+				_, err := DecodeContext(ctx, bytes.NewReader(lossy), nil)
+				return err
+			}},
+		{name: "Decoder.DecodeContext, canceled", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled},
+			err: func(*testing.T) error {
+				return decodeBytes(lossy, nil, func(d *decoder.Decoder) error {
+					_, err := d.DecodeContext(canceled)
+					return err
+				})
+			}},
+		{name: "Decoder.DecodeIntoContext, canceled", row: rowCanceled, code: userAbort, ok: true,
+			text: abortText + "context canceled", is: []error{context.Canceled},
+			err: func(*testing.T) error {
+				return decodeBytes(lossless, nil, func(d *decoder.Decoder) error {
+					_, err := d.DecodeIntoContext(canceled, nil)
+					return err
+				})
+			}},
+
+		// Deadline of ctx: the same two forms.
+		{name: "DecodeContext, deadline before", row: rowDeadline, same: context.DeadlineExceeded,
+			err: func(*testing.T) error { _, err := DecodeContext(expired, bytes.NewReader(lossy), nil); return err }},
+		{name: "EncodeContext, deadline before", row: rowDeadline, same: context.DeadlineExceeded,
+			err: func(*testing.T) error { return EncodeContext(expired, io.Discard, src, nil) }},
+		{name: "Encoder.EncodeContext, deadline before", row: rowDeadline, same: context.DeadlineExceeded,
+			err: func(t *testing.T) error {
+				e, err := encoder.NewEncoder(src, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer e.Release()
+				return e.EncodeContext(expired, io.Discard)
+			}},
+		{name: "DecodeContext, deadline while reading", row: rowDeadline, code: userAbort, ok: true,
+			text: abortText + "context deadline exceeded", is: []error{context.DeadlineExceeded},
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				defer cancel()
+				r := &hookReader{r: bytes.NewReader(lossy), hook: func() { <-ctx.Done() }}
+				_, err := DecodeContext(ctx, r, nil)
+				return err
+			}},
+		{name: "Decoder.DecodeContext, deadline", row: rowDeadline, code: userAbort, ok: true,
+			text: abortText + "context deadline exceeded", is: []error{context.DeadlineExceeded},
+			err: func(*testing.T) error {
+				return decodeBytes(lossy, nil, func(d *decoder.Decoder) error {
+					_, err := d.DecodeContext(expired)
+					return err
+				})
+			}},
+
+		// A body larger than http.MaxBytesReader allows: the error of the
+		// reader, for a body that starts as a valid WebP file.
+		{name: "Decode, body above MaxBytesReader", row: rowBodyTooLarge,
+			err: func(*testing.T) error {
+				return decode(http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(lossy)), int64(len(lossy)/2)), nil)
+			}},
+		{name: "DecodeIntoContext, body above MaxBytesReader", row: rowBodyTooLarge,
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				body := http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(lossy)), int64(len(lossy)/2))
+				_, err := DecodeIntoContext(ctx, body, nil, nil)
+				return err
+			}},
+		// A body that is not WebP is refused after 12 bytes, before the
+		// limit.
+		{name: "Decode, JPEG body above MaxBytesReader", row: rowCorrupt, code: utils.Vp8StatusBitstreamError, ok: true,
+			text: "cannot fetch features: VP8_STATUS_BITSTREAM_ERROR",
+			err: func(*testing.T) error {
+				return decode(http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(jpg)), int64(len(jpg)/2)), nil)
+			}},
+
+		// A read deadline (http.ResponseController.SetReadDeadline) that
+		// ends a Read of the body.
+		{name: "Decode, read deadline", row: rowReadDeadline,
+			err: func(t *testing.T) error {
+				c, peer := net.Pipe()
+				defer c.Close()
+				defer peer.Close()
+				if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				return decode(io.MultiReader(bytes.NewReader(lossy[:64]), c), nil)
+			}},
+
+		// An output above the allocation cap: deterministic, also on 32-bit
+		// targets and wasm, whose cap is lower.
+		{name: "Decode, Scale above the cap (lossy)", row: rowCap, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
+			err: func(*testing.T) error {
+				return decode(bytes.NewReader(small), &decoder.Options{Scale: image.Rect(0, 0, 1<<20, 1<<20)})
+			}},
+		{name: "DecodeInto, Scale above the cap (lossless)", row: rowCap, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY",
+			err: func(*testing.T) error {
+				_, err := DecodeInto(bytes.NewReader(lossless), nil, &decoder.Options{Scale: image.Rect(0, 0, 1<<29, 1)})
+				return err
+			}},
+
+		// Animations have no Y'CbCr form.
+		{name: "DecodeYCbCr, animation", row: rowUnsupported, code: utils.Vp8StatusUnsupportedFeature, ok: true,
+			text: "cannot decode picture: VP8_STATUS_UNSUPPORTED_FEATURE",
+			err:  func(*testing.T) error { return decodeBytes(anim, nil, ycbcr) }},
+		{name: "DecodeNYCbCrA, animation", row: rowUnsupported, code: utils.Vp8StatusUnsupportedFeature, ok: true,
+			text: "cannot decode picture: VP8_STATUS_UNSUPPORTED_FEATURE",
+			err:  func(*testing.T) error { return decodeBytes(anim, nil, nycbcra) }},
+
+		// Truncated files.
+		{name: "Decode, truncated frame", row: rowTruncated, code: utils.Vp8StatusNotEnoughData, ok: true,
+			text: "cannot decode picture: VP8_STATUS_NOT_ENOUGH_DATA",
+			err:  func(*testing.T) error { return decode(bytes.NewReader(lossy[:len(lossy)-100]), nil) }},
+		{name: "NewDecoder, truncated headers", row: rowTruncated, code: utils.Vp8StatusNotEnoughData, ok: true,
+			text: "cannot fetch features: VP8_STATUS_NOT_ENOUGH_DATA",
+			err: func(*testing.T) error {
+				_, err := decoder.NewDecoder(bytes.NewReader(lossy[:20]), nil)
+				return err
+			}},
+		{name: "DecodeConfig, RIFF header only", row: rowTruncated, code: utils.Vp8StatusNotEnoughData, ok: true,
+			text: "cannot fetch features: VP8_STATUS_NOT_ENOUGH_DATA",
+			err: func(*testing.T) error {
+				_, err := DecodeConfig(bytes.NewReader([]byte("RIFF\x10\x00\x00\x00WEBP")), nil)
+				return err
+			}},
+
+		// Corrupt files, and inputs that are not WebP.
+		{name: "Decode, JPEG", row: rowCorrupt, code: utils.Vp8StatusBitstreamError, ok: true,
+			text: "cannot fetch features: VP8_STATUS_BITSTREAM_ERROR",
+			err:  func(*testing.T) error { return decode(bytes.NewReader(jpg), nil) }},
+		{name: "GetFeatures, zeroed VP8 frame", row: rowCorrupt, code: utils.Vp8StatusBitstreamError, ok: true,
+			text: "cannot fetch features: VP8_STATUS_BITSTREAM_ERROR",
+			err: func(*testing.T) error {
+				_, err := GetFeatures(bytes.NewReader([]byte("RIFF\x16\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")))
+				return err
+			}},
+		{name: "Decode, corrupt lossless data", row: rowCorrupt, code: utils.Vp8StatusBitstreamError, ok: true,
+			text: "cannot decode picture: VP8_STATUS_BITSTREAM_ERROR",
+			err: func(*testing.T) error {
+				data := bytes.Clone(lossless)
+				for i := 30; i < len(data); i++ {
+					data[i] = 0x55
+				}
+				return decode(bytes.NewReader(data), nil)
+			}},
+
+		// Invalid options.
+		{name: "Decode, Crop outside the frame", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
+			text: "cannot decode picture: VP8_STATUS_INVALID_PARAM",
+			err: func(*testing.T) error {
+				return decode(bytes.NewReader(small), &decoder.Options{Crop: image.Rect(90, 0, 20, 20)})
+			}},
+		{name: "DecodeYCbCr, Scale", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
+			text: "cannot decode picture: VP8_STATUS_INVALID_PARAM",
+			err: func(*testing.T) error {
+				return decodeBytes(lossy, &decoder.Options{Scale: image.Rect(0, 0, 50, 75)}, ycbcr)
+			}},
+
+		// Empty input: the v1 text, VP8_STATUS_NOT_ENOUGH_DATA.
+		{name: "NewDecoder, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoder(bytes.NewReader(nil), nil); return err }},
+		{name: "NewDecoder, empty stream", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoder(errAfter(nil, io.EOF), nil); return err }},
+		{name: "NewDecoderBytes(nil)", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoderBytes(nil, nil); return err }},
+		{name: "NewDecoderBytes, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewDecoderBytes(make([]byte, 0, 64), nil); return err }},
+		{name: "Decode, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { return decode(bytes.NewReader(nil), nil) }},
+		{name: "DecodeInto, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := DecodeInto(bytes.NewReader(nil), nil, nil); return err }},
+		{name: "DecodeContext, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, bytes.NewReader(nil), nil)
+				return err
+			}},
+		{name: "DecodeIntoContext, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error {
+				_, err := DecodeIntoContext(context.Background(), bytes.NewReader(nil), nil, nil)
+				return err
+			}},
+		{name: "DecodeConfig, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := DecodeConfig(bytes.NewReader(nil), nil); return err }},
+		{name: "GetFeatures, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := GetFeatures(bytes.NewReader(nil)); return err }},
+
+		// A call after Release.
+		{name: "Encoder.Encode after Release", row: rowReleased, same: encoder.ErrReleased,
+			err: func(t *testing.T) error {
+				e, err := encoder.NewEncoder(src, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.Release()
+				return e.Encode(io.Discard)
+			}},
+
+		// Other errors of the reader: returned as they are, without a code.
+		{name: "Decode, reader error", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error { return decode(errAfter(lossy[:64], errReaderFailed), nil) }},
+		{name: "NewDecoder, reader error in the header", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error {
+				_, err := decoder.NewDecoder(errAfter(lossy[:5], errReaderFailed), nil)
+				return err
+			}},
+		{name: "DecodeContext, reader error", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := DecodeContext(ctx, errAfter(lossy[:64], errReaderFailed), nil)
+				return err
+			}},
+		{name: "GetFeatures, reader error", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error { _, err := GetFeatures(errAfter(lossy[:20], errReaderFailed)); return err }},
+		{name: "DecodeConfig, reader error", row: rowOther, same: errReaderFailed,
+			err: func(*testing.T) error {
+				_, err := DecodeConfig(errAfter(lossy[:20], errReaderFailed), nil)
+				return err
+			}},
+
+		// The static encoder keeps v1's texts, without a code.
+		{name: "NewEncoder, invalid options", row: rowOther, text: "cannot validate config",
+			err: func(*testing.T) error {
+				_, err := encoder.NewEncoder(src, &encoder.Options{Quality: 200})
+				return err
+			}},
+		{name: "Encode, bad dimension", row: rowOther, text: "cannot encode webppicture",
+			err: func(*testing.T) error {
+				return Encode(io.Discard, image.NewNRGBA(image.Rect(0, 0, 16384, 1)), nil)
+			}},
+	}
+}
+
+// statusName matches the name of a libwebp status code in an error text.
+var statusName = regexp.MustCompile(`VP8_STATUS_[A-Z_]+`)
+
+// TestErrorClassification checks the classification table of the errors
+// (README, "Telling errors apart"): each error is classified by the row
+// that its case names, through the sentinels and types of its row and
+// StatusCode, and its text agrees with StatusCode: a code shown in the text
+// is the code StatusCode reports, and an error without a code shows none.
+// ErrEmptyInput keeps v1's text, "data is empty", which shows no code.
+func TestErrorClassification(t *testing.T) {
+	for _, c := range classCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.err(t)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if got := classify(err); got != c.row {
+				t.Errorf("row %q, want %q (error %v)", got, c.row, err)
+			}
+			code, ok := StatusCode(err)
+			if code != c.code || ok != c.ok {
+				t.Errorf("StatusCode = %v, %v; want %v, %v (error %v)", code, ok, c.code, c.ok, err)
+			}
+			if dcode, dok := decoder.StatusCode(err); dcode != code || dok != ok {
+				t.Errorf("decoder.StatusCode = %v, %v; webp.StatusCode %v, %v", dcode, dok, code, ok)
+			}
+			text := err.Error()
+			if c.text != "" && text != c.text {
+				t.Errorf("text %q, want %q", text, c.text)
+			}
+			names := statusName.FindAllString(text, -1)
+			for _, n := range names {
+				if !ok || n != code.String() {
+					t.Errorf("text %q shows %s; StatusCode = %v, %v", text, n, code, ok)
+				}
+			}
+			if ok && len(names) == 0 && err != ErrEmptyInput {
+				t.Errorf("text %q shows no code; StatusCode = %v", text, code)
+			}
+			if c.same != nil && err != c.same {
+				t.Errorf("error %#v, want %#v itself", err, c.same)
+			}
+			for _, target := range c.is {
+				if !errors.Is(err, target) {
+					t.Errorf("errors.Is(%v, %v) = false", err, target)
+				}
+			}
+			for _, target := range c.isNot {
+				if errors.Is(err, target) {
+					t.Errorf("errors.Is(%v, %v) = true", err, target)
+				}
+			}
+		})
+	}
+}
 
 // TestErrEmptyInput checks that webp re-exports decoder's sentinel and
 // that it keeps v1's text.
