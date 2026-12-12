@@ -24,6 +24,7 @@
 package container
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"unsafe"
@@ -65,6 +66,66 @@ func TestWriteExtendedRIFFLimit(t *testing.T) {
 		err = WriteExtended(&w, &s, &c.m)
 		if want := "VP8_STATUS_INVALID_PARAM: payload too large"; err == nil || err.Error() != want {
 			t.Errorf("WriteExtended(%d/%d/%d) error = %v, want %q", len(c.m.ICCProfile), len(c.m.EXIF), len(c.m.XMP), err, want)
+		}
+	}
+}
+
+// TestCheckMetadata checks that CheckMetadata fails exactly when the
+// metadata leave no room for the smallest picture: at the RIFF size limit
+// on 64-bit platforms, and at math.MaxInt bytes on 32-bit ones, where
+// slices that alias each other can have lengths that add up to more than
+// math.MaxInt (to a negative int, or wrapping around to a small one). It
+// then returns the error of ExtendedSize, which every picture gets.
+func TestCheckMetadata(t *testing.T) {
+	var mem [8]byte
+	huge := func(n uint64) []byte { return unsafe.Slice(&mem[0], n) }
+	// limit is the size of the largest file (even, as every chunk is),
+	// and room what the smallest picture (VP8X and a 1-byte image) leaves
+	// of it to the payloads and the headers of the metadata chunks but one.
+	limit := min(maxRIFFPayload+chunkHeaderSize, uint64(math.MaxInt)) &^ 1
+	room := limit - (riffHeaderSize + chunkHeaderSize + vp8xChunkSize) - chunkDiskSize(1) - chunkHeaderSize
+	fit := room &^ 1     // the largest payload of one chunk
+	a := (room / 2) &^ 1 // two chunks: a and b fill the room
+	b := (room - chunkHeaderSize - a) &^ 1
+	third := limit/3 + 1                   // 32-bit: the lengths add up to a negative int
+	big := min(uint64(math.MaxInt), 1<<33) // 32-bit: big+big+10 wraps around to 8
+	for _, c := range []struct {
+		m    utils.Metadata
+		fits bool
+	}{
+		{utils.Metadata{}, true},
+		{utils.Metadata{EXIF: huge(fit)}, true},
+		{utils.Metadata{EXIF: huge(fit + 1)}, false}, // padded to fit + 2
+		{utils.Metadata{ICCProfile: huge(a), XMP: huge(b)}, true},
+		{utils.Metadata{ICCProfile: huge(a), XMP: huge(b + 2)}, false},
+		{utils.Metadata{ICCProfile: huge(third), EXIF: huge(third), XMP: huge(third)}, false},
+		{utils.Metadata{ICCProfile: huge(big), EXIF: huge(big), XMP: huge(10)}, false},
+	} {
+		sizes := fmt.Sprintf("%d/%d/%d", len(c.m.ICCProfile), len(c.m.EXIF), len(c.m.XMP))
+		err := CheckMetadata(&c.m)
+		if c.fits {
+			if err != nil {
+				t.Errorf("CheckMetadata(%s) = %v, want nil", sizes, err)
+			}
+			// The smallest picture fits, the file filling the limit.
+			n, err := ExtendedSize(&Still{Width: 1, Height: 1, Image: mem[:1]}, &c.m)
+			empty := len(c.m.ICCProfile) == 0 && len(c.m.EXIF) == 0 && len(c.m.XMP) == 0
+			if !empty && (err != nil || uint64(n) != limit) {
+				t.Errorf("ExtendedSize(smallest, %s) = %d, %v; want %d", sizes, n, err, limit)
+			}
+			continue
+		}
+		if want := "VP8_STATUS_INVALID_PARAM: payload too large"; err == nil || err.Error() != want {
+			t.Errorf("CheckMetadata(%s) = %v, want %q", sizes, err, want)
+		}
+		for _, s := range []Still{
+			{Width: 1, Height: 1, Image: mem[:1]},
+			{Width: 1, Height: 1, Image: mem[:], ALPH: mem[:3]},
+			{Width: 16383, Height: 16383, Lossless: true, Image: mem[:]},
+		} {
+			if _, serr := ExtendedSize(&s, &c.m); serr == nil || serr.Error() != err.Error() {
+				t.Errorf("ExtendedSize(%d bytes, %s) error = %v, want %v", len(s.Image), sizes, serr, err)
+			}
 		}
 	}
 }

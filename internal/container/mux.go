@@ -125,6 +125,20 @@ func ExtendedSize(s *Still, meta *utils.Metadata) (int, error) {
 	return int(n), nil
 }
 
+// CheckMetadata returns the error ExtendedSize returns for every picture
+// with the metadata meta, or nil if some picture fits with it: it checks
+// the file of meta's chunks around the smallest picture against the RIFF
+// size limit and, as ExtendedSize does, against math.MaxInt bytes, which
+// is the stricter limit on 32-bit platforms. Only the lengths of meta's
+// slices are read, and they are added in uint64, so a caller can check
+// metadata before it copies the bytes, even slices that alias each other
+// and whose lengths add up to more than math.MaxInt.
+func CheckMetadata(meta *utils.Metadata) error {
+	smallest := [1]byte{}
+	_, err := ExtendedSize(&Still{Width: 1, Height: 1, Image: smallest[:]}, meta)
+	return err
+}
+
 // WriteExtended writes the still picture s with the metadata chunks of
 // meta (nil means none), laid out as libwebp's WebPMuxAssemble (webpmux
 // -set) and cwebp -metadata lay them out:

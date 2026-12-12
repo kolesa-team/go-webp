@@ -136,6 +136,12 @@ func (s *snapshot) release() {
 var snapshotsReleased atomic.Int64
 
 // NewEncoder return new encoder instance
+//
+// NewEncoder copies the bytes of options.Metadata. Metadata that no WebP
+// file can hold, whatever the picture (chunks over the 4 GiB RIFF size
+// limit, or over math.MaxInt bytes on 32-bit platforms), makes NewEncoder
+// fail before it copies anything; a file that is too large only with the
+// picture is reported by Encode.
 func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	var config *Config
 
@@ -151,6 +157,16 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 	}
 	if src == nil {
 		return nil, errors.New("cannot encode webppicture: nil image")
+	}
+	meta := options.Metadata
+	if !hasChunk(meta) {
+		meta = nil
+	} else if err = container.CheckMetadata(meta); err != nil {
+		// No file can hold these chunks: more than the RIFF size limit,
+		// or, on 32-bit platforms, more than math.MaxInt bytes, which
+		// could not even be copied. Encode would report the same error
+		// for every picture; report it before copying anything.
+		return nil, &encodeError{err}
 	}
 
 	e = &Encoder{options: options, config: config, bounds: src.Bounds()}
@@ -177,8 +193,8 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 		e.img, s.pix = pooledNRGBA(e.bounds.Dx(), e.bounds.Dy())
 		convertNRGBA(e.img, src)
 	}
-	if m := options.Metadata; hasChunk(m) {
-		s.meta = copyMetadata(m)
+	if meta != nil {
+		s.meta = copyMetadata(meta)
 	}
 	if s.pix != nil || s.pic != nil || s.meta != nil {
 		e.snap = s
@@ -187,13 +203,15 @@ func NewEncoder(src image.Image, options *Options) (e *Encoder, err error) {
 }
 
 // hasChunk reports whether m has a metadata chunk to write: a non-empty
-// slice.
+// slice. (The lengths are not added: on 32-bit platforms, slices that
+// alias each other can add up to more than math.MaxInt.)
 func hasChunk(m *utils.Metadata) bool {
-	return m != nil && len(m.ICCProfile)+len(m.EXIF)+len(m.XMP) > 0
+	return m != nil && (len(m.ICCProfile) > 0 || len(m.EXIF) > 0 || len(m.XMP) > 0)
 }
 
 // copyMetadata returns a copy of m, whose bytes are copied into a single
-// buffer.
+// buffer. m must have passed container.CheckMetadata, so that the sum of
+// its lengths fits in an int.
 func copyMetadata(m *utils.Metadata) *utils.Metadata {
 	buf := make([]byte, 0, len(m.ICCProfile)+len(m.EXIF)+len(m.XMP))
 	part := func(p []byte) []byte {
