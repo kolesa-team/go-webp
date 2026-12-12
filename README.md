@@ -518,6 +518,10 @@ or encodes untrusted pictures:
   a process confined to one L3 domain (cpuset, `taskset`); see
   [Threads](#threads).
 
+If an input makes the decoder panic, hang, or use memory out of proportion
+to the picture it declares, please report it privately: see
+[SECURITY.md](SECURITY.md).
+
 ## Assembly and the `purego` tag
 
 On arm64 (Linux, macOS, Windows) and amd64 (every operating system) the
