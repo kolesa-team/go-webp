@@ -293,7 +293,12 @@ func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *O
 
 // decodeIdentity holds, for each file of decodeIdentityFiles, the first 8
 // bytes of the SHA-256 of what TestDecodeIdentity writes for it, as the
-// release branch decoded it before decodeFrame (8f8f3bc).
+// release branch decoded it before decodeFrame (8f8f3bc). One hash has
+// changed since, on purpose: craft_zero_frames.webp, whose corrupted copy
+// with the byte at len/3 flipped declares an animation canvas of 356518912
+// pixels, which the default MaxPixels (1<<28) now refuses with a
+// *LimitError (VP8_STATUS_OUT_OF_MEMORY) before parsing, where 8f8f3bc
+// said that animations are not supported.
 var decodeIdentity = map[string]string{
 	"decoder/testdata/alpha_bomb_vp8_truncated.webp":            "11b26fdadff761b6",
 	"decoder/testdata/alpha_truncated_both.webp":                "56a8693cdfa32c91",
@@ -311,7 +316,7 @@ var decodeIdentity = map[string]string{
 	"decoder/testdata/anim/craft_vp8l_garbage_frame1.webp":      "6c35af8ad89ade80",
 	"decoder/testdata/anim/craft_vp8l_garbage_frame2.webp":      "7e8bc7f9fd377e16",
 	"decoder/testdata/anim/craft_vp8x_alpha_flag_off.webp":      "b5e520d50c6fdfa0",
-	"decoder/testdata/anim/craft_zero_frames.webp":              "7b3d0c86d9e5dfd4",
+	"decoder/testdata/anim/craft_zero_frames.webp":              "3bf092b6490b019e",
 	"decoder/testdata/anim/gif_lossy.webp":                      "ea0058e2c9f9aadb",
 	"decoder/testdata/anim/mux_bg_then_fa.webp":                 "d626a98e55d8bef0",
 	"decoder/testdata/anim/mux_blend_over_opaque.webp":          "7e8bc7f9fd377e16",
