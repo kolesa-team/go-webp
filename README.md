@@ -41,8 +41,9 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
 - Works everywhere Go does, including `CGO_ENABLED=0`, cross compilation and
   scratch/distroless containers.
 
-Animated WebP is not supported (as in v1, decoding reports
-`VP8_STATUS_UNSUPPORTED_FEATURE`).
+An animated WebP decodes to its poster, the first frame on a transparent
+canvas (see [Animated WebP](#animated-webp)); v1, v2.0.x and v2.1.x
+reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
 
 ## Install
 ```bash
@@ -188,7 +189,10 @@ decode like `Decode`, but into `dst`:
 - `dst` is raw memory: its previous `Rect` and `Stride` are ignored. When
   `cap(dst.Pix) >= 4*w*h` for the output size `w`x`h` (after crop and
   scale), the pixels are written in place, with no allocation and no
-  clearing; otherwise a new buffer is allocated. When `dst.Pix` shares
+  clearing (for an animated file whose first frame does not cover the
+  canvas, the pixels around it are set to transparent black: the poster
+  is the first frame on a transparent canvas); otherwise a new buffer is
+  allocated. When `dst.Pix` shares
   memory with the `data` of `NewDecoderBytes`, only its bytes before
   `data` count, so that `data` is never written to.
 - On success `dst.Rect` is `(0,0)-(w,h)`, `dst.Stride` is `4*w`, the
@@ -367,6 +371,48 @@ a failed encode (also from `NewEncoder`, for an `Options.Metadata` that no
 file can hold), which unwraps (`errors.Unwrap`) to the detailed cause:
 `StatusCode` reports the code of that cause, if it has one, although the
 text shows none.
+
+## Animated WebP
+
+Since v2.2.0 every call that decodes pixels returns the poster of an
+animated file: the first frame placed at its offset on a transparent black
+image of the canvas size, which is the first image libwebp's
+`WebPAnimDecoder` gives. Tell animated files apart with
+`GetFeatures().HasAnimation`, not by an error.
+
+| Entry point | Still file | Animation, v2.0.x and v2.1.x | Animation, since v2.2.0 |
+|---|---|---|---|
+| `image.Decode` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in (it registers first and wins) |
+| `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
+| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel` | size of the canvas | the same, which is the size `Decode` returns without `Crop` and `Scale`; no limit applies: a canvas larger than `MaxPixels` is reported, and `Decode` refuses it with a `*decoder.LimitError` |
+| `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
+| `GetFeatures` of a `Decoder` | the same | the same | the same, and `Background` is the color of the ANIM chunk |
+| `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` | the same: a composited picture has no Y'CbCr form |
+| `NewDecoder`, `NewDecoderBytes` | success | success | the same verdict; no limit applies |
+
+The poster:
+
+- is refused exactly when libwebp refuses the file in
+  `WebPAnimDecoderNew` (its demuxer: the chunk layout, the bitstream
+  headers and the bounds of every frame) or in the decoding of the first
+  frame. A file shorter than its RIFF header says gives
+  `VP8_STATUS_NOT_ENOUGH_DATA`, the other refusals of the demuxer
+  `VP8_STATUS_BITSTREAM_ERROR`, and the first frame the code of its
+  decoder. The compressed data of the later frames is not read, so damage
+  there does not matter.
+- takes `Crop`, `Scale` and `Flip` on the canvas (`Crop` is not rounded to
+  even coordinates, `Scale` works on premultiplied RGBA as for lossless
+  pictures, and filtering is not bypassed when scaling), and the other
+  options on the first frame. A `Crop` or `Scale` with a zero size is
+  ignored, as for still pictures.
+- fails with a `*decoder.LimitError` when the canvas exceeds
+  `Options.Limits.MaxPixels`, before anything else is read; `MaxFrames`
+  and `MaxTotalPixels` do not apply to it.
+- costs no more memory with more frames: with `NewDecoderBytes` and a
+  `dst` that has grown to the output size, `NewDecoderBytes` and
+  `DecodeInto` together allocate about what they do for a still picture
+  (under 1 KB without `Scale` and `Flip`). `DecodeContext` also stops
+  while the frame headers are checked and while the output is cleared.
 
 ## Threads
 
@@ -663,6 +709,12 @@ error messages such as `cannot decode picture: VP8_STATUS_BITSTREAM_ERROR` or
 
 Other differences worth knowing:
 
+- v1, v2.0.x and v2.1.x answered an animated WebP with
+  `VP8_STATUS_UNSUPPORTED_FEATURE`; since v2.2.0 `Decode`, `DecodeInto`,
+  their `Context` variants, `webp.Decode*` and `image.Decode` return its
+  poster (see [Animated WebP](#animated-webp)). Code that relied on that
+  error, for example to pass the original file through or to flag it,
+  must check `GetFeatures().HasAnimation`.
 - `decoder.StatusCode` (and `webp.StatusCode`) returns the libwebp status
   code of the decoder's errors, also when they are wrapped (see [Telling
   errors apart](#telling-errors-apart)); the errors unwrap to one with a
