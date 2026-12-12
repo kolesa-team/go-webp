@@ -349,7 +349,7 @@ default:
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
 | empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
 | encoder used after `Release` | `errors.Is(err, encoder.ErrReleased)` | none |
-| encode failed (`Encode`, `EncodeContext` and the `Encoder` methods; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code, or none (a dimension out of range, an invalid `AlphaCompression`) |
+| encode failed (`Encode`, `EncodeContext` and the `Encoder` methods, and `NewEncoder` for an `Options.Metadata` that no file can hold; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code (`VP8_STATUS_INVALID_PARAM` for a file over the RIFF size limit with its metadata), or none (a dimension out of range, an invalid `AlphaCompression`) |
 | output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
 | animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
 | truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
@@ -359,7 +359,8 @@ default:
 
 The encoder keeps v1's texts: `cannot validate config` for invalid
 options (`NewEncoder`), without a code, and `cannot encode webppicture` for
-a failed encode, which unwraps (`errors.Unwrap`) to the detailed cause:
+a failed encode (also from `NewEncoder`, for an `Options.Metadata` that no
+file can hold), which unwraps (`errors.Unwrap`) to the detailed cause:
 `StatusCode` reports the code of that cause, if it has one, although the
 text shows none.
 

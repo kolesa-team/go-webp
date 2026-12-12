@@ -29,6 +29,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -68,6 +69,11 @@ func TestMetadataTooLarge(t *testing.T) {
 				if e != nil || err == nil || err.Error() != "cannot encode webppicture" ||
 					errors.Unwrap(err) == nil || errors.Unwrap(err).Error() != want {
 					t.Errorf("%s: NewEncoder = %v, %v; want an error that unwraps to %q", s.name, e, err, want)
+				}
+				// README, "Telling errors apart": an encode failed, with the
+				// code of its cause.
+				if code, ok := status.Lookup(err); code != utils.Vp8StatusInvalidParam || !ok {
+					t.Errorf("%s: StatusCode = %v, %v; want VP8_STATUS_INVALID_PARAM", s.name, code, ok)
 				}
 			}
 		})
