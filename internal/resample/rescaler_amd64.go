@@ -131,7 +131,7 @@ type archState struct {
 }
 
 // archTableSize is the room for the record tables, in uint32 cells.
-func archTableSize(dstWidth, numChannels int) int {
+func archTableSize(dstWidth, numChannels uint64) uint64 {
 	switch {
 	case numChannels == 1:
 		return dstWidth / 8 * shrink1SRecordSize / 4
@@ -139,6 +139,19 @@ func archTableSize(dstWidth, numChannels int) int {
 		return ((dstWidth+3)/4*shrink4Z16RecordSize + z16TailSize) / 4
 	}
 	return 0
+}
+
+// SetLevelForTest makes the rescalers initialized from now on pick their
+// kernels, and size their record tables, as at SIMD level l, with
+// AVX512-VBMI when vbmi is set, and returns a function restoring the
+// previous setting. Tests only, and never alongside other users of the
+// package: Init builds the tables without running a kernel, so tests may
+// initialize rescalers at a level the CPU lacks to measure their buffers,
+// but must not import rows into them.
+func SetLevelForTest(l cpuinfo.Level, vbmi bool) (restore func()) {
+	level, v := x86Level, x86VBMI
+	x86Level, x86VBMI = l, vbmi
+	return func() { x86Level, x86VBMI = level, v }
 }
 
 // initArch picks the kernel for r's geometry at the current x86Level; tab
