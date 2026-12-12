@@ -138,11 +138,17 @@ func FuzzDecode(f *testing.F) {
 // so the seeds are the first 2 KiB of the files: the fuzzer minimizes each
 // new input for up to a minute, in a number of runs that grows with the
 // square of its length, and from whole files it ran almost nothing else.
-// TestNewDecoderStopsEarly reads the files whole.
+// TestNewDecoderStopsEarly reads the files whole. The animated fixtures
+// are seeds too, the crafted ones among them, for the headers of
+// animations: VP8X with the animation flag, ANIM and ANMF.
 func FuzzNewDecoderStream(f *testing.F) {
 	files, _ := filepath.Glob("../test_data/images/*.webp")
 	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
-	files = append(files, more...)
+	anim, _ := filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(anim) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
+	files = append(append(files, more...), anim...)
 	for _, name := range files {
 		data, err := os.ReadFile(name)
 		if err != nil {
