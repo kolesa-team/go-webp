@@ -30,9 +30,10 @@ name: Fuzz
 # title. The workflow reads no repository variables.
 #
 # Cost: one job per target and architecture, each about minutes + 3
-# runner-minutes. With the defaults (core tier, amd64 only, 10 minutes)
-# that is 14 jobs, about 3 hours of runner time. The all tier has 76
-# targets per architecture. The run's summary gives the estimate.
+# runner-minutes. With the defaults (core tier, amd64 only, 5 minutes)
+# that is 14 jobs, about 2 hours of runner time (14 x 8 minutes). The all
+# tier has 76 targets per architecture. The run's summary gives the
+# estimate.
 on:
   workflow_dispatch:
     inputs:
@@ -48,7 +49,7 @@ on:
       minutes:
         description: Fuzzing time per target in minutes (1 to 300)
         type: string
-        default: "10"
+        default: "5"
       targets:
         description: Only the targets whose "package.Target" matches this extended regexp, e.g. ^decoder\.FuzzDecode$
         type: string
@@ -73,10 +74,14 @@ run-name: Fuzz ${{ inputs.tier }} ${{ inputs.ref || github.ref_name }} ${{ input
 permissions:
   contents: read
 
-# One run at a time per branch and tier. A run queued behind another waits
-# for it instead of cancelling it.
+# Runs with the same inputs go one at a time, so that two of them do not
+# fuzz the same targets side by side and save the same corpus twice. Runs
+# that differ in any input run side by side. A run never cancels one that
+# is running. GitHub keeps at most one run waiting per group, though: a
+# third run with the same inputs replaces the one that waits, which is
+# cancelled.
 concurrency:
-  group: fuzz-${{ inputs.ref || github.ref_name }}-${{ inputs.tier }}
+  group: fuzz-${{ inputs.ref || github.ref_name }}-${{ inputs.tier }}-${{ inputs.arch }}-${{ inputs.minutes }}-${{ inputs.targets }}-${{ inputs.inject_failure }}-${{ inputs.upload_corpus }}
   cancel-in-progress: false
 
 # bash -eo pipefail: a command that fails anywhere in a pipeline fails the

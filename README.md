@@ -1033,7 +1033,7 @@ benchmarks.
 go test ./...                              # unit, round-trip and conformance tests
 go test -tags purego ./...                 # the same on the pure Go code path
 go test -tags interop ./...                # also compare with cwebp/dwebp (libwebp tools in PATH)
-go test -run '^$' -fuzz FuzzDecode ./decoder
+go test -run '^$' -fuzz FuzzDecode -fuzztime 20s ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
