@@ -86,6 +86,7 @@ func initOrder(t *testing.T, imports map[string][]string) []string {
 // v0.49.0, both imports in either order, directly and through other
 // packages, gave the same order under GODEBUG=inittrace=1 on darwin/arm64,
 // darwin/amd64, linux/amd64, linux/386, linux/arm64 and js/wasm.
+// TestInteropXImage checks the outcome with x/image itself.
 func TestXImageRegistersFirst(t *testing.T) {
 	switch runtime.GOOS {
 	case "js", "wasip1", "ios", "android":

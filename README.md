@@ -1247,6 +1247,11 @@ Corpus files without a `[]byte` or `string` value (of the targets that
 take numbers only) are skipped and counted, so `$C` itself also works,
 though it replays the byte inputs of every other target too.
 
+`TestInteropXImage` builds a program that also links in
+`golang.org/x/image/webp` (fetched through `GOPROXY` unless the module
+cache holds it) and checks what [Decode](#decode) and the tables say of
+`image.Decode` and `image.DecodeConfig` in such a program.
+
 CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the
 same as `go tool cover -html` shows, is at
