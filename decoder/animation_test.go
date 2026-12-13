@@ -1563,13 +1563,20 @@ func TestAnimationLosslessState(t *testing.T) {
 // the rest while the collector is off), and with Scale or Flip every
 // image is the same memory. A decoder that allocated the image or the
 // lossless working memory for each frame would allocate at least one
-// image (4 to 1024 KiB here) or 300 KiB per frame. Under the race
+// image (4 to 1024 KiB here) or 300 KiB per frame.
+//
+// sync.Pool keeps a buffer per P: with several, a frame whose goroutine
+// has moved to another P misses the rows that the previous frame gave
+// back and allocates them again (64 KiB here, as seen on 386). The test
+// runs on one P so that the count is exact (UseThreads starts no helper
+// goroutine for frames this small on any number of Ps). Under the race
 // detector, which makes sync.Pool drop a quarter of what it is given, the
 // pooled rows and rescalers come back as new memory now and then: the
 // bound is 128 KiB there.
 func TestAnimationReuse(t *testing.T) {
 	const side, frames = 256, 8
 	data := animTransformed(side, frames)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	for _, c := range []struct {
 		name string
