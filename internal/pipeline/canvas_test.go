@@ -219,6 +219,28 @@ func TestCanvasSink(t *testing.T) {
 	}
 }
 
+// TestCanvasSinkRelease checks Release on a sink whose decode stopped
+// before the last row: the scratch rows go back to the pool, and the
+// sink drops the canvas; Reset makes it work again.
+func TestCanvasSinkRelease(t *testing.T) {
+	canvas := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	s := NewCanvasSink(canvas, image.Rect(2, 2, 6, 6))
+	s.UseScratch()
+	s.Buffer(0, 2)
+	if s.scratch == nil {
+		t.Fatal("no scratch rows")
+	}
+	s.Release()
+	if *s != (CanvasSink{}) {
+		t.Fatalf("Release kept %+v", *s)
+	}
+	s.Release()
+	s.Reset(canvas, image.Rect(0, 0, 8, 8))
+	if s.NeedRows() != 8 || !s.direct {
+		t.Fatalf("after Reset: NeedRows %d, direct %v", s.NeedRows(), s.direct)
+	}
+}
+
 // TestCanvasSinkWindow checks the window of direct mode: the frame's rows
 // at the stride of the canvas, ending with the frame's last pixel, so
 // that with the frame in the bottom-right corner of a canvas that ends

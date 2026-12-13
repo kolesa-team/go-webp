@@ -172,6 +172,14 @@ func (s *CanvasSink) Reset(canvas *image.NRGBA, frame image.Rectangle) {
 	}
 }
 
+// Release gives the scratch rows of s back to the pool, if it holds any
+// (a decode that failed or was cancelled leaves them with s), and drops
+// its references to the canvas. Reset makes s usable again.
+func (s *CanvasSink) Release() {
+	putScratch(&s.scratch)
+	*s = CanvasSink{}
+}
+
 // Blend makes s blend the frame over the canvas, as WebPAnimDecoder (in
 // MODE_RGBA) blends a frame with WEBP_MUX_BLEND that is not a keyframe:
 // each pixel of the frame whose alpha is below 255 is blended over the
