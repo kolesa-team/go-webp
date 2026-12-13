@@ -435,6 +435,17 @@ func NewAlphaDecoderState(data []byte, width, height int, s *State) (*AlphaDecod
 	return a, nil
 }
 
+// Init is NewAlphaDecoderState into a, an AlphaDecoder that the caller
+// keeps from one plane to the next (the alpha planes of the frames of an
+// animation) instead of a new one for each plane. A decoder that a still
+// holds is closed first. After an error a is closed; it must be closed
+// after a success.
+func (a *AlphaDecoder) Init(data []byte, width, height int, s *State) error {
+	a.Close()
+	*a = AlphaDecoder{}
+	return a.init(data, width, height, s)
+}
+
 func (a *AlphaDecoder) init(data []byte, width, height int, s *State) error {
 	if width <= 0 || height <= 0 || width > maxDimension || height > maxDimension {
 		return status.InvalidParam("vp8l: invalid alpha dimensions")

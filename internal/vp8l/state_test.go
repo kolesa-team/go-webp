@@ -209,6 +209,7 @@ func TestStateLayouts(t *testing.T) {
 	tiles := ((w + 3) / 4) * ((h + 3) / 4)
 	var s State
 	var kept *decoder
+	var kept1 AlphaDecoder // the decoder of the planes decoded with Init
 	check := func(what string, layout []string, k int) {
 		t.Helper()
 		d := s.d
@@ -243,8 +244,14 @@ func TestStateLayouts(t *testing.T) {
 
 		wantPlane := make([]byte, w*h)
 		must(t, DecodeAlpha(data[5:], w, h, wantPlane), layout)
-		a, err := NewAlphaDecoderState(data[5:], w, h, &s)
-		must(t, err, layout)
+		a := &kept1
+		if k%2 == 0 {
+			var err error
+			a, err = NewAlphaDecoderState(data[5:], w, h, &s)
+			must(t, err, layout)
+		} else {
+			must(t, a.Init(data[5:], w, h, &s), layout)
+		}
 		plane := make([]byte, w*h)
 		must(t, a.DecodeRows(plane, h/3), layout)
 		must(t, a.DecodeRows(plane, h), layout)
@@ -254,11 +261,27 @@ func TestStateLayouts(t *testing.T) {
 		}
 		check("alpha plane", layout, k)
 	}
-	// A header that fails leaves the State as it was.
+	// A header that fails leaves the State as it was, and Init the
+	// AlphaDecoder closed.
 	if _, err := NewAlphaDecoderState([]byte{0xff, 0xff}, w, h, &s); err == nil {
 		t.Fatal("a broken alpha header passed")
 	}
 	check("broken alpha plane", nil, len(order))
+	// Init closes the decoder that a still holds.
+	pred := layoutStream(w, h, "pred")[5:]
+	must(t, kept1.Init(pred, w, h, &s), nil)
+	must(t, kept1.DecodeRows(make([]byte, w*h), 7), nil)
+	must(t, kept1.Init(pred, w, h, &s), nil)
+	if kept1.Rows() != 0 {
+		t.Fatalf("Init kept %d rows of the previous plane", kept1.Rows())
+	}
+	if err := kept1.Init([]byte{0xff, 0xff}, w, h, &s); err == nil {
+		t.Fatal("a broken alpha header passed Init")
+	}
+	if kept1.d != nil || kept1.DecodeRows(make([]byte, w*h), 1) == nil {
+		t.Fatal("an AlphaDecoder whose Init failed is not closed")
+	}
+	check("broken alpha plane of Init", nil, len(order)+1)
 }
 
 // TestMaxWorkingMemory checks the bound of the working memory against the
