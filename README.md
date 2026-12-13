@@ -427,7 +427,8 @@ The poster is tested against libwebp 1.6.0: it is the first image of
 corpora; and with `Crop`, `Scale` and `Flip` it is what `dwebp -crop`,
 `-scale` and `-flip` make of a lossless copy of that image (`cwebp
 -lossless -exact`), byte for byte (`Scale` against libwebp's portable C
-rescaler: its SIMD ones round by 1 differently in rare cases).
+rescaler, which `dwebp -noasm` runs on x86-64, as CI checks there:
+libwebp's NEON rescaler rounds by 1 differently in rare cases).
 
 ## Threads
 

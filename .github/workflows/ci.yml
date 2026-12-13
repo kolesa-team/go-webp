@@ -299,6 +299,21 @@ jobs:
       # And the pure Go code, which the other tests compare each kernel
       # with.
       - run: go test -tags interop,purego -run Interop ./...
+      # The scaled poster must equal dwebp's byte for byte; the steps above
+      # allow 1 after premultiplication in 1 scaled set in 100. The test
+      # runs dwebp with -noasm, and with it the tarball's dwebp runs
+      # libwebp's portable C rescaler on x86-64 (the SSE2 one is chosen
+      # through VP8GetCPUInfo, which -noasm clears). With this runner's
+      # SIMD kernels and with the pure Go code. Only this test:
+      # internal/pipeline's interop tests read the same variable but run
+      # dwebp without -noasm. Not on arm64: there libwebp always uses its
+      # NEON rescaler.
+      - name: Scale the poster exactly as libwebp's C rescaler
+        env:
+          INTEROP_EXACT_RESCALE: "1"
+        run: |
+          go test -count=1 -tags interop -run '^TestInteropPosterTransforms$' ./decoder
+          go test -count=1 -tags interop,purego -run '^TestInteropPosterTransforms$' ./decoder
       # gen.sh rebuilds the animated fixtures with the tarball's tools.
       # Informational: the committed fixtures and the manifest are the
       # reference, and another runner image or Go release may change

@@ -124,13 +124,16 @@ func absDiff(a, b byte) int {
 // options), which take each path of the poster. Crop and Flip must give
 // dwebp's pixels exactly. So must Scale with INTEROP_EXACT_RESCALE=1,
 // which requires a dwebp whose rescaler runs libwebp's portable C code
-// (as in internal/pipeline's interop tests; DWEBP names another dwebp).
-// dwebp runs with -noasm, which turns SSE2 off on x86 but not NEON on
-// arm64, where libwebp always uses its NEON rescaler: it rounds by 1
+// (as in internal/pipeline's interop tests; DWEBP names another dwebp):
+// dwebp runs with -noasm, which on x86 clears VP8GetCPUInfo and so leaves
+// the C rescaler, and CI's x86-64 interop job runs this test so. On arm64
+// libwebp always uses its NEON rescaler, -noasm or not: it rounds by 1
 // differently in rare cases, which un-premultiplying amplifies at low
-// alpha, so a scaled poster must then be within 1 of dwebp's once both are
-// premultiplied, and at most 1 in 20 may differ. A Crop that leaves the
-// canvas is refused by both, with INVALID_PARAM by the poster.
+// alpha, so without INTEROP_EXACT_RESCALE a scaled poster must be within
+// 1 of dwebp's once both are premultiplied, and at most 1 scaled set in
+// 100 may differ at all (libwebp 1.6.0's NEON rescaler: 2 of 1680). A
+// Crop that leaves the canvas is refused by both, with INVALID_PARAM by
+// the poster.
 func TestInteropPosterTransforms(t *testing.T) {
 	bin := animRawBinary(t)
 	cwebp, dwebp := cwebpPath(t), dwebpPath(t)
@@ -270,8 +273,11 @@ func TestInteropPosterTransforms(t *testing.T) {
 	if sum.paths[0] == 0 || sum.paths[1] == 0 || sum.paths[2] == 0 || sum.refused == 0 {
 		t.Errorf("paths fast %d, canvas %d, rows %d, %d crops refused: want each", sum.paths[0], sum.paths[1], sum.paths[2], sum.refused)
 	}
-	if sum.differ*20 > sum.scaled {
-		t.Errorf("%d of %d scaled posters differ from dwebp's, want at most 1 in 20", sum.differ, sum.scaled)
+	if sum.scaled == 0 {
+		t.Error("no scaled poster compared")
+	}
+	if sum.differ*100 > sum.scaled {
+		t.Errorf("%d of %d scaled posters differ from dwebp's, want at most 1 in 100", sum.differ, sum.scaled)
 	}
 	t.Logf("%d files, %d option sets compared with dwebp (%d scaled, %d of them not exact: premultiplied colors within %d, alpha within %d); paths fast %d, canvas %d, rows %d; %d crops refused by both",
 		len(names), sum.compared, sum.scaled, sum.differ, sum.maxColor, sum.maxAlpha, sum.paths[0], sum.paths[1], sum.paths[2], sum.refused)
