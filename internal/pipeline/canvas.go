@@ -28,13 +28,14 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 )
 
-// This file places a frame of an animation on its canvas without blending,
-// as libwebp's WebPAnimDecoder places a keyframe: for the poster of an
-// animation, its first frame on transparent black. CanvasSink writes the
-// rows of a frame decoder into an image of the canvas (or of its crop);
-// FrameRows makes up the rows of such a canvas one batch at a time, the
-// frame's rows among them, for the sink of NewSink (Scale and Flip),
-// without a canvas.
+// This file places a frame of an animation on its canvas, as libwebp's
+// WebPAnimDecoder does: without blending, as it places a keyframe (the
+// poster of an animation is its first frame on transparent black), or
+// blended over the canvas (CanvasSink.Blend, see blend.go). CanvasSink
+// writes the rows of a frame decoder into an image of the canvas (or of
+// its crop); FrameRows makes up the rows of such a canvas one batch at a
+// time, the frame's rows among them, for the sink of NewSink (Scale and
+// Flip), without a canvas.
 
 // Output checks p as NewSink does, without making a sink, and returns the
 // crop rectangle (the whole source without Crop) and the size of the
@@ -119,19 +120,20 @@ func ClearOutside(img *image.NRGBA, keep image.Rectangle, y0, y1 int) {
 }
 
 // CanvasSink is the sink of a frame decoder that places the frame on a
-// canvas image without blending: each pixel of the frame inside the
-// canvas replaces the canvas pixel, and the rest of the canvas is not
-// touched.
+// canvas image. Without blending, each pixel of the frame inside the
+// canvas replaces the canvas pixel; with Blend, it is blended over it as
+// WebPAnimDecoder blends it. The rest of the canvas is not touched.
 //
-// When the frame lies inside the canvas (direct mode), Buffer returns a
-// window of the canvas memory with the stride of the canvas, and the
-// decoder writes the final pixels in place: row r of the window is the
-// 4*fw bytes of the frame on its canvas row, and the window ends with the
-// last of them, so a decoder that wrote past a row of the frame would
-// change canvas pixels beside the frame, or fault past the end of the
-// canvas. Otherwise (a frame that a crop of the canvas cuts), Buffer
-// returns scratch rows of the frame, and Commit copies their part inside
-// the canvas; NeedRows stops the decoder at the bottom of the canvas.
+// When the frame lies inside the canvas and is not blended (direct mode),
+// Buffer returns a window of the canvas memory with the stride of the
+// canvas, and the decoder writes the final pixels in place: row r of the
+// window is the 4*fw bytes of the frame on its canvas row, and the window
+// ends with the last of them, so a decoder that wrote past a row of the
+// frame would change canvas pixels beside the frame, or fault past the
+// end of the canvas. Otherwise (a frame that a crop of the canvas cuts,
+// or a blended one), Buffer returns scratch rows of the frame, and Commit
+// copies or blends their part inside the canvas; NeedRows stops the
+// decoder at the bottom of the canvas.
 //
 // CanvasSink does not implement PremultipliedSink (a canvas holds
 // non-premultiplied pixels) nor YUVSink.
@@ -140,20 +142,49 @@ type CanvasSink struct {
 	frame   image.Rectangle // in the coordinates of the canvas
 	visible image.Rectangle // frame ∩ canvas
 	direct  bool
-	need    int
-	scratch *[]byte // from scratchPool, nil when not held
+	blend   bool
+	// disposed is the rectangle inside which a blended frame is copied
+	// rather than blended (see Blend).
+	disposed image.Rectangle
+	need     int
+	scratch  *[]byte // from scratchPool, nil when not held
 }
 
 // NewCanvasSink returns the sink that places a frame of rectangle frame
 // on canvas, whose Rect.Min is (0, 0): the frame of an animation cropped
 // at crop is at frame.Sub(crop.Min) on the crop.
 func NewCanvasSink(canvas *image.NRGBA, frame image.Rectangle) *CanvasSink {
-	s := &CanvasSink{canvas: canvas, frame: frame, visible: frame.Intersect(canvas.Rect)}
+	s := new(CanvasSink)
+	s.Reset(canvas, frame)
+	return s
+}
+
+// Reset makes s the sink of a frame of rectangle frame on canvas, as
+// NewCanvasSink does, without allocating: one CanvasSink serves every
+// frame of an animation. Nothing of the last frame is kept; the scratch
+// rows it held, if its decode stopped early, go back to the pool.
+func (s *CanvasSink) Reset(canvas *image.NRGBA, frame image.Rectangle) {
+	putScratch(&s.scratch)
+	*s = CanvasSink{canvas: canvas, frame: frame, visible: frame.Intersect(canvas.Rect)}
 	if !s.visible.Empty() {
 		s.need = s.visible.Max.Y - frame.Min.Y
 		s.direct = s.visible == frame
 	}
-	return s
+}
+
+// Blend makes s blend the frame over the canvas, as WebPAnimDecoder (in
+// MODE_RGBA) blends a frame with WEBP_MUX_BLEND that is not a keyframe:
+// each pixel of the frame whose alpha is below 255 is blended over the
+// canvas pixel by blendPixelNonPremult, except inside disposed, the
+// rectangle of the previous frame if that frame was disposed to the
+// background (empty otherwise), in the coordinates of the canvas: there,
+// where the dispose has just cleared the canvas, the frame's pixels are
+// copied as they are (findBlendRangeAtRow).
+//
+// Blending reads the canvas, so it works on scratch rows. Call Blend
+// before the first Buffer call.
+func (s *CanvasSink) Blend(disposed image.Rectangle) {
+	s.blend, s.disposed, s.direct = true, disposed, false
 }
 
 // Visible returns the part of the canvas that the frame covers. When it is
@@ -193,6 +224,10 @@ func (s *CanvasSink) Commit(y, n int) error {
 		from := max(y, s.visible.Min.Y-s.frame.Min.Y)
 		to := min(y+n, s.visible.Max.Y-s.frame.Min.Y)
 		for r := from; r < to; r++ {
+			if s.blend {
+				s.blendRow(s.frame.Min.Y+r, src[(r-y)*fw4:(r-y+1)*fw4])
+				continue
+			}
 			o := (s.frame.Min.Y+r)*st + s.visible.Min.X*4
 			so := (r-y)*fw4 + x0
 			copy(s.canvas.Pix[o:o+w4], src[so:so+w4])
@@ -204,6 +239,44 @@ func (s *CanvasSink) Commit(y, n int) error {
 		putScratch(&s.scratch)
 	}
 	return nil
+}
+
+// blendRow places row cy of the canvas, src (the frame's row, all of its
+// columns), as Blend says: the frame is blended over the canvas outside
+// the disposed rectangle (the ranges of findBlendRangeAtRow) and copied
+// inside it, the visible columns only.
+func (s *CanvasSink) blendRow(cy int, src []byte) {
+	left1, width1, left2, width2 := findBlendRangeAtRow(s.frame, s.disposed, cy)
+	// The columns between the two ranges are those of the disposed
+	// rectangle; with no overlap the first range is the whole row.
+	c0, c1 := s.frame.Min.X, s.frame.Max.X
+	if width1 > 0 {
+		c0 = left1 + width1
+	}
+	if width2 > 0 {
+		c1 = left2
+	}
+	row := s.canvas.Pix[cy*s.canvas.Stride:]
+	s.run(row, src, left1, left1+width1, true)
+	s.run(row, src, c0, c1, false)
+	s.run(row, src, left2, left2+width2, true)
+}
+
+// run blends (or copies) the columns [x0, x1) of the frame's row src into
+// the canvas row, those of them that are visible.
+func (s *CanvasSink) run(row, src []byte, x0, x1 int, blend bool) {
+	x0, x1 = max(x0, s.visible.Min.X), min(x1, s.visible.Max.X)
+	if x0 >= x1 {
+		return
+	}
+	d := row[x0*4 : x1*4]
+	sx := (x0 - s.frame.Min.X) * 4
+	f := src[sx : sx+len(d)]
+	if blend {
+		blendRowNonPremult(d, f)
+	} else {
+		copy(d, f)
+	}
 }
 
 // NeedRows implements Sink.
