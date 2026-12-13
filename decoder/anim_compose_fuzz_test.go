@@ -28,6 +28,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"testing"
 	"time"
@@ -69,7 +70,10 @@ func (b *fuzzChoices) next(n int) int {
 //     asks, the reference composing without threads (checkAnimCompose);
 //   - each frame to allocate at most 16 bytes per pixel of the frame and 16
 //     per byte of its bitstream, plus 96 KiB, and the first frame 4 bytes
-//     per pixel of the crop more (checkAnimComposeAllocs);
+//     per pixel of the crop more, with the working memory of the codecs
+//     kept from frame to frame as AnimationDecoder keeps it
+//     (checkAnimComposeAllocs; TestAnimComposeFrameAllocs bounds the
+//     frames of a large canvas much more tightly);
 //   - AnimationDecoder, with that crop and the Scale and Flip the input
 //     asks for, to give the reference's canvases cut to the crop, then
 //     resampled as the pipeline resamples a still picture of them
@@ -181,25 +185,37 @@ func animCutSpan(a, b, size int, cutLo, cutHi bool, next func(int) int) (lo, hi 
 	return lo, hi, true
 }
 
-// checkAnimComposeAllocs composes c again, frame by frame, and requires
-// each frame to allocate at most 16 bytes per pixel of the frame and 16
-// per byte of its bitstream, plus 96 KiB for the tables of the decoder (at
-// most 45 KiB measured, with and without purego and the race detector, on
-// 386 too), and the first frame the canvas, 4 bytes per pixel of the crop,
+// checkAnimComposeAllocs composes c again, frame by frame, as
+// AnimationDecoder composes it (the working memory of the codecs kept
+// from frame to frame in a codecState, so that the tables of the lossless
+// decoder are made by the first lossless frame or alpha plane, and those
+// of the lossy decoder by the first lossy frame), and requires each frame
+// to allocate at most 16 bytes per pixel of the frame and 16 per byte of
+// its bitstream, plus 96 KiB for the tables of the decoders (at most 45
+// KiB measured, with and without purego and the race detector, on 386
+// too), and the first frame the canvas, 4 bytes per pixel of the crop,
 // more: the memory of a frame is c*(canvas + frame) + O(input), whatever
 // the frames before it. The bitstreams come from the pool, so the slack
-// covers all of them. TestAnimComposeAllocs counts the allocations of
-// frames outside the crop exactly (none).
+// covers all of them.
+//
+// The canvases here are small (64 x 64 at most, 16 KiB): a frame that
+// allocated a few canvases would stay under the slack. The exact checks
+// of large canvases are TestAnimComposeAllocs (frames outside the crop:
+// nothing), TestAnimComposeFrameAllocs (keyframes that clear the canvas,
+// disposed frames, blending over them: almost nothing) and
+// TestAnimationReuse (AnimationDecoder, with Scale and Flip).
 func checkAnimComposeAllocs(t *testing.T, dm *container.Demuxed, c animComposeCase) {
 	t.Helper()
 	a := newAnimCompositor(dm, c.crop, nil)
 	a.forceScratch = c.scratch
 	cfg := &Config{UseThreads: c.threads}
 	canvas := uint64(a.crop.Dx()) * uint64(a.crop.Dy())
+	var cs codecState
+	defer cs.release()
 	for k := range dm.Frames {
 		var m0, m1 runtime.MemStats
 		runtime.ReadMemStats(&m0)
-		_, _, err := a.next(cfg, call{})
+		_, _, err := a.next(cfg, call{codecs: &cs})
 		runtime.ReadMemStats(&m1)
 		f := &dm.Frames[k]
 		limit := 16*uint64(f.Width)*uint64(f.Height) + 16*uint64(len(f.Fragment)) + 96<<10
@@ -212,6 +228,93 @@ func checkAnimComposeAllocs(t *testing.T, dm *container.Demuxed, c animComposeCa
 		if err != nil {
 			return
 		}
+	}
+}
+
+// TestAnimComposeFrameAllocs checks that the frames after the first
+// allocate nothing that grows with the canvas on the paths that clear
+// parts of it, which the canvases of FuzzAnimCompose are too small to
+// show (checkAnimComposeAllocs). The animation has 40 frames of 13 x 9
+// pixels, of every kind, inside the crop of a 1024 x 768 canvas (3 MiB):
+// first keyframes, each disposed to the background, so that each next one
+// clears the canvas outside its rectangle; then frames that are not
+// keyframes, each disposed, so that each next one clears the rectangle of
+// the last and is blended over it (one in three is not blended). It is
+// composed with and without a crop, threads and scratch rows, as
+// AnimationDecoder composes it: the working memory of the codecs kept
+// from frame to frame (codecState). Each frame after the first (which
+// makes the canvas) may allocate 4 KiB; one that allocated a canvas
+// would allocate 3 MiB.
+//
+// As in TestAnimationReuse, the test runs on one P with the collector
+// off, after a first pass that fills the pools, so that the count is
+// exact; under the race detector, which makes sync.Pool drop some of what
+// it is given, the bound is 128 KiB.
+func TestAnimComposeFrameAllocs(t *testing.T) {
+	const w, h, n, keys = 1024, 768, 40, 10 // frames 0 to keys are keyframes
+	size := slices.Index(animPoolSizes, image.Pt(13, 9))
+	if size < 0 {
+		t.Fatal("no 13x9 frame in the pool")
+	}
+	kinds := []int{animKindLossless, animKindLossyAlpha, animKindLossy, animKindHintOff, animKindOpaque}
+	frames := make([]animFrame, n)
+	for k := range frames {
+		frames[k] = animFrame{4 + 2*(k*37%498), 6 + 2*(k*23%360), 13, 9, animPoolChunks(t, kinds[k%len(kinds)], size)}
+	}
+	data := animFile(w, h, frames...)
+	for k := range n {
+		method := byte(1) // dispose to the background
+		switch {
+		case k == keys:
+			method = 0 // the last keyframe: the next frame is not one
+		case k > keys && k%3 == 0:
+			method |= 2 // not blended
+		}
+		animSetMethod(data, k, method)
+	}
+	dm, err := container.Demux(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	limit := uint64(4 << 10)
+	if raceEnabled {
+		limit = 128 << 10
+	}
+	var cs codecState
+	defer cs.release()
+	for mode := range 8 {
+		var crop image.Rectangle
+		if mode&1 != 0 {
+			crop = image.Rect(3, 5, w-3, h-5)
+		}
+		cfg := &Config{UseThreads: mode&4 != 0}
+		name := fmt.Sprintf("crop %v, scratch %v, threads %v", crop, mode&2 != 0, cfg.UseThreads)
+		most := uint64(0)
+		for pass := range 2 {
+			a := newAnimCompositor(&dm, crop, nil)
+			a.forceScratch = mode&2 != 0
+			for k := range n {
+				var m0, m1 runtime.MemStats
+				runtime.ReadMemStats(&m0)
+				_, _, err := a.next(cfg, call{codecs: &cs})
+				runtime.ReadMemStats(&m1)
+				if err != nil {
+					t.Fatalf("%s: frame %d: %v", name, k, err)
+				}
+				if a.prev.key != (k <= keys) || a.prev.dispose != (k != keys) {
+					t.Fatalf("%s: frame %d: keyframe %v, disposed %v", name, k, a.prev.key, a.prev.dispose)
+				}
+				if got := m1.TotalAlloc - m0.TotalAlloc; pass == 1 && k > 0 {
+					if got > limit {
+						t.Errorf("%s: frame %d allocates %d bytes, over %d", name, k, got, limit)
+					}
+					most = max(most, got)
+				}
+			}
+		}
+		t.Logf("%s: at most %d bytes per frame", name, most)
 	}
 }
 
