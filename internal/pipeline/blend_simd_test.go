@@ -49,51 +49,72 @@ func TestBlendArithmetic(t *testing.T) {
 	}
 }
 
-// blendExhaustiveRows returns, for the source alpha sa and destination
-// alpha da, rows of 256 pixels with every source channel value c in each
-// channel, over destination values derived from c three ways.
+// blendExhaustiveRows fills src and dst with rows of 256 pixels for the
+// alpha offsets sa and da. Pixel c has the source channels c, c^0x55 and
+// 255-c, so that each channel takes every value and no two channels are
+// equal, and the destination channels c, 255-c and c*113 plus its alphas.
+// Its alphas are offset from (sa, da) by c (mod 256): the destination
+// alpha is da+c, and the source alpha sa+c in pixels 0 to 127 and sa in
+// pixels 128 to 255. So every block of a SIMD kernel mixes alphas as well
+// as channel values, sources of alpha 0 and 255 included, while pixels
+// 128 to 255 still make whole blocks of source alpha 0 or 255 for the
+// kernels' shortcuts. For each pixel, (sa, da) -> (its source alpha, its
+// destination alpha) is one to one: as (sa, da) runs over every pair, each
+// pixel sees every pair of alphas.
 func blendExhaustiveRows(src, dst []byte, sa, da byte) {
 	for c := range 256 {
 		s, d := src[4*c:4*c+4:4*c+4], dst[4*c:4*c+4:4*c+4]
-		s[0], s[1], s[2], s[3] = byte(c), byte(c), byte(c), sa
-		d[0], d[1], d[2], d[3] = byte(c), 255-byte(c), byte(c*113)+sa+da, da
+		psa, pda := sa, da+byte(c)
+		if c < 128 {
+			psa += byte(c)
+		}
+		s[0], s[1], s[2], s[3] = byte(c), byte(c)^0x55, 255-byte(c), psa
+		d[0], d[1], d[2], d[3] = byte(c), 255-byte(c), byte(c*113)+psa+pda, pda
 	}
 }
 
-// TestBlendKernelsExhaustive runs every kernel on every pair of source and
-// destination alpha, with every source channel value in each channel,
-// against the Go kernel; with TestBlendArithmetic, which covers the
-// division for every input, it shows the kernels identical to libwebp's
-// code. -short takes every fifth destination alpha (and 255).
+// blendExhaustiveSplit is the pixel at which TestBlendKernelsExhaustive
+// splits its rows of 256 pixels into two calls, of 121 = 7*16+9 and 135 =
+// 8*16+7 pixels: neither is a whole number of blocks of any kernel (16, 8
+// or 4 pixels), so each call ends in the kernel's partial last block (the
+// stash of NEON, SSE4.1 and AVX2, the masked tail of AVX-512).
+const blendExhaustiveSplit = 121
+
+// TestBlendKernelsExhaustive runs every kernel against the Go kernel on
+// the rows of blendExhaustiveRows for every pair of alpha offsets (sa,
+// da), in two calls (blendExhaustiveSplit). Each pixel sees every pair of
+// source and destination alpha with its own value in each source channel,
+// so each channel is checked with every source value under every pair of
+// alphas; the blocks mix alphas and channel values, so a kernel that mixes
+// up pixels, channels or the halves of their scales, or drops a pixel's
+// select of the source (alpha 255) or the destination (alpha 0), fails.
+// With TestBlendArithmetic, which covers the division for every input, it
+// shows the kernels identical to libwebp's code. -short takes every fifth
+// destination alpha offset.
 func TestBlendKernelsExhaustive(t *testing.T) {
 	step := 1
 	if testing.Short() {
 		step = 5
 	}
 	src, dst, want := make([]byte, 4*256), make([]byte, 4*256), make([]byte, 4*256)
+	const split = 4 * blendExhaustiveSplit
 	withBlendLevels(t, func(t *testing.T) {
 		for sa := range 256 {
 			for da := 0; da < 256; da += step {
 				blendExhaustiveRows(src, want, byte(sa), byte(da))
 				blendRowNonPremultGo(want, src)
 				blendExhaustiveRows(src, dst, byte(sa), byte(da))
-				blendRowNonPremult(dst, src)
+				blendRowNonPremult(dst[:split], src[:split])
+				blendRowNonPremult(dst[split:], src[split:])
 				if !bytes.Equal(dst, want) {
+					orig := make([]byte, len(dst))
+					blendExhaustiveRows(src, orig, byte(sa), byte(da))
 					for i := 0; ; i += 4 {
 						if !bytes.Equal(dst[i:i+4], want[i:i+4]) {
-							t.Fatalf("sa %d, da %d, source channel %d: % x, want % x", sa, da, i/4, dst[i:i+4], want[i:i+4])
+							t.Fatalf("offsets sa %d, da %d: pixel %d (source % x, destination % x) = % x, want % x",
+								sa, da, i/4, src[i:i+4], orig[i:i+4], dst[i:i+4], want[i:i+4])
 						}
 					}
-				}
-			}
-			if step > 1 && sa < 255 {
-				// -short: 255 too, the largest destination alpha.
-				blendExhaustiveRows(src, want, byte(sa), 255)
-				blendRowNonPremultGo(want, src)
-				blendExhaustiveRows(src, dst, byte(sa), 255)
-				blendRowNonPremult(dst, src)
-				if !bytes.Equal(dst, want) {
-					t.Fatalf("sa %d, da 255: differ", sa)
 				}
 			}
 		}
