@@ -31,8 +31,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/kolesa-team/go-webp/v2/internal/alpha"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
+	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/utils"
@@ -151,7 +153,12 @@ func NewAnimationDecoder(r io.Reader, options *Options) (*AnimationDecoder, erro
 // Animation decodes no pixels and allocates no canvas. It fails with
 // VP8_STATUS_INVALID_PARAM if exactly one Scale size or exactly one Crop size
 // is set, a size is negative, Crop is not inside the canvas, or a field of
-// Limits is negative other than NoLimit, for still pictures too.
+// Limits is negative other than NoLimit, for still pictures too. It fails
+// with VP8_STATUS_OUT_OF_MEMORY, as Decode does, if the canvas or the output
+// exceeds the allocation cap; on 32-bit targets and wasm also if the canvas,
+// the output of Scale or Flip and the working memory of the frames exceed it
+// together, which in their address space of 4 GiB could otherwise end Next
+// in a fatal out of memory.
 //
 // The first ICCP, EXIF and XMP chunks are copied now, so the
 // AnimationDecoder's Metadata never reads the input. Like the decode calls,
@@ -269,7 +276,8 @@ func (a *AnimationDecoder) initStill(sd *Decoder) error {
 
 // initAnimation makes a the decoder of the animation of sd: MaxPixels on
 // the canvas, then the demuxer with MaxFrames and MaxTotalPixels, then the
-// allocation cap on the canvas and on the output.
+// allocation cap on the canvas and on the output, each alone, then on
+// 32-bit targets and wasm on all the memory planned (checkMemory).
 func (a *AnimationDecoder) initAnimation(sd *Decoder) error {
 	f := &sd.features
 	if err := sd.checkPixels(f.Width, f.Height); err != nil {
@@ -300,6 +308,9 @@ func (a *AnimationDecoder) initAnimation(sd *Decoder) error {
 	if p.ScaleW > 0 || p.Flip {
 		a.render = pipeline.Params{SrcW: crop.Dx(), SrcH: crop.Dy(), ScaleW: p.ScaleW, ScaleH: p.ScaleH, Flip: p.Flip, Premultiply: true}
 	}
+	if err := a.checkMemory(&dm, crop, w, h); err != nil {
+		return err
+	}
 	a.comp = newAnimCompositor(&dm, p.Crop, nil)
 	var total int64
 	for i := range dm.Frames {
@@ -316,6 +327,68 @@ func (a *AnimationDecoder) initAnimation(sd *Decoder) error {
 		Duration:     milliseconds(total),
 	}
 	return nil
+}
+
+// checkMemory returns a VP8_STATUS_OUT_OF_MEMORY error when the memory
+// that a plans to allocate exceeds pipeline.AddressSpaceCap (on 32-bit
+// targets and wasm): the canvas (crop), the image of a.render (w x h)
+// with the scratch rows that feed it and the rescaler, and the working
+// memory of the frame that needs the most (frameMemory). Each buffer
+// alone passed the allocation cap already; together they could exhaust
+// the address space during Next, which Go reports as a fatal error.
+func (a *AnimationDecoder) checkMemory(dm *container.Demuxed, crop image.Rectangle, w, h int) error {
+	limit := pipeline.AddressSpaceCap()
+	if limit == 0 {
+		return nil
+	}
+	sum := 4 * uint64(crop.Dx()) * uint64(crop.Dy())
+	if a.render.SrcW > 0 {
+		sum += 4*uint64(w)*uint64(h) + 4*posterBatch*uint64(crop.Dx())
+		if a.render.ScaleW > 0 {
+			sum += 4 * uint64(resample.BufferSize(w, 4))
+		}
+	}
+	var work uint64
+	for i := range dm.Frames {
+		work = max(work, frameMemory(&dm.Frames[i], a.cfg.AlphaDitheringStrength > 0))
+	}
+	if sum+work > limit {
+		return status.New(utils.Vp8StatusOutOfMemory, "canvas, output and working memory too large together")
+	}
+	return nil
+}
+
+// frameMemory returns an upper bound of the working memory of the decode
+// of f that does not grow with the width alone: that of the lossless
+// decoder for a VP8L frame or a lossless alpha plane
+// (vp8l.MaxWorkingMemory), and the whole alpha plane that alpha
+// dithering of a quantized plane keeps (dither: AlphaDitheringStrength is
+// set). The rows of the lossy decoder and the scratch rows of the canvas,
+// a few megabytes at most, are not counted.
+func frameMemory(f *container.Frame, dither bool) uint64 {
+	frag := f.Fragment
+	if len(frag) < 9 {
+		return 0
+	}
+	w, h := int(f.Width), int(f.Height)
+	switch string(frag[:4]) {
+	case "VP8L":
+		return vp8l.MaxWorkingMemory(w, h)
+	case "ALPH":
+		hdr, err := alpha.ParseHeader(frag[8])
+		if err != nil {
+			return 0 // the frame fails before its alpha is decoded
+		}
+		var n uint64
+		if hdr.Compression == alpha.CompressionLossless {
+			n = vp8l.MaxWorkingMemory(w, h)
+		}
+		if dither && hdr.PreProcessing == alpha.PreprocessingLevels {
+			n += uint64(w) * uint64(h)
+		}
+		return n
+	}
+	return 0
 }
 
 // animLimit returns the field of Limits that sets the bound l of the

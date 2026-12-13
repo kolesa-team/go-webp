@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
+	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
@@ -632,6 +634,159 @@ func TestAnimationAllocationCap(t *testing.T) {
 				t.Fatalf("%s at the cap: %v", c.name, err)
 			}
 		}()
+	}
+}
+
+// TestAnimationAddressSpace checks the bound of the memory that an
+// AnimationDecoder plans in all on 32-bit targets and wasm (natively
+// there, with pipeline.AddressSpaceCap set to their value elsewhere): a
+// 16384x16384 canvas with Scale to 23170x23170, or with Flip, passes the
+// allocation cap buffer by buffer but not together, so all 4
+// constructors refuse it with VP8_STATUS_OUT_OF_MEMORY, not a limit,
+// before any pixel, instead of a fatal out of memory in Next; the same
+// canvas alone, or with a crop or a smaller Scale, is accepted. The sum
+// is exact: the canvas, the image of Scale or Flip with its scratch rows
+// and rescaler, and the working memory of the frame that needs the most
+// (frameMemory).
+func TestAnimationAddressSpace(t *testing.T) {
+	const capBytes = 1<<31 - 1<<16
+	native := pipeline.AddressSpaceCap()
+	if small := strconv.IntSize == 32 || runtime.GOARCH == "wasm"; small && native != capBytes || !small && native != 0 {
+		t.Fatalf("AddressSpaceCap %d on %s", native, runtime.GOARCH)
+	}
+	defer pipeline.SetAddressSpaceCapForTest(pipeline.SetAddressSpaceCapForTest(capBytes))
+	const side = 16384
+	big := animFile(side, side, animFrame{0, 0, side, side, riffChunk("VP8L", vp8lSolid(side, side))})
+	refused := []Options{
+		{Scale: image.Rect(0, 0, 23170, 23170)},
+		{Flip: true},
+		{Scale: image.Rect(0, 0, 16000, 16000), Flip: true},
+		{Limits: noLimits, Flip: true},
+	}
+	accepted := []Options{
+		{},
+		{Scale: image.Rect(0, 0, 4096, 4096), Flip: true},
+		{Crop: cropOpt(0, 0, side, side/2), Flip: true},
+		{Crop: cropOpt(100, 100, 12000, 12000), Scale: image.Rect(0, 0, 16000, 9000)},
+	}
+	for _, o := range refused {
+		for _, ctor := range animCtors {
+			a, err := ctor.make(big, &o)
+			var se *status.Error
+			if a != nil || status.CodeOf(err) != utils.Vp8StatusOutOfMemory || errors.Is(err, ErrLimitExceeded) ||
+				err.Error() != "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY" || !errors.As(err, &se) ||
+				se.Msg != "canvas, output and working memory too large together" {
+				t.Fatalf("%+v %s: %v, want the OUT_OF_MEMORY of the sum", o, ctor.name, err)
+			}
+		}
+	}
+	for _, o := range accepted {
+		for _, ctor := range animCtors {
+			a, err := ctor.make(big, &o)
+			if err != nil {
+				t.Fatalf("%+v %s: %v", o, ctor.name, err)
+			}
+			a.Release()
+		}
+	}
+	if native == 0 {
+		// 64-bit targets: no bound.
+		pipeline.SetAddressSpaceCapForTest(0)
+		for _, o := range refused {
+			a, err := NewAnimationDecoder(bytes.NewReader(big), &o)
+			if err != nil {
+				t.Fatalf("%+v without the bound: %v", o, err)
+			}
+			a.Release()
+		}
+	}
+
+	// The exact sum, on a small animation of lossless frames and lossy
+	// frames with lossless alpha, quantized, to dither: one byte under it
+	// is refused, the sum is accepted and decodes.
+	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * 7 / 5)
+	}
+	alphaChunks := posterFrameChunks(t, img, false)
+	if hdr := alphaChunks[8]; string(alphaChunks[:4]) != "ALPH" || hdr&3 != 1 || hdr>>4&3 != 0 {
+		t.Fatalf("no lossless ALPH chunk: %q", alphaChunks[:9])
+	}
+	alphaChunks[8] |= 1 << 4 // quantized levels: dithering smooths the whole plane
+	small := animFile(64, 48,
+		animFrame{0, 0, 20, 30, riffChunk("VP8L", vp8lTransformed(20, 30))},
+		animFrame{10, 10, 40, 30, alphaChunks},
+		animFrame{0, 0, 64, 48, posterFrameChunks(t, image.NewNRGBA(image.Rect(0, 0, 64, 48)), false)})
+	dm, err := container.Demux(small, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name        string
+		o           Options
+		canvas, out int // pixels
+		cropW       int // of the scratch rows of Scale and Flip
+		scaleW      int // of the rescaler
+	}{
+		{"no option", Options{}, 64 * 48, 0, 0, 0},
+		{"Flip", Options{Flip: true}, 64 * 48, 64 * 48, 64, 0},
+		{"Crop, Scale", Options{Crop: cropOpt(2, 4, 50, 40), Scale: image.Rect(0, 0, 77, 33)}, 50 * 40, 77 * 33, 50, 77},
+		{"alpha dithering", Options{AlphaDitheringStrength: 50}, 64 * 48, 0, 0, 0},
+	} {
+		dither := c.o.AlphaDitheringStrength > 0
+		work := max(frameMemory(&dm.Frames[0], dither), frameMemory(&dm.Frames[1], dither), frameMemory(&dm.Frames[2], dither))
+		want := 4*uint64(c.canvas+c.out+posterBatch*c.cropW) + work
+		if c.scaleW > 0 {
+			want += 4 * uint64(resample.BufferSize(c.scaleW, 4))
+		}
+		pipeline.SetAddressSpaceCapForTest(want - 1)
+		if _, err := NewAnimationDecoder(bytes.NewReader(small), &c.o); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+			t.Fatalf("%s, %d bytes: %v, want OUT_OF_MEMORY", c.name, want-1, err)
+		}
+		pipeline.SetAddressSpaceCapForTest(want)
+		a, err := NewAnimationDecoder(bytes.NewReader(small), &c.o)
+		if err != nil {
+			t.Fatalf("%s, %d bytes: %v", c.name, want, err)
+		}
+		if imgs, _, err := animFrames(a); err != io.EOF || len(imgs) != 3 {
+			t.Fatalf("%s: %d frames, %v", c.name, len(imgs), err)
+		}
+	}
+}
+
+// TestFrameMemory checks the working memory counted for each kind of
+// frame: that of the lossless decoder for a VP8L frame and for a
+// lossless alpha plane, the plane itself for alpha dithering of a
+// quantized plane, and nothing for a lossy frame without alpha, a raw
+// alpha plane without dithering, an ALPH header that fails the frame,
+// or a fragment too short to hold a chunk.
+func TestFrameMemory(t *testing.T) {
+	const w, h = 300, 200
+	bound := vp8l.MaxWorkingMemory(w, h)
+	frame := func(tag string, b byte) *container.Frame {
+		return &container.Frame{Fragment: append([]byte(tag+"\x09\x00\x00\x00"), b, 0, 0, 0), Width: w, Height: h}
+	}
+	for _, c := range []struct {
+		name   string
+		f      *container.Frame
+		dither bool
+		want   uint64
+	}{
+		{"VP8L", frame("VP8L", 0x2f), false, bound},
+		{"VP8L, dithering", frame("VP8L", 0x2f), true, bound},
+		{"VP8", frame("VP8 ", 0), true, 0},
+		{"ALPH lossless", frame("ALPH", 0x01), false, bound},
+		{"ALPH lossless, filter", frame("ALPH", 0x05), true, bound},
+		{"ALPH lossless, levels", frame("ALPH", 0x11), false, bound},
+		{"ALPH lossless, levels, dithering", frame("ALPH", 0x11), true, bound + w*h},
+		{"ALPH raw", frame("ALPH", 0x00), true, 0},
+		{"ALPH raw, levels, dithering", frame("ALPH", 0x10), true, w * h},
+		{"ALPH invalid", frame("ALPH", 0x41), true, 0},
+		{"short", &container.Frame{Fragment: []byte("ALPH\x01\x00\x00\x00"), Width: w, Height: h}, true, 0},
+	} {
+		if got := frameMemory(c.f, c.dither); got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
 	}
 }
 

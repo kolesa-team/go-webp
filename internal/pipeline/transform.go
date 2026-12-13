@@ -57,6 +57,30 @@ func SetMaxOutputBytesForTest(n uint64) uint64 {
 	return old
 }
 
+// addressSpaceCap is AddressSpaceCap: the allocation cap where the address
+// space is at most 4 GiB (32-bit targets and wasm), 0 on 64-bit targets.
+// It is a variable so that tests can set it.
+var addressSpaceCap = maxAllocableMemory * (1 - sizeTBits/64)
+
+// AddressSpaceCap returns the bound of the bytes that a decoder that
+// keeps several large buffers at once (the canvas of an animation, its
+// output, the working memory of the codecs) may plan to allocate in all,
+// or 0 if there is none. On 32-bit targets and wasm it is the allocation
+// cap, just under 2 GiB: two buffers that each pass the cap may not fit
+// together in an address space of 4 GiB, and Go reports that as a fatal
+// error, which no recover catches. libwebp checks each allocation alone.
+func AddressSpaceCap() uint64 { return addressSpaceCap }
+
+// SetAddressSpaceCapForTest sets the bound of AddressSpaceCap to n (0 for
+// none) and returns the previous one, so that tests can check on 64-bit
+// targets what only 32-bit targets and wasm refuse. Tests only, and not
+// concurrently with a decode.
+func SetAddressSpaceCapForTest(n uint64) uint64 {
+	old := addressSpaceCap
+	addressSpaceCap = n
+	return old
+}
+
 // Params describes the transformations applied to a decoded frame, in
 // libwebp's order: crop, then scale, then vertical flip.
 type Params struct {

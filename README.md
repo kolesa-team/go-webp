@@ -897,6 +897,12 @@ Other differences worth knowing:
   an animation whose canvas (4 bytes per pixel) would exceed it, whatever
   the options, as libwebp allocates the canvas in `WebPAnimDecoderNew`;
   only 32-bit targets and wasm can see this, with `MaxPixels` raised.
+  There, `Animation` and `NewAnimationDecoder` also refuse with that code
+  an animation whose canvas, `Scale` or `Flip` output and decoder working
+  memory exceed the cap together (a 16384x16384 canvas with `Flip`, for
+  example), which libwebp, checking each allocation alone, accepts: in
+  an address space of 4 GiB they could end `Next` in a fatal out of
+  memory.
 - Raw VP8/VP8L bitstreams without a RIFF header are accepted by
   `decoder.NewDecoder`, `decoder.NewDecoderBytes`, `webp.Decode`,
   `webp.DecodeConfig` and `webp.GetFeatures`, as in libwebp;
