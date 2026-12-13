@@ -44,6 +44,13 @@ import (
 // on sums over 2^31. This package follows libwebp's C code there too:
 // the outputs below are not the means of the inputs.
 //
+// When it enlarges vertically, libwebp scales every interpolated sample
+// by fy_scale = 2^32/X in 32 bits (rescaler_utils.c:76): for X = 1, a
+// source 1 pixel wide scaled to 1 or 2 pixels wide, that is 0, and every
+// sample comes out 0. libwebp special-cases the same overflow of
+// fxy_scale when it does not enlarge, but not this one; this package
+// follows it (also golden.bin.gz records 18, 210 and 233).
+//
 // libwebp's NEON export rows (rescaler_neon.c) multiply in signed 32-bit
 // lanes with half of each scale: they differ from the C rows on sums of
 // 2^31 and more, and by 1 in rare cases on smaller ones. Its SSE2 import
@@ -76,11 +83,16 @@ var wrapCases = []wrapCase{
 	{16384, 1029, 32, 1, 1, 0, 255, 0x0c8210784d8af5a5, "0000000000000000000000000000000000000000000000000000000000000000"},
 	// Sums over 2^31 that fit: fxy_scale gives fe for ff (NEON: ff).
 	{16384, 600, 64, 1, 1, 0, 255, 0xd2015b4ff0c58425, "fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe"},
+	// fe as well (NEON: fe too, as it leaves rows of fewer than 8 bytes,
+	// here 6, to the C code).
 	{5785, 5785, 3, 2, 1, 0, 255, 0x8edd8fa103b9e33d, "fefefefefefe"},
 	// Expanding horizontally X is dw-1: 250..255 * 1000 * 17000 fits
 	// (fc; NEON: 00 but for the last pixel), * 1100 * 17000 wraps (17).
 	{2, 17000, 1001, 1, 1, 3, 5, 0xbb30d2ecc0566bbb, ""},
 	{2, 17000, 1101, 1, 1, 3, 5, 0x9ac72d6579eb5f1a, ""},
+	// The same with opaque black RGBA, as Scale enlarges a lossless
+	// picture: the alpha sum wraps, 19 where it is ff (NEON: the same).
+	{2, 17000, 1101, 1, 4, 4, 0xff000000, 0x335be6867a9eb34a, ""},
 	// Opaque black RGBA (a lossless picture, premultiplied): alpha 11
 	// where it is ff.
 	{16384, 1100, 3, 1, 4, 4, 0xff000000, 0x61f52a75910c3762, "000000110000001100000011"},
@@ -88,6 +100,9 @@ var wrapCases = []wrapCase{
 	{16384, 3000, 7, 2, 1, 3, 11, 0xf1208f119ba50053, "4d4d4d4d4d4d4d4d4d4d4d4d4d4d"},
 	// A single row of 16843010 pixels of ff wraps on its own: 00.
 	{16843010, 1, 3, 1, 1, 0, 255, 0xd94d12186c0f2fb7, "000000"},
+	// A column 1 pixel wide enlarged vertically: fy_scale is 0, and so is
+	// every sample, of random bytes here (NEON: the same).
+	{1, 5, 1, 9, 1, 1, 7, 0xe604823a249029bf, "000000000000000000"},
 }
 
 // wrapRows is wrapref.c's row generator.

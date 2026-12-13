@@ -32,6 +32,9 @@
 // one row gives 0). libwebp's NEON rows differ from its C ones there, and
 // once the sums pass 2^31, and its SSE2 rows for destinations 65536
 // pixels wide and more; this package follows the C rows (wrap_test.go).
+// It also follows them where a source 1 pixel wide is enlarged
+// vertically to 1 or 2 pixels wide: the 32-bit fyScale, 2^32/xAdd, is 0
+// there, and so is every output sample.
 //
 // The horizontal geometry is the same for every row, so Init computes it
 // once into a column table (see initCols) and the row kernels in
