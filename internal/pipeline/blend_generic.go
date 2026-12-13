@@ -28,3 +28,13 @@ package pipeline
 func blendRowNonPremult(dst, src []byte) {
 	blendRowNonPremultGo(dst, src)
 }
+
+func blendKernels() []string { return []string{"go"} }
+
+func blendKernel() string { return "go" }
+
+func setBlendKernel(name string) {
+	if name != "go" {
+		panic("pipeline: no blend kernel " + name)
+	}
+}

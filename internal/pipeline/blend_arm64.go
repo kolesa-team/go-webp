@@ -23,9 +23,18 @@
 
 package pipeline
 
-// blendRowNonPremult blends the pixels of src over those of dst, into dst,
-// as blendRowNonPremultGo does, bit for bit. A NEON kernel goes here;
-// there is none yet.
+// blendRowNonPremult blends the pixels of src over those of dst, into dst;
+// see blendRowNonPremultGo.
 func blendRowNonPremult(dst, src []byte) {
 	blendRowNonPremultGo(dst, src)
+}
+
+func blendKernels() []string { return []string{"go"} }
+
+func blendKernel() string { return "go" }
+
+func setBlendKernel(name string) {
+	if name != "go" {
+		panic("pipeline: no blend kernel " + name)
+	}
 }

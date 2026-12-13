@@ -23,10 +23,35 @@
 
 package pipeline
 
-// blendRowNonPremult blends the pixels of src over those of dst, into dst,
-// as blendRowNonPremultGo does, bit for bit. SSE4.1, AVX2 and AVX-512
-// kernels go here, selected by blendLevel; there are none yet, so every
-// level runs the Go code.
+import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
+
+// blendLevel selects the x86 SIMD level of blendRowNonPremult; the tests
+// lower it to cover every level.
+var blendLevel = cpuinfo.Max
+
+// blendRowNonPremult blends the pixels of src over those of dst, into dst;
+// see blendRowNonPremultGo. The SIMD kernels go here, selected by
+// blendLevel.
 func blendRowNonPremult(dst, src []byte) {
 	blendRowNonPremultGo(dst, src)
+}
+
+func blendKernels() []string {
+	var names []string
+	for _, l := range cpuinfo.Levels() {
+		names = append(names, l.String())
+	}
+	return names
+}
+
+func blendKernel() string { return blendLevel.String() }
+
+func setBlendKernel(name string) {
+	for _, l := range cpuinfo.Levels() {
+		if l.String() == name {
+			blendLevel = l
+			return
+		}
+	}
+	panic("pipeline: no blend kernel " + name)
 }

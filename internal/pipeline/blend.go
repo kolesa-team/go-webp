@@ -27,8 +27,6 @@ package pipeline
 import (
 	"encoding/binary"
 	"image"
-
-	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
 // This file holds the arithmetic with which libwebp's WebPAnimDecoder
@@ -42,12 +40,55 @@ import (
 //
 // The row kernel, blendRowNonPremult, is the dispatch point for SIMD
 // kernels (blend_amd64.go, blend_arm64.go, blend_generic.go), which must
-// match blendRowNonPremultGo bit for bit.
+// match blendRowNonPremultGo bit for bit. They compute the division by the
+// blended alpha the way blendScale and blendDiv16 do, which
+// TestBlendArithmetic proves equal to libwebp's over all of their inputs.
 
-// blendLevel selects the x86 SIMD level of blendRowNonPremult
-// (blend_amd64.go); tests lower it to cover every level. Other builds
-// ignore it.
-var blendLevel = cpuinfo.Max
+// BlendKernels returns the names of the kernels of the blending of
+// animation frames that this machine can run: "go" first, the default
+// last ("sse41", "avx2" and "avx512" on amd64, "neon" on arm64; only "go"
+// with the purego tag and on other architectures).
+func BlendKernels() []string { return blendKernels() }
+
+// SetBlendKernelForTest selects the blending kernel named name, one of
+// BlendKernels, and returns a function that restores the previous one, so
+// that the tests and benchmarks of other packages can compare the
+// kernels. It panics on another name. It must not run while frames are
+// blended.
+func SetBlendKernelForTest(name string) (restore func()) {
+	prev := blendKernel()
+	setBlendKernel(name)
+	return func() { setBlendKernel(prev) }
+}
+
+// blendScale returns (1<<24)/ba, for ba in 1..255, as the SIMD kernels
+// compute it: the float32 quotient, truncated. That is exact. Both
+// operands are float32 values. With q the true quotient and k its integer
+// part, the quotient rounded to nearest is k when q = k (k <= 1<<24 is a
+// float32). Otherwise the rounded quotient is within half a unit in the
+// last place of q, which is less than q * 2^-24 = 1/ba as q, above 1 and
+// not an integer, is not a power of two; k+1, a float32 too, lies
+// (ba*(k+1) - 2^24)/ba >= 1/ba above q. So the rounded quotient lies in
+// [k, k+1), and truncating it gives k. TestBlendArithmetic checks all 255
+// values.
+func blendScale(ba uint32) uint32 {
+	return uint32(float32(1<<24) / float32(ba))
+}
+
+// blendDiv16 returns (u*scale)>>24, for the u = srcChannel*srcA +
+// dstChannel*dstA of blendChannelNonPremult (at most 255*ba, as srcA +
+// dstA = ba) and the scale of blendScale(ba), as the SIMD kernels compute
+// it in 16-bit lanes. With scale = hi<<16 + lo, (u*scale)>>16 = u*hi +
+// (u*lo)>>16, as u*hi<<16 is a multiple of 2^16; it is at most
+// 255*ba*(2^24/ba)/2^16 = 255<<8, so neither the sum nor u*hi wraps 16
+// bits, and (u*scale)>>24 is that sum >> 8. TestBlendArithmetic checks it
+// for every ba and u, with the 16-bit wrapping of the lanes.
+func blendDiv16(u, scale uint32) uint32 {
+	hi, lo := uint16(scale>>16), uint16(scale)
+	p := uint16(u) * hi                         // NEON MUL, x86 PMULLW
+	q := uint16((uint32(u) * uint32(lo)) >> 16) // UMULL and UZP2, PMULHUW
+	return uint32((p + q) >> 8)                 // ADDHN, PADDW and PSRLW
+}
 
 // blendChannelNonPremult is libwebp's BlendChannelNonPremult: the channel
 // at shift of src (alpha srcA) blended with the one of dst, weighted by

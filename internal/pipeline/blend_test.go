@@ -35,8 +35,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
 // Tests of the blending of animation frames (blend.go) against the vectors
@@ -47,14 +45,13 @@ import (
 // blendVectorsPath is the table of TestBlendVectors.
 var blendVectorsPath = filepath.Join("testdata", "blend_vectors.txt")
 
-// withBlendLevels runs fn as a subtest once per SIMD level this machine
-// supports, with blendLevel set to it.
+// withBlendLevels runs fn as a subtest once per blending kernel this
+// machine can run (BlendKernels), with that kernel selected.
 func withBlendLevels(t *testing.T, fn func(t *testing.T)) {
-	saved := blendLevel
-	defer func() { blendLevel = saved }()
-	for _, l := range cpuinfo.Levels() {
-		blendLevel = l
-		t.Run(l.String(), fn)
+	for _, k := range blendKernels() {
+		restore := SetBlendKernelForTest(k)
+		t.Run(k, fn)
+		restore()
 	}
 }
 
@@ -170,13 +167,50 @@ func blendRowRef(dst, src []byte) {
 	}
 }
 
-// TestBlendVectors checks the row kernel, at every SIMD level, and
-// blendPixelNonPremult against the C code of libwebp: the named vectors,
-// the two properties blendcheck.c counted, and every pair of source and
+// TestBlendVectors checks blendPixelNonPremult and the row kernel, at
+// every SIMD level, against the C code of libwebp: the named vectors, the
+// two properties blendcheck.c counted, and every pair of source and
 // destination alpha over a sample of channel values (16 values, every
 // pair of them in each channel), as hashes of the outputs.
 func TestBlendVectors(t *testing.T) {
 	tab := readBlendTable(t)
+	overflow, opaqueKept := 0, 1
+	for sa := 1; sa < 256; sa++ {
+		for da := range 256 {
+			if sa+(da*(256-sa))>>8 > 255 {
+				overflow++
+			}
+		}
+		if sa < 255 && blendPixelNonPremult(uint32(sa)<<24, 0xff000000)>>24 != 255 {
+			opaqueKept = 0
+		}
+	}
+	if overflow != tab.checks["blend_a_overflow"] || opaqueKept != tab.checks["opaque_kept"] {
+		t.Errorf("blend_a_overflow %d, opaque_kept %d; the table has %v", overflow, opaqueKept, tab.checks)
+	}
+	// The rows differ in their alphas only: make them once, and set the
+	// alphas of copies.
+	srcRow, dstRow := blendTableRows(tab.sample, 0, 0)
+	src, dst := make([]byte, len(srcRow)), make([]byte, len(dstRow))
+	rows := func(sa, da byte) {
+		copy(src, srcRow)
+		copy(dst, dstRow)
+		for i := 3; i < len(src); i += 4 {
+			src[i], dst[i] = sa, da
+		}
+	}
+	for sa := range 256 {
+		h := fnv.New64a()
+		for da := range 256 {
+			rows(byte(sa), byte(da))
+			blendRowRef(dst, src)
+			h.Write(dst)
+		}
+		if got := h.Sum64(); got != tab.hashes[sa] {
+			t.Errorf("source alpha %d: blendPixelNonPremult's rows hash to %016x, libwebp's to %016x", sa, got, tab.hashes[sa])
+		}
+	}
+
 	withBlendLevels(t, func(t *testing.T) {
 		for _, v := range tab.vectors {
 			if got := blendPixelNonPremult(v.src, v.dst); v.src>>24 != 0xff && got != v.out {
@@ -199,36 +233,15 @@ func TestBlendVectors(t *testing.T) {
 			}
 		}
 
-		overflow, opaqueKept := 0, 1
-		for sa := 1; sa < 256; sa++ {
-			for da := range 256 {
-				if sa+(da*(256-sa))>>8 > 255 {
-					overflow++
-				}
-			}
-			if sa < 255 && blendPixelNonPremult(uint32(sa)<<24, 0xff000000)>>24 != 255 {
-				opaqueKept = 0
-			}
-		}
-		if overflow != tab.checks["blend_a_overflow"] || opaqueKept != tab.checks["opaque_kept"] {
-			t.Errorf("blend_a_overflow %d, opaque_kept %d; the table has %v", overflow, opaqueKept, tab.checks)
-		}
-
 		for sa := range 256 {
-			h, href := fnv.New64a(), fnv.New64a()
+			h := fnv.New64a()
 			for da := range 256 {
-				src, dst := blendTableRows(tab.sample, byte(sa), byte(da))
-				ref := bytes.Clone(dst)
-				blendRowRef(ref, src)
+				rows(byte(sa), byte(da))
 				blendRowNonPremult(dst, src)
 				h.Write(dst)
-				href.Write(ref)
 			}
 			if got := h.Sum64(); got != tab.hashes[sa] {
 				t.Errorf("source alpha %d: the rows hash to %016x, libwebp's to %016x", sa, got, tab.hashes[sa])
-			}
-			if got := href.Sum64(); got != tab.hashes[sa] {
-				t.Errorf("source alpha %d: blendPixelNonPremult's rows hash to %016x, libwebp's to %016x", sa, got, tab.hashes[sa])
 			}
 		}
 	})
@@ -507,41 +520,49 @@ func TestCanvasSinkReset(t *testing.T) {
 	}
 }
 
-// BenchmarkBlendRowNonPremult measures the row kernel on 64 and 1024
-// pixels whose alpha is opaque, transparent, translucent or a mix of the
-// three, at the default SIMD level.
+// BenchmarkBlendRowNonPremult measures every blending kernel on rows of 64
+// and 1024 opaque, transparent, translucent and mixed pixels, and of
+// alphas in runs (randomBlendRuns); compare the kernels with benchstat
+// -col /kernel.
 func BenchmarkBlendRowNonPremult(b *testing.B) {
-	for _, kind := range []string{"opaque", "transparent", "translucent", "mixed"} {
+	for _, kind := range []string{"opaque", "transparent", "translucent", "mixed", "runs"} {
 		for _, n := range []int{64, 1024} {
-			b.Run(fmt.Sprintf("%s/%d", kind, n), func(b *testing.B) {
-				r := rand.New(rand.NewSource(13))
-				src, dst := make([]byte, 4*n), make([]byte, 4*n)
-				randomBlendPixels(r, src)
-				randomBlendPixels(r, dst)
-				for i := 3; i < len(src); i += 4 {
-					switch kind {
-					case "opaque":
-						src[i] = 255
-					case "transparent":
-						src[i] = 0
-					case "translucent":
-						src[i] = byte(1 + r.Intn(254))
+			r := rand.New(rand.NewSource(13))
+			src, dst := make([]byte, 4*n), make([]byte, 4*n)
+			randomBlendPixels(r, src)
+			randomBlendPixels(r, dst)
+			if kind == "runs" {
+				randomBlendRuns(r, src)
+			}
+			for i := 3; i < len(src); i += 4 {
+				switch kind {
+				case "opaque":
+					src[i] = 255
+				case "transparent":
+					src[i] = 0
+				case "translucent":
+					src[i] = byte(1 + r.Intn(254))
+				}
+			}
+			orig := bytes.Clone(dst)
+			for _, k := range BlendKernels() {
+				b.Run(fmt.Sprintf("%s/%d/kernel=%s", kind, n, k), func(b *testing.B) {
+					defer SetBlendKernelForTest(k)()
+					b.SetBytes(int64(4 * n))
+					for b.Loop() {
+						copy(dst, orig)
+						blendRowNonPremult(dst, src)
 					}
-				}
-				orig := bytes.Clone(dst)
-				b.SetBytes(int64(4 * n))
-				for b.Loop() {
-					copy(dst, orig)
-					blendRowNonPremult(dst, src)
-				}
-			})
+				})
+			}
 		}
 	}
 }
 
 // BenchmarkCanvasSinkBlend measures the commit of a blended 512x384 frame,
 // half of it over a disposed rectangle, in batches of 16 rows, as the
-// lossless decoder delivers them.
+// lossless decoder delivers them, with every blending kernel; compare
+// them with benchstat -col /kernel.
 func BenchmarkCanvasSinkBlend(b *testing.B) {
 	r := rand.New(rand.NewSource(15))
 	const w, h = 640, 480
@@ -552,13 +573,18 @@ func BenchmarkCanvasSinkBlend(b *testing.B) {
 	rows := make([]byte, 4*512*16)
 	randomBlendPixels(r, rows)
 	s := new(CanvasSink)
-	b.SetBytes(int64(4 * frame.Dx() * frame.Dy()))
-	for b.Loop() {
-		s.Reset(canvas, frame)
-		s.Blend(disposed)
-		for y := 0; y < frame.Dy(); y += 16 {
-			copy(s.Buffer(y, 16), rows)
-			s.Commit(y, 16)
-		}
+	for _, k := range BlendKernels() {
+		b.Run("kernel="+k, func(b *testing.B) {
+			defer SetBlendKernelForTest(k)()
+			b.SetBytes(int64(4 * frame.Dx() * frame.Dy()))
+			for b.Loop() {
+				s.Reset(canvas, frame)
+				s.Blend(disposed)
+				for y := 0; y < frame.Dy(); y += 16 {
+					copy(s.Buffer(y, 16), rows)
+					s.Commit(y, 16)
+				}
+			}
+		})
 	}
 }
