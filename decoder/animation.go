@@ -110,10 +110,9 @@ type AnimationDecoder struct {
 	render pipeline.Params
 	// out is the last image of render, whose memory the next one reuses.
 	out *image.NRGBA
-	// lossless is the working memory of the lossless frames and of the
-	// lossless alpha planes of lossy ones, kept from one frame to the
-	// next (vp8l.State).
-	lossless vp8l.State
+	// codecs is the working memory of the codecs, kept from one frame to
+	// the next.
+	codecs codecState
 
 	// err, once set, is returned by every Next: io.EOF after the last
 	// frame, the error of a frame that failed, or ErrReleased.
@@ -333,9 +332,11 @@ func (a *AnimationDecoder) initAnimation(sd *Decoder) error {
 // that a plans to allocate exceeds pipeline.AddressSpaceCap (on 32-bit
 // targets and wasm): the canvas (crop), the image of a.render (w x h)
 // with the scratch rows that feed it and the rescaler, and the working
-// memory of the frame that needs the most (frameMemory). Each buffer
-// alone passed the allocation cap already; together they could exhaust
-// the address space during Next, which Go reports as a fatal error.
+// memory of the codecs, which a keeps from frame to frame (codecState):
+// that of the lossless decoder for the frame that needs the most, and
+// the largest alpha plane (frameMemory). Each buffer alone passed the
+// allocation cap already; together they could exhaust the address space
+// during Next, which Go reports as a fatal error.
 func (a *AnimationDecoder) checkMemory(dm *container.Demuxed, crop image.Rectangle, w, h int) error {
 	limit := pipeline.AddressSpaceCap()
 	if limit == 0 {
@@ -348,47 +349,47 @@ func (a *AnimationDecoder) checkMemory(dm *container.Demuxed, crop image.Rectang
 			sum += 4 * uint64(resample.BufferSize(w, 4))
 		}
 	}
-	var work uint64
+	var lossless, plane uint64
 	for i := range dm.Frames {
-		work = max(work, frameMemory(&dm.Frames[i], a.cfg.AlphaDitheringStrength > 0))
+		l, p := frameMemory(&dm.Frames[i], a.cfg.AlphaDitheringStrength > 0)
+		lossless, plane = max(lossless, l), max(plane, p)
 	}
-	if sum+work > limit {
+	if sum+lossless+plane > limit {
 		return status.New(utils.Vp8StatusOutOfMemory, "canvas, output and working memory too large together")
 	}
 	return nil
 }
 
-// frameMemory returns an upper bound of the working memory of the decode
+// frameMemory returns upper bounds of the working memory of the decode
 // of f that does not grow with the width alone: that of the lossless
 // decoder for a VP8L frame or a lossless alpha plane
 // (vp8l.MaxWorkingMemory), and the whole alpha plane that alpha
 // dithering of a quantized plane keeps (dither: AlphaDitheringStrength is
-// set). The rows of the lossy decoder and the scratch rows of the canvas,
-// a few megabytes at most, are not counted.
-func frameMemory(f *container.Frame, dither bool) uint64 {
+// set). The rows of the lossy decoder, the ring of alpha rows and the
+// scratch rows of the canvas, a few megabytes at most, are not counted.
+func frameMemory(f *container.Frame, dither bool) (lossless, plane uint64) {
 	frag := f.Fragment
 	if len(frag) < 9 {
-		return 0
+		return 0, 0
 	}
 	w, h := int(f.Width), int(f.Height)
 	switch string(frag[:4]) {
 	case "VP8L":
-		return vp8l.MaxWorkingMemory(w, h)
+		return vp8l.MaxWorkingMemory(w, h), 0
 	case "ALPH":
 		hdr, err := alpha.ParseHeader(frag[8])
 		if err != nil {
-			return 0 // the frame fails before its alpha is decoded
+			return 0, 0 // the frame fails before its alpha is decoded
 		}
-		var n uint64
 		if hdr.Compression == alpha.CompressionLossless {
-			n = vp8l.MaxWorkingMemory(w, h)
+			lossless = vp8l.MaxWorkingMemory(w, h)
 		}
 		if dither && hdr.PreProcessing == alpha.PreprocessingLevels {
-			n += uint64(w) * uint64(h)
+			plane = uint64(w) * uint64(h)
 		}
-		return n
+		return lossless, plane
 	}
-	return 0
+	return 0, 0
 }
 
 // animLimit returns the field of Limits that sets the bound l of the
@@ -498,7 +499,7 @@ func (a *AnimationDecoder) nextFrame(ctx context.Context) (*image.NRGBA, FrameIn
 		Duration: time.Duration(f.Duration) * time.Millisecond,
 		Rect:     image.Rect(int(f.X), int(f.Y), int(f.X)+int(f.Width), int(f.Y)+int(f.Height)),
 	}
-	canvas, _, err := c.next(a.cfg, call{ctx: ctx, lossless: &a.lossless})
+	canvas, _, err := c.next(a.cfg, call{ctx: ctx, codecs: &a.codecs})
 	if err != nil {
 		if c.err == nil {
 			// Cancelled before any work on the frame: a is unchanged.
@@ -567,7 +568,7 @@ func (a *AnimationDecoder) fail(err error) {
 	}
 	a.still = nil
 	a.out = nil
-	a.lossless.Release()
+	a.codecs.release()
 }
 
 // Release drops the canvas, the scaler buffers and the references to the

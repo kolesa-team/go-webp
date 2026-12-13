@@ -47,27 +47,27 @@ import (
 // pictures, as libwebp does.
 //
 // cl.ctx, if it can be cancelled, is checked after each batch of rows
-// committed to sink. A lossless picture, or the lossless alpha plane of a
-// lossy one, is decoded in the working memory cl.lossless when it is not
-// nil.
+// committed to sink. The codecs work in the memory cl.codecs when it is
+// not nil.
 func decodeFrame(parsed *container.Image, sink pipeline.Sink, c *Config, cl call) error {
 	if parsed.VP8L != nil {
-		return vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads, State: cl.lossless})
+		return vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads, State: cl.codecs.losslessState()})
 	}
 	opts := vp8.Options{
 		BypassFiltering:   c.BypassFiltering,
 		NoFancyUpsampling: c.NoFancyUpsampling,
 		DitheringStrength: c.DitheringStrength,
 		UseThreads:        c.UseThreads,
+		State:             cl.codecs.lossyState(),
 	}
 	// The alpha plane is decoded incrementally, as the VP8 decoder emits
 	// rows (like libwebp's VP8DecompressAlphaRows), so that a truncated or
 	// broken VP8 stream never pays for a full-frame alpha decode.
 	if parsed.ALPH != nil {
 		w, h := parsed.Width, parsed.Height
-		la := newLazyAlpha(parsed.ALPH, w, h, image.Rect(0, 0, w, h), c, cl.lossless)
+		la := newLazyAlpha(parsed.ALPH, w, h, image.Rect(0, 0, w, h), c, cl.codecs)
 		defer la.release()
-		opts.Alpha = la.get
+		opts.Alpha = la.getter()
 	}
 	return vp8.Decode(parsed.VP8, nil, &opts, cl.wrap(sink))
 }

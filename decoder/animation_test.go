@@ -32,6 +32,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -40,6 +41,7 @@ import (
 	"time"
 
 	"github.com/kolesa-team/go-webp/v2/encoder"
+	"github.com/kolesa-team/go-webp/v2/internal/alpha"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
@@ -646,8 +648,9 @@ func TestAnimationAllocationCap(t *testing.T) {
 // before any pixel, instead of a fatal out of memory in Next; the same
 // canvas alone, or with a crop or a smaller Scale, is accepted. The sum
 // is exact: the canvas, the image of Scale or Flip with its scratch rows
-// and rescaler, and the working memory of the frame that needs the most
-// (frameMemory).
+// and rescaler, and the working memory that the decoder keeps from frame
+// to frame (frameMemory): that of the lossless decoder for the frame that
+// needs the most, and the largest alpha plane, of another frame here.
 func TestAnimationAddressSpace(t *testing.T) {
 	const capBytes = 1<<31 - 1<<16
 	native := pipeline.AddressSpaceCap()
@@ -703,7 +706,9 @@ func TestAnimationAddressSpace(t *testing.T) {
 
 	// The exact sum, on a small animation of lossless frames and lossy
 	// frames with lossless alpha, quantized, to dither: one byte under it
-	// is refused, the sum is accepted and decodes.
+	// is refused, the sum is accepted and decodes. The last frame needs
+	// the most memory of the lossless decoder, the second keeps the
+	// alpha plane.
 	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
 	for i := range img.Pix {
 		img.Pix[i] = byte(i * 7 / 5)
@@ -716,7 +721,8 @@ func TestAnimationAddressSpace(t *testing.T) {
 	small := animFile(64, 48,
 		animFrame{0, 0, 20, 30, riffChunk("VP8L", vp8lTransformed(20, 30))},
 		animFrame{10, 10, 40, 30, alphaChunks},
-		animFrame{0, 0, 64, 48, posterFrameChunks(t, image.NewNRGBA(image.Rect(0, 0, 64, 48)), false)})
+		animFrame{0, 0, 64, 48, posterFrameChunks(t, image.NewNRGBA(image.Rect(0, 0, 64, 48)), false)},
+		animFrame{0, 0, 64, 48, riffChunk("VP8L", vp8lTransformed(64, 48))})
 	dm, err := container.Demux(small, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -734,8 +740,15 @@ func TestAnimationAddressSpace(t *testing.T) {
 		{"alpha dithering", Options{AlphaDitheringStrength: 50}, 64 * 48, 0, 0, 0},
 	} {
 		dither := c.o.AlphaDitheringStrength > 0
-		work := max(frameMemory(&dm.Frames[0], dither), frameMemory(&dm.Frames[1], dither), frameMemory(&dm.Frames[2], dither))
-		want := 4*uint64(c.canvas+c.out+posterBatch*c.cropW) + work
+		var lossless, plane uint64
+		for i := range dm.Frames {
+			l, p := frameMemory(&dm.Frames[i], dither)
+			lossless, plane = max(lossless, l), max(plane, p)
+		}
+		if dither && (plane != 40*30 || lossless != vp8l.MaxWorkingMemory(64, 48)) {
+			t.Fatalf("%s: %d bytes of plane, %d of lossless memory", c.name, plane, lossless)
+		}
+		want := 4*uint64(c.canvas+c.out+posterBatch*c.cropW) + lossless + plane
 		if c.scaleW > 0 {
 			want += 4 * uint64(resample.BufferSize(c.scaleW, 4))
 		}
@@ -748,7 +761,7 @@ func TestAnimationAddressSpace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s, %d bytes: %v", c.name, want, err)
 		}
-		if imgs, _, err := animFrames(a); err != io.EOF || len(imgs) != 3 {
+		if imgs, _, err := animFrames(a); err != io.EOF || len(imgs) != 4 {
 			t.Fatalf("%s: %d frames, %v", c.name, len(imgs), err)
 		}
 	}
@@ -756,10 +769,10 @@ func TestAnimationAddressSpace(t *testing.T) {
 
 // TestFrameMemory checks the working memory counted for each kind of
 // frame: that of the lossless decoder for a VP8L frame and for a
-// lossless alpha plane, the plane itself for alpha dithering of a
-// quantized plane, and nothing for a lossy frame without alpha, a raw
-// alpha plane without dithering, an ALPH header that fails the frame,
-// or a fragment too short to hold a chunk.
+// lossless alpha plane, the plane for alpha dithering of a quantized
+// plane, and nothing for a lossy frame without alpha, a raw alpha plane
+// without dithering, an ALPH header that fails the frame, or a fragment
+// too short to hold a chunk.
 func TestFrameMemory(t *testing.T) {
 	const w, h = 300, 200
 	bound := vp8l.MaxWorkingMemory(w, h)
@@ -767,25 +780,25 @@ func TestFrameMemory(t *testing.T) {
 		return &container.Frame{Fragment: append([]byte(tag+"\x09\x00\x00\x00"), b, 0, 0, 0), Width: w, Height: h}
 	}
 	for _, c := range []struct {
-		name   string
-		f      *container.Frame
-		dither bool
-		want   uint64
+		name            string
+		f               *container.Frame
+		dither          bool
+		lossless, plane uint64
 	}{
-		{"VP8L", frame("VP8L", 0x2f), false, bound},
-		{"VP8L, dithering", frame("VP8L", 0x2f), true, bound},
-		{"VP8", frame("VP8 ", 0), true, 0},
-		{"ALPH lossless", frame("ALPH", 0x01), false, bound},
-		{"ALPH lossless, filter", frame("ALPH", 0x05), true, bound},
-		{"ALPH lossless, levels", frame("ALPH", 0x11), false, bound},
-		{"ALPH lossless, levels, dithering", frame("ALPH", 0x11), true, bound + w*h},
-		{"ALPH raw", frame("ALPH", 0x00), true, 0},
-		{"ALPH raw, levels, dithering", frame("ALPH", 0x10), true, w * h},
-		{"ALPH invalid", frame("ALPH", 0x41), true, 0},
-		{"short", &container.Frame{Fragment: []byte("ALPH\x01\x00\x00\x00"), Width: w, Height: h}, true, 0},
+		{"VP8L", frame("VP8L", 0x2f), false, bound, 0},
+		{"VP8L, dithering", frame("VP8L", 0x2f), true, bound, 0},
+		{"VP8", frame("VP8 ", 0), true, 0, 0},
+		{"ALPH lossless", frame("ALPH", 0x01), false, bound, 0},
+		{"ALPH lossless, filter", frame("ALPH", 0x05), true, bound, 0},
+		{"ALPH lossless, levels", frame("ALPH", 0x11), false, bound, 0},
+		{"ALPH lossless, levels, dithering", frame("ALPH", 0x11), true, bound, w * h},
+		{"ALPH raw", frame("ALPH", 0x00), true, 0, 0},
+		{"ALPH raw, levels, dithering", frame("ALPH", 0x10), true, 0, w * h},
+		{"ALPH invalid", frame("ALPH", 0x41), true, 0, 0},
+		{"short", &container.Frame{Fragment: []byte("ALPH\x01\x00\x00\x00"), Width: w, Height: h}, true, 0, 0},
 	} {
-		if got := frameMemory(c.f, c.dither); got != c.want {
-			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		if l, p := frameMemory(c.f, c.dither); l != c.lossless || p != c.plane {
+			t.Errorf("%s: %d and %d, want %d and %d", c.name, l, p, c.lossless, c.plane)
 		}
 	}
 }
@@ -1111,7 +1124,7 @@ func TestAnimationRelease(t *testing.T) {
 				if a.Info() != info || !sameMetadata(a.Metadata(), meta) {
 					t.Fatalf("%s: Info or Metadata changed by Release", msg)
 				}
-				if a.comp != nil || a.still != nil || a.out != nil || a.lossless != (vp8l.State{}) {
+				if a.comp != nil || a.still != nil || a.out != nil || !reflect.ValueOf(&a.codecs).Elem().IsZero() {
 					t.Fatalf("%s: Release kept the canvas, the input or the working memory", msg)
 				}
 			}
@@ -1538,7 +1551,7 @@ func TestAnimationLosslessState(t *testing.T) {
 				if k == a.Info().FrameCount-1 {
 					break
 				}
-				d := vp8l.StateDecoderForTest(&a.lossless)
+				d := vp8l.StateDecoderForTest(&a.codecs.lossless)
 				if d == nil {
 					t.Fatalf("%s, threads %v: no lossless working memory after frame %d", c.name, threads, k)
 				}
@@ -1548,7 +1561,7 @@ func TestAnimationLosslessState(t *testing.T) {
 					t.Fatalf("%s, threads %v: new lossless working memory for frame %d", c.name, threads, k)
 				}
 			}
-			if a.lossless != (vp8l.State{}) {
+			if a.codecs.lossless != (vp8l.State{}) {
 				t.Errorf("%s, threads %v: the lossless working memory is kept after the last frame", c.name, threads)
 			}
 		}
@@ -1556,14 +1569,27 @@ func TestAnimationLosslessState(t *testing.T) {
 }
 
 // TestAnimationReuse checks that an AnimationDecoder reuses its memory
-// from frame to frame, on every target and under -short: after the first
-// frame, the frames of a lossless animation with transforms allocate
-// almost nothing (the working memory of the lossless decoder is kept, the
-// canvas and the image of Scale or Flip are reused, and the pools keep
-// the rest while the collector is off), and with Scale or Flip every
-// image is the same memory. A decoder that allocated the image or the
-// lossless working memory for each frame would allocate at least one
-// image (4 to 1024 KiB here) or 300 KiB per frame.
+// from frame to frame, on every target and under -short. After the first
+// frame of each kind, the frames allocate almost nothing: lossless frames
+// with transforms, lossy frames, lossy frames whose alpha plane is coded
+// losslessly, raw and filtered, or quantized and dithered, and an
+// animation that mixes them, with and without UseThreads (the working
+// memory of the codecs is kept, the canvas and the image of Scale or Flip
+// are reused, and the pools keep the rest while the collector is off);
+// with Scale or Flip every image is the same memory. A decoder that
+// allocated the image or the lossless working memory for each frame
+// would allocate at least one image (4 to 1024 KiB here) or 300 KiB per
+// frame, and one that made a new alpha decoder for each frame 3
+// allocations per frame.
+//
+// The frames are then decoded again with two collections before each,
+// which empty the pools: the working memory of the codecs, kept by the
+// decoder, still costs nothing (the collections themselves allocate the
+// sentinel of package bufpool, which is not counted). Taken from the
+// pools, as Decode takes it, it costs 15 allocations and 18 KiB per
+// lossy frame, 22 and 83 KiB with a lossless alpha plane. The last frame
+// is not counted: its Next gives the memory back to the pools, whose
+// bookkeeping allocates a few bytes once the collector has emptied them.
 //
 // sync.Pool keeps a buffer per P: with several, a frame whose goroutine
 // has moved to another P misses the rows that the previous frame gave
@@ -1572,52 +1598,116 @@ func TestAnimationLosslessState(t *testing.T) {
 // goroutine for frames this small on any number of Ps). Under the race
 // detector, which makes sync.Pool drop a quarter of what it is given, the
 // pooled rows and rescalers come back as new memory now and then: the
-// bound is 128 KiB there.
+// bound is 128 KiB there, and allocations are not counted.
 func TestAnimationReuse(t *testing.T) {
 	const side, frames = 256, 8
-	data := animTransformed(side, frames)
+	lossless := animTransformed(side, frames)
+	pic := func(k int) *image.NRGBA { return lossyAlphaPicture(side, side, k) }
+	opaque := pic(0)
+	for i := 3; i < len(opaque.Pix); i += 4 {
+		opaque.Pix[i] = 255
+	}
+	// whole returns an animation of frames that cover the canvas, the
+	// chunks of each in turn.
+	whole := func(chunks ...[]byte) []byte {
+		fs := make([][]byte, frames)
+		for k := range fs {
+			fs[k] = chunks[k%len(chunks)]
+		}
+		return animWholeFrames(side, true, fs...)
+	}
+	lossy := posterFrameChunks(t, opaque, false)
+	alphaLossless := lossyAlphaChunks(t, pic(1), 1, 1, false)
+	alphaRaw := rawAlphaChunks(t, pic(2), alpha.FilterGradient)
+	alphaLevels := lossyAlphaChunks(t, pic(3), 1, 0, true)
+	mixed := whole(riffChunk("VP8L", vp8lTransformed(side, side)), lossy, alphaLossless, alphaRaw, alphaLevels, alphaLossless, lossy, alphaLevels)
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	// The allocations of the two collections before a frame.
+	var g0, g1 runtime.MemStats
+	runtime.ReadMemStats(&g0)
+	for range frames {
+		runtime.GC()
+		runtime.GC()
+	}
+	runtime.ReadMemStats(&g1)
+	gcAllocs := float64(g1.Mallocs-g0.Mallocs) / frames
 	for _, c := range []struct {
 		name string
+		data []byte
 		o    Options
+		warm int  // frames before the measured ones: one of each kind
+		emit bool // a Scale or Flip makes the image of each frame from the canvas
 	}{
-		{"no option", Options{}},
-		{"Flip", Options{Flip: true}},
-		{"Scale up", Options{Scale: image.Rect(0, 0, 512, 512)}},
-		{"Scale down", Options{Scale: image.Rect(0, 0, 32, 32)}},
-		{"Crop, Scale, Flip", Options{Crop: cropOpt(10, 20, 200, 100), Scale: image.Rect(0, 0, 50, 30), Flip: true}},
-		{"threads, Flip", Options{UseThreads: true, Flip: true}},
+		{"no option", lossless, Options{}, 1, false},
+		{"Flip", lossless, Options{Flip: true}, 1, true},
+		{"Scale up", lossless, Options{Scale: image.Rect(0, 0, 512, 512)}, 1, true},
+		{"Scale down", lossless, Options{Scale: image.Rect(0, 0, 32, 32)}, 1, true},
+		{"Crop, Scale, Flip", lossless, Options{Crop: cropOpt(10, 20, 200, 100), Scale: image.Rect(0, 0, 50, 30), Flip: true}, 1, true},
+		{"threads, Flip", lossless, Options{UseThreads: true, Flip: true}, 1, true},
+		{"lossy", whole(lossy), Options{}, 1, false},
+		{"lossy, threads, dithering", whole(lossy), Options{UseThreads: true, DitheringStrength: 50}, 1, false},
+		{"lossy+alpha", whole(alphaLossless), Options{}, 1, false},
+		{"lossy+alpha, threads", whole(alphaLossless), Options{UseThreads: true}, 1, false},
+		{"lossy+alpha raw, filtered", whole(alphaRaw), Options{}, 1, false},
+		{"lossy+alpha levels, alpha dithering", whole(alphaLevels), Options{AlphaDitheringStrength: 60, DitheringStrength: 50}, 1, false},
+		{"mixed", mixed, Options{}, 5, false},
+		{"mixed, threads, alpha dithering", mixed, Options{UseThreads: true, AlphaDitheringStrength: 100}, 5, false},
 	} {
-		a, err := NewAnimationDecoder(bytes.NewReader(data), &c.o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		img, _, err := a.Next()
-		if err != nil {
-			t.Fatal(err)
-		}
-		pix := &img.Pix[0]
-		var m0, m1 runtime.MemStats
-		runtime.ReadMemStats(&m0)
-		for k := 1; k < frames; k++ {
-			img, _, err := a.Next()
+		for _, collect := range []bool{false, true} {
+			a, err := NewAnimationDecoder(bytes.NewReader(c.data), &c.o)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if &img.Pix[0] != pix {
-				t.Fatalf("%s: frame %d in new memory", c.name, k)
+			var pix *uint8
+			for k := range c.warm {
+				img, _, err := a.Next()
+				if err != nil {
+					t.Fatalf("%s: frame %d: %v", c.name, k, err)
+				}
+				pix = &img.Pix[0]
 			}
-		}
-		runtime.ReadMemStats(&m1)
-		perFrame := (m1.TotalAlloc - m0.TotalAlloc) / (frames - 1)
-		t.Logf("%s: %d bytes per frame", c.name, perFrame)
-		limit := uint64(4 << 10)
-		if raceEnabled {
-			limit = 128 << 10
-		}
-		if perFrame > limit {
-			t.Errorf("%s: %d bytes per frame after the first, over %d", c.name, perFrame, limit)
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
+			for k := c.warm; k < frames; k++ {
+				if k == frames-1 {
+					runtime.ReadMemStats(&m1)
+				}
+				if collect {
+					runtime.GC()
+					runtime.GC() // what a pool keeps survives one collection
+				}
+				img, _, err := a.Next()
+				if err != nil {
+					t.Fatalf("%s: frame %d: %v", c.name, k, err)
+				}
+				if &img.Pix[0] != pix {
+					t.Fatalf("%s: frame %d in new memory", c.name, k)
+				}
+			}
+			n := uint64(frames - 1 - c.warm)
+			perFrame, allocs := (m1.TotalAlloc-m0.TotalAlloc)/n, float64(m1.Mallocs-m0.Mallocs)/float64(n)
+			mode := "collector off"
+			if collect {
+				mode = "collections"
+				allocs -= gcAllocs
+			}
+			t.Logf("%s, %s: %d bytes, %.1f allocations per frame", c.name, mode, perFrame, allocs)
+			limit := uint64(4 << 10)
+			if raceEnabled {
+				limit = 128 << 10
+			}
+			if collect && c.emit {
+				// The scratch rows that feed the image, the rescaler:
+				// pooled, not part of the codecs.
+				continue
+			}
+			if perFrame > limit {
+				t.Errorf("%s, %s: %d bytes per frame after the first, over %d", c.name, mode, perFrame, limit)
+			}
+			if !raceEnabled && !c.emit && allocs >= 1 {
+				t.Errorf("%s, %s: %.1f allocations per frame after the first", c.name, mode, allocs)
+			}
 		}
 	}
 }

@@ -39,7 +39,6 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
-	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -390,11 +389,10 @@ type call struct {
 	// ctx cancels the decode (DecodeContext); nil if it cannot be
 	// cancelled.
 	ctx context.Context
-	// lossless, if not nil, is the working memory of the lossless
-	// decoder (of VP8L frames and of lossless alpha planes), which an
+	// codecs, if not nil, is the working memory of the codecs, which an
 	// AnimationDecoder keeps from frame to frame; nil to take it from
-	// the pool of package vp8l.
-	lossless *vp8l.State
+	// the pools.
+	codecs *codecState
 }
 
 func (d *Decoder) decode(c call) (*image.NRGBA, error) {

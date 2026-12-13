@@ -322,36 +322,54 @@ func chunkData(t testing.TB, file []byte, tag string) []byte {
 
 // TestAlphaHelperPanic checks that a panic on the helper is re-raised on
 // the decoding goroutine, after the helper has exited, without leaking the
-// helper slot or goroutines.
+// helper slot or goroutines, from Decode and from an AnimationDecoder,
+// which then drops the memory it kept for the next frames.
 func TestAlphaHelperPanic(t *testing.T) {
 	data := readFile(t, "webp-logo-lossy.webp")
+	f := newDec(t, data, nil).GetFeatures()
+	frame := stillImageChunks(data)
+	anim := animFile(f.Width, f.Height, animFrame{0, 0, f.Width, f.Height, frame}, animFrame{0, 0, f.Width, f.Height, frame})
 	defer func(old int) { workers.SetLimitForTest(old) }(workers.SetLimitForTest(8))
 	g := runtime.NumGoroutine()
-	for _, after := range []int{0, 2} {
-		n := 0
-		testHookHelperStep = func() {
-			if n++; n > after {
-				panic("boom")
+	for _, animated := range []bool{false, true} {
+		for _, after := range []int{0, 2} {
+			n := 0
+			testHookHelperStep = func() {
+				if n++; n > after {
+					panic("boom")
+				}
 			}
-		}
-		var pe *workers.PanicError
-		func() {
-			defer func() {
-				r := recover()
-				var ok bool
-				pe, ok = r.(*workers.PanicError)
-				if !ok {
-					t.Fatalf("after %d steps: recovered %v, want a *workers.PanicError", after, r)
+			var pe *workers.PanicError
+			var a *AnimationDecoder
+			func() {
+				defer func() {
+					r := recover()
+					var ok bool
+					pe, ok = r.(*workers.PanicError)
+					if !ok {
+						t.Fatalf("animated %v, after %d steps: recovered %v, want a *workers.PanicError", animated, after, r)
+					}
+				}()
+				if animated {
+					var err error
+					if a, err = NewAnimationDecoder(bytes.NewReader(anim), &Options{UseThreads: true}); err != nil {
+						t.Fatal(err)
+					}
+					_, _, _ = a.Next()
+				} else {
+					_, _ = newDec(t, data, &Options{UseThreads: true}).Decode()
 				}
 			}()
-			_, _ = newDec(t, data, &Options{UseThreads: true}).Decode()
-		}()
-		testHookHelperStep = nil
-		if pe == nil {
-			t.Fatalf("after %d steps: recovered a nil *workers.PanicError", after)
-		}
-		if pe.Value != "boom" {
-			t.Errorf("after %d steps: PanicError.Value = %#v, want %q", after, pe.Value, "boom")
+			testHookHelperStep = nil
+			if pe == nil {
+				t.Fatalf("animated %v, after %d steps: recovered a nil *workers.PanicError", animated, after)
+			}
+			if pe.Value != "boom" {
+				t.Errorf("animated %v, after %d steps: PanicError.Value = %#v, want %q", animated, after, pe.Value, "boom")
+			}
+			if a != nil && !reflect.ValueOf(&a.codecs).Elem().IsZero() {
+				t.Errorf("after %d steps: the AnimationDecoder keeps its codec memory after the panic", after)
+			}
 		}
 	}
 	waitGoroutines(t, g)

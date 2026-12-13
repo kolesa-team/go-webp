@@ -64,9 +64,12 @@ type lazyAlpha struct {
 	hdr     alpha.Header
 	data    []byte             // payload after the header byte
 	dec     *vp8l.AlphaDecoder // nil for uncompressed alpha
-	state   *vp8l.State        // working memory of dec, or nil for the vp8l pool
-	pp      *[]byte            // pooled buffer, if any
-	spare   *[]byte            // pooled buffer taken by prefetch, not yet used
+	// st, if not nil, is the memory kept from frame to frame that a lives
+	// in (a is st.alpha.la): its buffers, dec and its working memory, the
+	// helper state. With nil they come from the pools.
+	st    *codecState
+	pp    *[]byte // pooled buffer, if any
+	spare *[]byte // pooled buffer taken by prefetch, not yet used
 
 	// buf holds the decoded rows: with ring > 0 frame row y is row
 	// (y+off)%ring of buf, followed by alphaTailRows tail rows; otherwise
@@ -118,12 +121,18 @@ func (a *lazyAlpha) wholePlane() bool {
 }
 
 // newLazyAlpha returns the alpha decoder of a w x h frame whose output
-// region is crop. It must be released (on the calling goroutine). A
-// lossless plane is decoded in the working memory s, which the caller
-// keeps from frame to frame (AnimationDecoder), or with nil in memory of
-// the vp8l pool.
-func newLazyAlpha(alph []byte, w, h int, crop image.Rectangle, c *Config, s *vp8l.State) *lazyAlpha {
-	a := &lazyAlpha{alph: alph, w: w, h: h, crop: crop, dithering: c.AlphaDitheringStrength, threads: c.UseThreads, state: s}
+// region is crop. It must be released (on the calling goroutine). It
+// works in the memory st, which the caller keeps from frame to frame
+// (AnimationDecoder), and is st.alpha.la; with nil st it is a new
+// decoder that works in memory of the pools.
+func newLazyAlpha(alph []byte, w, h int, crop image.Rectangle, c *Config, st *codecState) *lazyAlpha {
+	var a *lazyAlpha
+	if st != nil {
+		a = &st.alpha.la
+	} else {
+		a = new(lazyAlpha)
+	}
+	*a = lazyAlpha{alph: alph, w: w, h: h, crop: crop, dithering: c.AlphaDitheringStrength, threads: c.UseThreads, st: st}
 	// With UseThreads the buffer is first needed on the worker goroutine,
 	// while release runs on this one: a sync.Pool Get on another P misses
 	// the buffer put back by the previous decode. Take a pooled buffer
@@ -140,6 +149,19 @@ func newLazyAlpha(alph []byte, w, h int, crop image.Rectangle, c *Config, s *vp8
 		a.helperOK = true
 	}
 	return a
+}
+
+// getter returns a.get as a function value (vp8.Options.Alpha), made
+// once for the lazyAlpha of a codecState.
+func (a *lazyAlpha) getter() func(rowStart, rowEnd int) ([]byte, int, error) {
+	st := a.st
+	if st == nil {
+		return a.get
+	}
+	if st.alpha.get == nil {
+		st.alpha.get = st.alpha.la.get
+	}
+	return st.alpha.get
 }
 
 // get returns the alpha samples of frame rows [rowStart, rowEnd), decoding
@@ -206,7 +228,14 @@ func (a *lazyAlpha) init() error {
 		}
 		return nil
 	}
-	a.dec, err = vp8l.NewAlphaDecoderState(a.data, a.w, a.h, a.state)
+	if st := a.st; st != nil {
+		if err := st.alpha.dec.Init(a.data, a.w, a.h, &st.lossless); err != nil {
+			return err
+		}
+		a.dec = &st.alpha.dec
+		return nil
+	}
+	a.dec, err = vp8l.NewAlphaDecoderState(a.data, a.w, a.h, nil)
 	return err
 }
 
@@ -225,14 +254,7 @@ func (a *lazyAlpha) alloc(helper bool) {
 		a.grow(1)
 		return
 	}
-	n := (r + alphaTailRows) * w
-	if a.spare != nil && cap(*a.spare) >= n {
-		a.pp, a.spare = a.spare, nil
-		*a.pp = (*a.pp)[:n]
-	} else {
-		a.pp = getPlane(n)
-	}
-	a.buf = *a.pp
+	a.buf = a.take((r + alphaTailRows) * w)
 	a.ring = r
 	// The last row of the plane is the last row of the ring, so that the
 	// request that reaches it is decoded in one call (see lazyAlpha).
@@ -345,7 +367,13 @@ func (a *lazyAlpha) decodeRows(rowEnd int) error {
 	if rowEnd == a.h && a.wholePlane() {
 		crop := a.crop
 		win := a.buf[crop.Min.Y*w+crop.Min.X:]
-		if err := alpha.Dequantize(win, crop.Dx(), crop.Dy(), w, min(a.dithering, 100)); err != nil {
+		var err error
+		if a.st != nil {
+			err = a.st.alpha.dq.Dequantize(win, crop.Dx(), crop.Dy(), w, min(a.dithering, 100))
+		} else {
+			err = alpha.Dequantize(win, crop.Dx(), crop.Dy(), w, min(a.dithering, 100))
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -367,29 +395,59 @@ func (a *lazyAlpha) grow(rowEnd int) {
 	if len(a.buf) >= rowEnd*w {
 		return
 	}
-	if w*h <= maxPooledPlane {
-		if a.spare != nil && cap(*a.spare) >= w*h {
-			a.pp, a.spare = a.spare, nil
-			*a.pp = (*a.pp)[:w*h]
-		} else {
-			a.pp = getPlane(w * h)
-		}
-		a.buf = *a.pp
+	st := a.st
+	if w*h <= maxPooledPlane || st != nil && cap(st.alpha.buf) >= w*h {
+		a.buf = a.take(w * h)
 		return
 	}
 	rows := max(rowEnd, 4*len(a.buf)/w, minAlphaBand/w)
 	if 2*rows >= h {
 		rows = h
 	}
+	if st != nil && cap(st.alpha.buf) >= rows*w {
+		// The plane so far is the start of the kept buffer.
+		a.buf = st.alpha.buf[:rows*w]
+		return
+	}
 	np := make([]byte, rows*w)
 	copy(np, a.buf[:a.rows*w])
 	a.buf = np
+	if st != nil {
+		st.alpha.buf, st.alpha.pp = np, nil
+	}
+}
+
+// take returns a buffer of n bytes for the rows: the buffer kept in a.st,
+// which holds the rows decoded so far at its start (the first one taken
+// from planePool, a larger one made), or a buffer of planePool, in a.pp.
+func (a *lazyAlpha) take(n int) []byte {
+	if st := a.st; st != nil {
+		if cap(st.alpha.buf) < n {
+			if st.alpha.buf == nil && n <= maxPooledPlane {
+				st.alpha.pp = getPlane(n)
+				st.alpha.buf = *st.alpha.pp
+			} else {
+				st.alpha.buf, st.alpha.pp = make([]byte, n), nil
+			}
+		}
+		return st.alpha.buf[:n]
+	}
+	if a.spare != nil && cap(*a.spare) >= n {
+		a.pp, a.spare = a.spare, nil
+		*a.pp = (*a.pp)[:n]
+	} else {
+		a.pp = getPlane(n)
+	}
+	return *a.pp
 }
 
 // prefetch takes a buffer from planePool that is big enough for the
 // expected layout (the ring, or the plane), if the pool has one; it
-// allocates nothing.
+// allocates nothing. A lazyAlpha of a codecState has its own buffer.
 func (a *lazyAlpha) prefetch() {
+	if a.st != nil {
+		return
+	}
 	n := a.w * a.h
 	if len(a.alph) > 1 {
 		if hdr, err := alpha.ParseHeader(a.alph[0]); err == nil {
@@ -431,6 +489,13 @@ func (a *lazyAlpha) release() {
 		a.pp = nil
 	}
 	a.buf = nil
+	if st := a.st; st != nil {
+		// Nothing of the frame (its input, the helper that has exited)
+		// stays in the memory kept for the next ones.
+		st.alpha.hp.task, st.alpha.hp.pub = nil, nil
+		st.alpha.dec = vp8l.AlphaDecoder{}
+		*a = lazyAlpha{}
+	}
 }
 
 // maxPooledPlane bounds the alpha planes kept in planePool, so that one huge

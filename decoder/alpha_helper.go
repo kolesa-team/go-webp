@@ -153,12 +153,30 @@ func (a *lazyAlpha) startHelper() bool {
 	// No request goes past the bottom of the output region (crop), so the
 	// helper stops there instead of working ahead on rows nobody needs.
 	limit := min(a.h-1, a.crop.Max.Y)
-	hp := &alphaHelper{step: step, band: band, ahead: 2 * band, limit: limit,
-		procs: runtime.GOMAXPROCS(0),
-		// The VP8 decoder requests rows once per macroblock row.
-		reqs: make([]int, 0, a.h/16+4)}
+	// The VP8 decoder requests rows once per macroblock row.
+	nreqs := a.h/16 + 4
+	var hp *alphaHelper
+	var run func() error
+	if st := a.st; st != nil {
+		// The helper state kept in st, as a is.
+		hp = &st.alpha.hp
+		reqs := hp.reqs[:0]
+		if cap(reqs) < nreqs {
+			reqs = make([]int, 0, nreqs)
+		}
+		*hp = alphaHelper{step: step, band: band, ahead: 2 * band, limit: limit,
+			procs: runtime.GOMAXPROCS(0), reqs: reqs}
+		if st.alpha.run == nil {
+			st.alpha.run = func() error { return st.alpha.la.runHelper(&st.alpha.hp) }
+		}
+		run = st.alpha.run
+	} else {
+		hp = &alphaHelper{step: step, band: band, ahead: 2 * band, limit: limit,
+			procs: runtime.GOMAXPROCS(0), reqs: make([]int, 0, nreqs)}
+		run = func() error { return a.runHelper(hp) }
+	}
 	hp.cond.L = &hp.mu
-	if hp.task = workers.Spawn(func() error { return a.runHelper(hp) }); hp.task == nil {
+	if hp.task = workers.Spawn(run); hp.task == nil {
 		return false
 	}
 	a.hp = hp
@@ -300,7 +318,9 @@ func (a *lazyAlpha) replay(reqs []int, rowStart int) error {
 }
 
 // stopHelper makes the helper exit and waits for it. If it panicked, its
-// decoding state is dropped (not pooled) and the panic is re-raised here.
+// decoding state is dropped (not pooled, and with a codecState all the
+// memory kept for the next frames, a itself included) and the panic is
+// re-raised here.
 func (a *lazyAlpha) stopHelper() {
 	hp := a.hp
 	if hp == nil {
@@ -310,9 +330,13 @@ func (a *lazyAlpha) stopHelper() {
 	hp.stop = true
 	hp.cond.Broadcast()
 	hp.mu.Unlock()
-	if hp.task.Panicked() {
+	task := hp.task
+	if task.Panicked() {
 		a.dec, a.pp, a.spare, a.buf = nil, nil, nil, nil
+		if st := a.st; st != nil {
+			st.drop() // a and hp are in st
+		}
 	}
 	a.hp, a.async = nil, false
-	_ = hp.task.Wait() // re-raises a panic of the helper
+	_ = task.Wait() // re-raises a panic of the helper
 }
