@@ -35,6 +35,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1739,8 +1740,17 @@ func animBenchFile(t testing.TB, w, h, n int, lossless bool) []byte {
 // frames, of frames that blend (animBlendBench), and on all the fixtures
 // that libwebp decodes to the end, reporting the time and the
 // allocations per frame: the baseline of the keep rule of SIMD kernels
-// (5% of the whole operation).
+// (5% of the whole operation). ANIM_BENCH_BLEND names the kernel that
+// blends the frames (one of pipeline.BlendKernels; the default when
+// unset), so that runs with "go" and without compare a SIMD kernel with
+// the Go one under the same benchmark names.
 func BenchmarkAnimationDecoder(b *testing.B) {
+	if k := os.Getenv("ANIM_BENCH_BLEND"); k != "" {
+		if !slices.Contains(pipeline.BlendKernels(), k) {
+			b.Fatalf("ANIM_BENCH_BLEND=%s: not one of %v", k, pipeline.BlendKernels())
+		}
+		defer pipeline.SetBlendKernelForTest(k)()
+	}
 	var fixtures [][]byte
 	for _, e := range readAnimManifest(b) {
 		if e.ErrFrame == animNoError {
