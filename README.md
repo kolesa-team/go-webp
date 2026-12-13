@@ -1274,7 +1274,7 @@ the corpora that fuzzing those targets leaves in the cache:
 
 ```bash
 C=$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2
-REPLAY_CORPUS=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse \
+REPLAY_CORPUS=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes:$C/decoder/FuzzAnimDecode:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse \
   ANIM_RAW=/tmp/anim_raw go test -tags interop -run TestInteropReplayCorpus ./decoder
 ```
 

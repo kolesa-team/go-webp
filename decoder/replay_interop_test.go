@@ -55,12 +55,14 @@ const replayEnv = "REPLAY_CORPUS"
 // replayCorpora are the committed corpus directories of the fuzz targets
 // whose first argument is a WebP file; a corpus file there without a
 // []byte value is an error. The other fuzz targets of the module take
-// pixels, bitstreams without a RIFF header, or numbers only. A new fuzz
-// target that reads WebP files adds its directory here.
+// pixels, bitstreams without a RIFF header, the choices of a generator of
+// animations (FuzzAnimCompose), or numbers only. A new fuzz target that
+// reads WebP files adds its directory here.
 var replayCorpora = []string{
 	"testdata/fuzz/FuzzDecode",
 	"testdata/fuzz/FuzzNewDecoderStream",
 	"testdata/fuzz/FuzzNewDecoderBytes",
+	"testdata/fuzz/FuzzAnimDecode",
 	"../internal/container/testdata/fuzz/FuzzDemux",
 	"../internal/container/testdata/fuzz/FuzzParse",
 }
