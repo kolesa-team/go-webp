@@ -364,7 +364,7 @@ default:
 
 | Situation | How to tell | Code |
 |---|---|---|
-| input larger than `Options.Limits` allows (`MaxPixels`: the area of the picture, or of the canvas of an animation; also through `image.Decode`, which uses the default limits) | `errors.Is(err, webp.ErrLimitExceeded)` (the same error as `decoder.ErrLimitExceeded`); `errors.As` to a `*decoder.LimitError` gives the limit, the value and the bound (`cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (4294901760 > 268435456)`). Deterministic: answer 413 or 422 and do not retry. Check it first: its code is that of the allocation cap | `VP8_STATUS_OUT_OF_MEMORY` |
+| input larger than `Options.Limits` allows (`MaxPixels`: the area of the picture, or of the canvas of an animation; also through `image.Decode`, which uses the default limits, unless `golang.org/x/image/webp` is linked in and decodes instead: then no `*decoder.LimitError`, see [Decode](#decode)) | `errors.Is(err, webp.ErrLimitExceeded)` (the same error as `decoder.ErrLimitExceeded`); `errors.As` to a `*decoder.LimitError` gives the limit, the value and the bound (`cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (4294901760 > 268435456)`). Deterministic: answer 413 or 422 and do not retry. Check it first: its code is that of the allocation cap | `VP8_STATUS_OUT_OF_MEMORY` |
 | `ctx` cancelled or past its deadline | `errors.Is(err, context.Canceled)`, `errors.Is(err, context.DeadlineExceeded)` | `VP8_STATUS_USER_ABORT` once reading or decoding has started (`cannot decode picture: VP8_STATUS_USER_ABORT: context canceled`), also when the `Read` that saw it returned an error or `io.EOF`; none from `webp.DecodeContext` and `webp.DecodeIntoContext` when `ctx` is done before the call, and from `EncodeContext`: they return `ctx.Err()` itself. The cause given to `context.WithCancelCause` is not part of the error: see `context.Cause(ctx)` |
 | body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
@@ -397,7 +397,7 @@ image of the canvas size, which is the first image libwebp's
 |---|---|---|---|
 | `image.Decode` | `*image.NRGBA`; when `golang.org/x/image/webp` is linked in, its result | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in, since `image.Decode` then uses it (see [Decode](#decode)) |
 | `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
-| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel` | size of the canvas | the same, which is the size `Decode` returns without `Crop` and `Scale`; no limit applies: a canvas larger than `MaxPixels` is reported, and `Decode` refuses it with a `*decoder.LimitError` |
+| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel`; when `golang.org/x/image/webp` is linked in, `image.DecodeConfig` gives its result: the size, and `color.YCbCrModel`, `color.NYCbCrAModel` or `color.NRGBAModel` (see [Decode](#decode)) | size of the canvas | the same, which is the size `webp.Decode` returns without `Crop` and `Scale`; no limit applies to `webp.DecodeConfig`, nor to `image.DecodeConfig` unless `golang.org/x/image/webp` is linked in: a canvas larger than `MaxPixels` is reported, and `webp.Decode` refuses it with a `*decoder.LimitError` |
 | `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
 | `GetFeatures` of a `Decoder` | the same | the same | the same, and `Background` is the color of the ANIM chunk |
 | `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` | the same: a composited picture has no Y'CbCr form |
@@ -593,20 +593,21 @@ pixels has default limits (`decoder.Options.Limits`), which you change per
 call. For a service that decodes or encodes untrusted pictures:
 
 - Bound the size of every input: `decoder.NewDecoder` (and with it
-  `webp.Decode` and `image.Decode`) reads the whole input into memory
-  first; from an input read in pieces (a request body) it stops as soon
-  as the bytes read so far show that it is not a valid WebP file (a JPEG
-  after 12 bytes), from a file if its first 12 bytes show it.
-  `webp.DecodeConfig`, `image.DecodeConfig` and `webp.GetFeatures` stop
-  at the frame header, but in an extended file they still read every
-  chunk before it (ICC profile, alpha data, unknown chunks), up to the
-  RIFF size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`,
-  other readers in `io.LimitReader`, and bound the time spent reading
-  them (see [Cancellation](#cancellation)). A body over the
-  `http.MaxBytesReader` limit gives `*http.MaxBytesError` only when it
-  starts as a WebP file with valid headers; any other is refused at its
-  first bytes as a broken file (`VP8_STATUS_BITSTREAM_ERROR`: a 422, not
-  a 413).
+  `webp.Decode`, and `image.Decode` unless `golang.org/x/image/webp` is
+  linked in) reads the whole input into memory first; from an input read
+  in pieces (a request body) it stops as soon as the bytes read so far
+  show that it is not a valid WebP file (a JPEG after 12 bytes), from a
+  file if its first 12 bytes show it. `webp.DecodeConfig`,
+  `webp.GetFeatures` and `image.DecodeConfig` (unless
+  `golang.org/x/image/webp` is linked in) stop at the frame header, but
+  in an extended file they still read every chunk before it (ICC
+  profile, alpha data, unknown chunks), up to the RIFF size of about
+  4 GiB. Wrap request bodies in `http.MaxBytesReader`, other readers in
+  `io.LimitReader`, and bound the time spent reading them (see
+  [Cancellation](#cancellation)). A body over the `http.MaxBytesReader`
+  limit gives `*http.MaxBytesError` only when it starts as a WebP file
+  with valid headers; any other is refused at its first bytes as a
+  broken file (`VP8_STATUS_BITSTREAM_ERROR`: a 422, not a 413).
 - Bound the area of every picture with `Options.Limits.MaxPixels`. The
   default, 1<<28 pixels (16384x16384, the largest still picture, so it
   refuses none), already stops an 84-byte file that declares a

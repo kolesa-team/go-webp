@@ -102,10 +102,11 @@ type Limits struct {
 	// them: Decode, DecodeInto, their Context variants, DecodeYCbCr and
 	// DecodeNYCbCrA (of Decoders from NewDecoder and NewDecoderBytes), the
 	// webp wrappers (webp.DecodeIntoContext included) and image.Decode (with
-	// the defaults). It counts the input only, whatever Crop and Scale are:
-	// an upscale is bounded only by the allocation cap, so bound Scale
-	// yourself. Default 1<<28, the area of the largest still picture
-	// (16384x16384), so the default rejects no still picture.
+	// the defaults, unless golang.org/x/image/webp is linked in and decodes
+	// instead: see package webp). It counts the input only, whatever Crop
+	// and Scale are: an upscale is bounded only by the allocation cap, so
+	// bound Scale yourself. Default 1<<28, the area of the largest still
+	// picture (16384x16384), so the default rejects no still picture.
 	MaxPixels int64
 	// MaxFrames bounds the number of frames of an animation. Checked by
 	// AnimationDecoder only: the poster keeps no frame table.
