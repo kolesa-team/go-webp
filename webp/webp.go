@@ -22,6 +22,15 @@
 // Package webp encodes and decodes WebP images with a pure Go implementation
 // of libwebp's codecs (no cgo). Importing it registers the "webp" format with
 // the standard image package.
+//
+// A program that also links in golang.org/x/image/webp, imported anywhere in
+// it, gets that package's decoder from image.Decode and image.DecodeConfig
+// instead: both register "webp" with the same magic string, the image
+// package uses the first registered format that matches, and Go initializes
+// golang.org/x/image/webp first. The order of initialization follows from
+// the import paths and the imports of the packages, not from the order or
+// the place of the import declarations. Call Decode directly to decode with
+// this package in such a program.
 package webp
 
 import (
@@ -59,13 +68,13 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // Decode fails with a *decoder.LimitError, before allocating pixels, when
 // the area of the input (the frame of a still picture, the canvas of an
 // animation) exceeds options.Limits.MaxPixels; DecodeConfig still reports
-// that size. image.Decode, which calls Decode, always uses the default
-// limits.
+// that size. image.Decode, when it calls Decode (see the package
+// documentation), always uses the default limits.
 //
-// For an animated file Decode, and so image.Decode, returns the poster:
-// the first frame on a transparent image of the canvas size (see
-// decoder.Decoder.Decode). GetFeatures().HasAnimation tells animated files
-// apart.
+// For an animated file Decode (and so image.Decode, when it calls Decode)
+// returns the poster: the first frame on a transparent image of the canvas
+// size (see decoder.Decoder.Decode). GetFeatures().HasAnimation tells
+// animated files apart.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
