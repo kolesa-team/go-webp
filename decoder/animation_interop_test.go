@@ -325,10 +325,15 @@ func animTransformSets(w, h int) []Options {
 // same options, on the fixtures that libwebp's demuxer accepts (up to the
 // frame libwebp fails on, where AnimationDecoder must fail too: at that
 // frame, or with Crop also later or never) and on animDitherFile, with
-// every complete set of posterTransforms. With codec options too: each
-// file is also checked with one set of animCodecModes (in turn), on the
-// canvases composed from dwebp's frames (dwebpCanvases), with every third
-// transform set. Crops that leave the canvas are refused by both, with
+// every complete set of posterTransforms. With codec options too, on the
+// canvases composed from dwebp's frames (dwebpCanvases), each with a
+// third of the transform sets: the fixtures change only under -nofancy
+// and -nofilter (alone or in the last set), and the dithering sets change
+// animDitherFile alone, so each fixture is checked with one set of
+// animCodecModes in turn and animDitherFile with every set, each set
+// meeting another third. Every set must change a canvas that is checked
+// so (else the canvas is anim_raw's, which is checked without options).
+// Crops that leave the canvas are refused by both, with
 // VP8_STATUS_INVALID_PARAM by Animation.
 //
 // Crop and Flip must give dwebp's pixels exactly. So must Scale with
@@ -344,8 +349,13 @@ func TestInteropAnimationTransforms(t *testing.T) {
 	files := animOptionFiles(t)
 	names := sortedNames(files)
 	type result struct {
-		frames, compared, scaled, differ, refused, codec int
-		maxColor, maxAlpha                               int
+		frames, compared, scaled, differ, refused int
+		// codec counts the frames compared with codec options, and
+		// codecChanged those of them on canvases that the options
+		// changed; changed counts these canvases per animCodecModes.
+		codec, codecChanged int
+		changed             []int
+		maxColor, maxAlpha  int
 	}
 	results := make([]result, len(names))
 	t.Run("files", func(t *testing.T) {
@@ -353,23 +363,37 @@ func TestInteropAnimationTransforms(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				data, res := files[name], &results[i]
+				res.changed = make([]int, len(animCodecModes))
 				dir := t.TempDir()
 				path := writeAnimFiles(t, dir, map[string][]byte{name: data})[name]
 				raw := runAnimRaw(t, bin, path)
-				sources := []struct {
-					m animCodecMode
-					c animCanvases
-				}{{animCodecModes[0], raw}}
+				// A source is a set of animCodecModes and the canvases
+				// that libwebp makes with it; third picks the third of
+				// the transform sets that a codec source is checked with.
+				type source struct {
+					mode, third int
+					c           animCanvases
+				}
+				sources := []source{{0, 0, raw}}
 				n := len(raw.frames)
 				if raw.err != nil {
 					n++
 				}
 				if frames := webpmuxFrames(t, webpmux, path, path+".frames", n); frames != nil {
-					m := animCodecModes[1+i%(len(animCodecModes)-1)]
-					sources = append(sources, struct {
-						m animCodecMode
-						c animCanvases
-					}{m, dwebpCanvases(t, dwebp, data, frames, m.flags)})
+					modes := []int{1 + i%(len(animCodecModes)-1)}
+					if name == animDitherName {
+						modes = modes[:0]
+						for mi := 1; mi < len(animCodecModes); mi++ {
+							modes = append(modes, mi)
+						}
+					}
+					for _, mi := range modes {
+						third := i % 3
+						if name == animDitherName {
+							third = (i + mi) % 3
+						}
+						sources = append(sources, source{mi, third, dwebpCanvases(t, dwebp, data, frames, animCodecModes[mi].flags)})
+					}
 				}
 				out := filepath.Join(dir, "out.pam")
 				run := func(still string, args ...string) ([]byte, error) {
@@ -381,8 +405,18 @@ func TestInteropAnimationTransforms(t *testing.T) {
 					return os.ReadFile(out)
 				}
 				for si, src := range sources {
-					c := src.c
+					c, mode := src.c, animCodecModes[src.mode]
 					w, h := c.w, c.h
+					// changed[k]: canvas k is not anim_raw's.
+					changed := make([]bool, len(c.frames))
+					if si > 0 {
+						for k, canvas := range c.frames {
+							changed[k] = k >= len(raw.frames) || !bytes.Equal(canvas, raw.frames[k])
+							if changed[k] {
+								res.changed[src.mode]++
+							}
+						}
+					}
 					stills := make([]string, len(c.frames))
 					for k, canvas := range c.frames {
 						pam := filepath.Join(dir, fmt.Sprintf("canvas%d_%d.pam", si, k))
@@ -394,7 +428,7 @@ func TestInteropAnimationTransforms(t *testing.T) {
 							t.Fatalf("cwebp -lossless -exact: %v\n%s", err, msg)
 						}
 						if b, err := run(stills[k]); err != nil || !bytes.Equal(b, append(pamHeader(w, h), canvas...)) {
-							t.Fatalf("%q: dwebp does not decode the lossless copy of canvas %d back to it (%v)", src.m.flags, k, err)
+							t.Fatalf("%q: dwebp does not decode the lossless copy of canvas %d back to it (%v)", mode.flags, k, err)
 						}
 					}
 					res.frames += len(c.frames)
@@ -402,17 +436,17 @@ func TestInteropAnimationTransforms(t *testing.T) {
 					if si > 0 {
 						var some []Options
 						for k, o := range sets {
-							if k%3 == i%3 {
+							if k%3 == src.third {
 								some = append(some, o)
 							}
 						}
 						sets = some
 					}
 					for _, tr := range sets {
-						o := src.m.o
+						o := mode.o
 						o.Crop, o.Scale, o.Flip = tr.Crop, tr.Scale, tr.Flip
 						args := dwebpTransformArgs(o)
-						msg := fmt.Sprintf("%q %v", src.m.flags, args)
+						msg := fmt.Sprintf("%q %v", mode.flags, args)
 						imgs, err := decodeAnimation(t, data, &o)
 						cropped := o.Crop.Max.X > 0
 						scaled := o.Scale.Max.X > 0
@@ -440,6 +474,9 @@ func TestInteropAnimationTransforms(t *testing.T) {
 							res.compared++
 							if si > 0 {
 								res.codec++
+								if changed[k] {
+									res.codecChanged++
+								}
 							}
 							if scaled {
 								res.scaled++
@@ -464,7 +501,7 @@ func TestInteropAnimationTransforms(t *testing.T) {
 						{Crop: cropOpt(0, h, 1, 1), Flip: true},
 						{Crop: cropOpt(1, 1, w, 2), Scale: image.Rect(0, 0, 5, 5)},
 					} {
-						o := src.m.o
+						o := mode.o
 						o.Crop, o.Scale, o.Flip = tr.Crop, tr.Scale, tr.Flip
 						d, err := NewDecoderBytes(data, nil)
 						if err != nil {
@@ -485,7 +522,7 @@ func TestInteropAnimationTransforms(t *testing.T) {
 			})
 		}
 	})
-	var sum result
+	sum := result{changed: make([]int, len(animCodecModes))}
 	for _, r := range results {
 		sum.frames += r.frames
 		sum.compared += r.compared
@@ -493,14 +530,23 @@ func TestInteropAnimationTransforms(t *testing.T) {
 		sum.differ += r.differ
 		sum.refused += r.refused
 		sum.codec += r.codec
+		sum.codecChanged += r.codecChanged
+		for mi, n := range r.changed {
+			sum.changed[mi] += n
+		}
 		sum.maxColor, sum.maxAlpha = max(sum.maxColor, r.maxColor), max(sum.maxAlpha, r.maxAlpha)
 	}
-	if sum.scaled == 0 || sum.codec == 0 || sum.refused == 0 {
-		t.Errorf("%d scaled frames, %d with codec options, %d crops refused: want each", sum.scaled, sum.codec, sum.refused)
+	if sum.scaled == 0 || sum.codecChanged == 0 || sum.refused == 0 {
+		t.Errorf("%d scaled frames, %d on canvases that codec options changed, %d crops refused: want each", sum.scaled, sum.codecChanged, sum.refused)
+	}
+	for mi, m := range animCodecModes[1:] {
+		if sum.changed[mi+1] == 0 {
+			t.Errorf("%q changed no canvas that dwebp -crop, -scale and -flip check: it checks nothing", m.flags)
+		}
 	}
 	if sum.differ*100 > sum.scaled {
 		t.Errorf("%d of %d scaled frames differ from dwebp's, want at most 1 in 100", sum.differ, sum.scaled)
 	}
-	t.Logf("%d files, %d canvases, %d frames compared with dwebp (%d with codec options, %d scaled, %d of them not exact: premultiplied colors within %d, alpha within %d); %d crops refused by both",
-		len(names), sum.frames, sum.compared, sum.codec, sum.scaled, sum.differ, sum.maxColor, sum.maxAlpha, sum.refused)
+	t.Logf("%d files, %d canvases, %d frames compared with dwebp (%d with codec options, %d of them on canvases the options changed; %d scaled, %d of them not exact: premultiplied colors within %d, alpha within %d); %d crops refused by both; canvases each set of codec options changed: %v",
+		len(names), sum.frames, sum.compared, sum.codec, sum.codecChanged, sum.scaled, sum.differ, sum.maxColor, sum.maxAlpha, sum.refused, sum.changed[1:])
 }

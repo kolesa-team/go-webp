@@ -91,12 +91,15 @@ func animDitherFile(t testing.TB) []byte {
 	return data
 }
 
+// animDitherName is the name of animDitherFile in animOptionFiles.
+const animDitherName = "dither"
+
 // animOptionFiles returns the inputs of the tests of options on every
 // frame: the fixtures that libwebp's demuxer accepts (some fail on a
 // frame) and animDitherFile.
 func animOptionFiles(t testing.TB) map[string][]byte {
 	t.Helper()
-	files := map[string][]byte{"dither": animDitherFile(t)}
+	files := map[string][]byte{animDitherName: animDitherFile(t)}
 	for _, e := range readAnimManifest(t) {
 		if e.ErrFrame != -1 {
 			files[e.Name] = readPath(t, filepath.Join(animDir, e.Name))
