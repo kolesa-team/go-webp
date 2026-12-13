@@ -108,8 +108,9 @@ type AnimationDecoder struct {
 	render pipeline.Params
 	// out is the last image of render, whose memory the next one reuses.
 	out *image.NRGBA
-	// lossless is the working memory of the lossless frames, kept from
-	// one frame to the next (vp8l.State).
+	// lossless is the working memory of the lossless frames and of the
+	// lossless alpha planes of lossy ones, kept from one frame to the
+	// next (vp8l.State).
 	lossless vp8l.State
 
 	// err, once set, is returned by every Next: io.EOF after the last

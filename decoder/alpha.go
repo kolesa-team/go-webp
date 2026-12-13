@@ -64,6 +64,7 @@ type lazyAlpha struct {
 	hdr     alpha.Header
 	data    []byte             // payload after the header byte
 	dec     *vp8l.AlphaDecoder // nil for uncompressed alpha
+	state   *vp8l.State        // working memory of dec, or nil for the vp8l pool
 	pp      *[]byte            // pooled buffer, if any
 	spare   *[]byte            // pooled buffer taken by prefetch, not yet used
 
@@ -117,9 +118,12 @@ func (a *lazyAlpha) wholePlane() bool {
 }
 
 // newLazyAlpha returns the alpha decoder of a w x h frame whose output
-// region is crop. It must be released (on the calling goroutine).
-func newLazyAlpha(alph []byte, w, h int, crop image.Rectangle, c *Config) *lazyAlpha {
-	a := &lazyAlpha{alph: alph, w: w, h: h, crop: crop, dithering: c.AlphaDitheringStrength, threads: c.UseThreads}
+// region is crop. It must be released (on the calling goroutine). A
+// lossless plane is decoded in the working memory s, which the caller
+// keeps from frame to frame (AnimationDecoder), or with nil in memory of
+// the vp8l pool.
+func newLazyAlpha(alph []byte, w, h int, crop image.Rectangle, c *Config, s *vp8l.State) *lazyAlpha {
+	a := &lazyAlpha{alph: alph, w: w, h: h, crop: crop, dithering: c.AlphaDitheringStrength, threads: c.UseThreads, state: s}
 	// With UseThreads the buffer is first needed on the worker goroutine,
 	// while release runs on this one: a sync.Pool Get on another P misses
 	// the buffer put back by the previous decode. Take a pooled buffer
@@ -202,7 +206,7 @@ func (a *lazyAlpha) init() error {
 		}
 		return nil
 	}
-	a.dec, err = vp8l.NewAlphaDecoder(a.data, a.w, a.h)
+	a.dec, err = vp8l.NewAlphaDecoderState(a.data, a.w, a.h, a.state)
 	return err
 }
 

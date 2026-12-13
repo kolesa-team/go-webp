@@ -110,7 +110,7 @@ func (d *Decoder) decodeYUV(withAlpha bool) (*ycbcrSink, error) {
 		top:       crop.Min.Y, left: crop.Min.X, alphaStride: w,
 	}
 	if parsed.ALPH != nil {
-		s.alpha = newLazyAlpha(parsed.ALPH, w, h, crop, c)
+		s.alpha = newLazyAlpha(parsed.ALPH, w, h, crop, c, nil)
 		defer s.alpha.release()
 	}
 	opts := vp8.Options{

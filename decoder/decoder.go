@@ -391,8 +391,9 @@ type call struct {
 	// cancelled.
 	ctx context.Context
 	// lossless, if not nil, is the working memory of the lossless
-	// decoder, which an AnimationDecoder keeps from frame to frame;
-	// nil to take it from the pool of package vp8l.
+	// decoder (of VP8L frames and of lossless alpha planes), which an
+	// AnimationDecoder keeps from frame to frame; nil to take it from
+	// the pool of package vp8l.
 	lossless *vp8l.State
 }
 
@@ -515,7 +516,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 	// The alpha plane is decoded incrementally, as in decodeFrame.
 	var la *lazyAlpha
 	if parsed.ALPH != nil {
-		la = newLazyAlpha(parsed.ALPH, w, h, crop, c)
+		la = newLazyAlpha(parsed.ALPH, w, h, crop, c, nil)
 		defer la.release()
 		opts.Alpha = la.get
 	}
