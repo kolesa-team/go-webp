@@ -29,11 +29,36 @@ import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 // lower it to cover every level.
 var blendLevel = cpuinfo.Max
 
-// blendRowNonPremult blends the pixels of src over those of dst, into dst;
-// see blendRowNonPremultGo. The SIMD kernels go here, selected by
-// blendLevel.
+// blendRowSSE41, blendRowAVX2 and blendRowAVX512 blend the n pixels of src
+// over those of dst, into dst (blend_amd64.s): n >= 4, n >= 8 and n >= 1.
+// dst and src must not overlap.
+//
+//go:noescape
+func blendRowSSE41(dst, src *byte, n int)
+
+//go:noescape
+func blendRowAVX2(dst, src *byte, n int)
+
+//go:noescape
+func blendRowAVX512(dst, src *byte, n int)
+
+// blendRowNonPremult blends the pixels of src over those of dst, into dst,
+// as blendRowNonPremultGo does, bit for bit, with the SIMD level of
+// blendLevel; rows too short for a level take the one below. dst and src
+// must not overlap.
 func blendRowNonPremult(dst, src []byte) {
-	blendRowNonPremultGo(dst, src)
+	dst = dst[:len(src)]
+	n := len(src) / 4
+	switch {
+	case blendLevel >= cpuinfo.AVX512 && n > 0:
+		blendRowAVX512(&dst[0], &src[0], n)
+	case blendLevel >= cpuinfo.AVX2 && n >= 8:
+		blendRowAVX2(&dst[0], &src[0], n)
+	case blendLevel >= cpuinfo.SSE41 && n >= 4:
+		blendRowSSE41(&dst[0], &src[0], n)
+	default:
+		blendRowNonPremultGo(dst, src)
+	}
 }
 
 func blendKernels() []string {
