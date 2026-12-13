@@ -68,9 +68,10 @@ const animFuzzFrames = 3
 //
 // The seeds are the files of the package's tests (the animated fixtures
 // also with options), the rows of the demuxer's verdict table
-// (internal/container/testdata/demux), the 84-byte and 844-byte bombs,
-// the canvas of the largest size the limits accept, and the variants of
-// the poster tests.
+// (internal/container/testdata/demux), the 84-byte and 844-byte bombs
+// (refused by MaxPixels under these limits), the canvas of the largest
+// size the limits accept, with 2 frames and with 5 frames that cover it
+// (refused by MaxTotalPixels), and the variants of the poster tests.
 func FuzzAnimDecode(f *testing.F) {
 	variants := 0
 	for _, g := range []struct {
@@ -105,10 +106,12 @@ func FuzzAnimDecode(f *testing.F) {
 	if variants == 0 {
 		f.Fatalf("no seed with options in %s", animDir)
 	}
-	f.Add(animBomb(65536, 65535), uint8(0), uint16(0), uint16(0))
-	f.Add(animBomb844(f), uint8(0), uint16(0), uint16(0))
+	f.Add(animFuzzLimitSeed(f, animBomb(65536, 65535), LimitPixels), uint8(0), uint16(0), uint16(0))
+	f.Add(animFuzzLimitSeed(f, animBomb844(f), LimitPixels), uint8(0), uint16(0), uint16(0))
 	tiny := riffChunk("VP8L", vp8lSolid(3, 2))
 	f.Add(animFile(1024, 1024, animFrame{1000, 1000, 3, 2, tiny}, animFrame{0, 0, 3, 2, tiny}), uint8(8), uint16(0), uint16(0))
+	whole := animFrame{0, 0, 1024, 1024, riffChunk("VP8L", vp8lClear(1024, 1024))}
+	f.Add(animFuzzLimitSeed(f, animFile(1024, 1024, whole, whole, whole, whole, whole), LimitTotalPixels), uint8(0), uint16(0), uint16(0))
 	for _, a := range animParseRefused(3, 2) {
 		f.Add(a.data, uint8(0), uint16(0), uint16(0))
 	}
@@ -161,6 +164,29 @@ func FuzzAnimDecode(f *testing.F) {
 			}
 		}
 	})
+}
+
+// animFuzzLimitSeed returns data, a seed of FuzzAnimDecode, after
+// checking that Animation and NewAnimationDecoder refuse it under
+// animFuzzLimits with a *LimitError for the limit want: the seeds, which
+// go test runs, must reach the checks of checkAnimFuzzError for MaxPixels
+// and for MaxTotalPixels (MaxFrames needs more than 64K frames, too large
+// a seed).
+func animFuzzLimitSeed(f *testing.F, data []byte, want Limit) []byte {
+	f.Helper()
+	o := &Options{Limits: animFuzzLimits}
+	d, err := NewDecoderBytes(data, nil)
+	if err != nil {
+		f.Fatal(err)
+	}
+	_, err = d.Animation(o)
+	_, serr := NewAnimationDecoder(bytes.NewReader(data), o)
+	for _, err := range []error{err, serr} {
+		if le, ok := errors.AsType[*LimitError](err); !ok || le.Limit != want {
+			f.Fatalf("a seed for %s: %v", want, err)
+		}
+	}
+	return data
 }
 
 // checkAnimFuzz checks a and err, from Animation or NewAnimationDecoder
