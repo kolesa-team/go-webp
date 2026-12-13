@@ -81,6 +81,18 @@ var mtBatchMBs = 512
 // starts it. Variable for tests.
 var mtEmitWaits = 2
 
+// SetThreadsForTest sets mtBatchMBs, the macroblocks of a batch of the
+// UseThreads pipeline, and mtEmitWaits, when the emit helper starts (0 with
+// the first batch, -1 never), so that the tests of other packages can run
+// the helpers on pictures of a few macroblock rows (2 batches at least),
+// and returns a function that restores them. Tests only, and not
+// concurrently with a decode.
+func SetThreadsForTest(batchMBs, emitWaits int) (restore func()) {
+	oldBatch, oldWaits := mtBatchMBs, mtEmitWaits
+	mtBatchMBs, mtEmitWaits = batchMBs, emitWaits
+	return func() { mtBatchMBs, mtEmitWaits = oldBatch, oldWaits }
+}
+
 // mtBatchRows returns the number of rows of the batch that starts at row y,
 // for full batches of k rows. The first batches ramp up (1, 1, 2, 4, ...
 // rows) so that the helper starts early, and the last ones ramp down (half

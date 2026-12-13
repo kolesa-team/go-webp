@@ -97,6 +97,21 @@ var (
 	asyncProbeHook func(projected time.Duration)
 )
 
+// SetAsyncForTest makes every UseThreads decode to RGBA start its helper
+// at once, whatever the size of the picture, the time its rows take and
+// the caches of the CPUs (asyncMinPixels, asyncProbePixels and
+// asyncMinWork 0, asyncSharedLLC true), so that the tests of other
+// packages can run the helper on small pictures, and returns a function
+// that restores them. Tests only, and not concurrently with a decode.
+func SetAsyncForTest() (restore func()) {
+	oldMin, oldProbe, oldWork, oldLLC := asyncMinPixels, asyncProbePixels, asyncMinWork, asyncSharedLLC
+	asyncMinPixels, asyncProbePixels, asyncMinWork = 0, 0, 0
+	asyncSharedLLC = func() bool { return true }
+	return func() {
+		asyncMinPixels, asyncProbePixels, asyncMinWork, asyncSharedLLC = oldMin, oldProbe, oldWork, oldLLC
+	}
+}
+
 // jobPixels returns the number of level-0 pixels per job for an image of
 // total needed pixels coded in dataLen bytes. A hand-over costs a channel
 // operation and, when the helper waits, a wake-up (tens of microseconds on

@@ -39,6 +39,9 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
+	"github.com/kolesa-team/go-webp/v2/internal/workers"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -633,6 +636,92 @@ func (st *animComposeStats) add(t *testing.T, c animComposeCase) {
 		}
 		prevKey = key
 	}
+}
+
+// TestAnimComposeThreads holds the compositor with threads on to the
+// sequential reference model when the codecs really start their helper
+// goroutines, so that CanvasSink.Commit, and the blending in it, runs on
+// a helper (and under the race detector with -race). The inputs of the
+// other tests are too small for that: the helpers start from 256K pixels
+// or two batches of 512 macroblocks. Here the helper budget is raised (it
+// is 0 with GOMAXPROCS 1) and the thresholds of one codec at a time are
+// lowered: the VP8 pipeline with the conversion on the reconstruction
+// helper or on an emit helper, the alpha helper of lossy frames, the
+// lossless helper; then all of them. Each run composes an animation of
+// lossy frames with and without alpha and lossless ones, blended, some
+// over a disposed rectangle, with scratch rows forced or not, on a new
+// canvas or a lent one, for the whole canvas and crops of it, and
+// requires workers.Started to have grown.
+func TestAnimComposeThreads(t *testing.T) {
+	defer workers.SetLimitForTest(workers.SetLimitForTest(4))
+	data := animThreadsInput(t)
+	dm, err := container.Demux(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crops := append([]image.Rectangle{{}}, animCrops(dm.CanvasWidth, dm.CanvasHeight)...)
+	vp8Recon := func(t *testing.T) { t.Cleanup(vp8.SetThreadsForTest(1, -1)) }
+	vp8Emit := func(t *testing.T) { t.Cleanup(vp8.SetThreadsForTest(1, 0)) }
+	alphaHelper := func(t *testing.T) { smallBands(t, 4, 64) }
+	lossless := func(t *testing.T) { t.Cleanup(vp8l.SetAsyncForTest()) }
+	for _, c := range []struct {
+		name string
+		set  []func(*testing.T)
+	}{
+		{"vp8 recon", []func(*testing.T){vp8Recon}},
+		{"vp8 emit", []func(*testing.T){vp8Emit}},
+		{"alpha", []func(*testing.T){alphaHelper}},
+		{"vp8l", []func(*testing.T){lossless}},
+		{"all", []func(*testing.T){vp8Emit, alphaHelper, lossless}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, set := range c.set {
+				set(t)
+			}
+			before := workers.Started()
+			for _, crop := range crops {
+				for i := range 4 {
+					checkAnimCompose(t, animComposeCase{data: data, crop: crop, threads: true, scratch: i&1 != 0, garbage: i&2 != 0})
+				}
+			}
+			if n := workers.Started() - before; n == 0 {
+				t.Error("no helper goroutine started")
+			} else if testing.Verbose() {
+				t.Logf("%d helper goroutines started", n)
+			}
+		})
+	}
+}
+
+// animThreadsInput returns an animation of 5 frames on a 96 x 80 canvas:
+// an opaque lossy frame over all of it; frames with alpha, lossy and
+// lossless, 64 x 48 and 48 x 40, blended over it, the third one disposed
+// to the background.
+func animThreadsInput(t testing.TB) []byte {
+	r := rand.New(rand.NewPCG(29, 30))
+	picture := func(w, h int, opaque bool) *image.NRGBA {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				p := img.Pix[y*img.Stride+4*x:]
+				p[0], p[1], p[2] = byte(3*x+y), byte(x*y/16), byte(r.IntN(32)+2*y)
+				p[3] = byte((5*x + 3*y) % 300)
+				if opaque || x/8%3 == 0 {
+					p[3] = 255
+				}
+			}
+		}
+		return img
+	}
+	const w, h = 96, 80
+	data := animFile(w, h,
+		animFrame{0, 0, w, h, posterFrameChunks(t, picture(w, h, true), false)},
+		animFrame{8, 8, 64, 48, posterFrameChunks(t, picture(64, 48, false), false)},
+		animFrame{24, 16, 64, 48, posterFrameChunks(t, picture(64, 48, false), true)},
+		animFrame{16, 24, 64, 48, posterFrameChunks(t, picture(64, 48, false), false)},
+		animFrame{40, 32, 48, 40, posterFrameChunks(t, picture(48, 40, false), true)})
+	animSetMethod(data, 2, 1)
+	return data
 }
 
 // TestAnimComposeErrors checks the errors of the compositor:

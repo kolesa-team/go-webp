@@ -47,6 +47,8 @@ var (
 	inUse atomic.Int64
 	// limit overrides the budget when > 0 (tests).
 	limit atomic.Int64
+	// started counts the helpers Spawn has started (tests).
+	started atomic.Int64
 )
 
 // Limit returns the current budget: the number of helper goroutines that may
@@ -69,6 +71,11 @@ func SetLimitForTest(n int) int {
 
 // InUse returns the number of helper goroutines currently running.
 func InUse() int { return int(inUse.Load()) }
+
+// Started returns the number of helper goroutines Spawn has started since
+// the process began, so that a test can tell whether a call ran one: the
+// count grows during the call. Tests only.
+func Started() int64 { return started.Load() }
 
 // handing counts the calls in progress whose goroutines wake each other up
 // while they keep working (see SpareProcs).
@@ -148,6 +155,7 @@ func Spawn(f func() error) *Task {
 	if !TryAcquire() {
 		return nil
 	}
+	started.Add(1)
 	t := &Task{done: make(chan struct{})}
 	go t.run(f)
 	return t
