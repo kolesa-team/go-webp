@@ -86,9 +86,10 @@ const NoLimit = -1
 // default; a positive field is the bound, above or below the default;
 // NoLimit turns that one check off; any other negative value is
 // VP8_STATUS_INVALID_PARAM from GetConfig, and so from NewDecoder,
-// NewDecoderBytes, the webp decode functions and webp.DecodeConfig. The
-// bounds are inclusive: a value equal to its bound passes. The defaults are
-// the same on every platform.
+// NewDecoderBytes, the webp decode functions, webp.DecodeConfig,
+// (*Decoder).Animation and NewAnimationDecoder. The bounds are inclusive: a
+// value equal to its bound passes. The defaults are the same on every
+// platform.
 //
 // DecodeConfig, GetFeatures, NewDecoder and NewDecoderBytes never apply
 // limits: they report the size, so that callers can check it first. Decode
@@ -100,9 +101,10 @@ type Limits struct {
 	// once its headers are validated, or the canvas of an animation, right
 	// after VP8X. Every call that decodes pixels checks it before allocating
 	// them: Decode, DecodeInto, their Context variants, DecodeYCbCr and
-	// DecodeNYCbCrA (of Decoders from NewDecoder and NewDecoderBytes), the
-	// webp wrappers (webp.DecodeIntoContext included) and image.Decode (with
-	// the defaults, unless golang.org/x/image/webp is linked in and decodes
+	// DecodeNYCbCrA (of Decoders from NewDecoder and NewDecoderBytes),
+	// Animation, NewAnimationDecoder, the webp wrappers
+	// (webp.DecodeIntoContext included) and image.Decode (with the
+	// defaults, unless golang.org/x/image/webp is linked in and decodes
 	// instead: see package webp). It counts the input only, whatever Crop
 	// and Scale are: an upscale is bounded only by the allocation cap, so
 	// bound Scale yourself. Default 1<<28, the area of the largest still

@@ -227,11 +227,12 @@ few hundred bytes per picture instead of about the size of the file
 the lossy+alpha logo, 90 656 → 496 for the lossless logo; 2 allocations
 fewer; `UseThreads` adds up to 3 KB for its goroutines). The decoder
 never writes to `data` but reads it again on every decode (`Decode`,
-`DecodeInto`, `DecodeYCbCr` and their variants, and `Metadata`), so do
-not modify `data` until the last of these calls has returned; several
-decoders, on any goroutines, may read the same `data` at once. Then it
-can be reused, for example for the next picture: decoded images never
-share memory with it.
+`DecodeInto`, `DecodeYCbCr` and their variants, `Metadata`, `Animation`,
+and the `Next` and `NextContext` calls of the `AnimationDecoder`s that
+`Animation` makes), so do not modify `data` until the last of these
+calls has returned; several decoders, on any goroutines, may read the
+same `data` at once. Then it can be reused, for example for the next
+picture: decoded images never share memory with it.
 
 #### Decode to Y'CbCr
 `(*decoder.Decoder).DecodeYCbCr()` returns the 4:2:0 planes of a lossy
@@ -370,7 +371,7 @@ default:
 | body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
 | empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
-| encoder used after `Release` | `errors.Is(err, encoder.ErrReleased)` | none |
+| encoder or animation decoder used after `Release` | `errors.Is(err, encoder.ErrReleased)`, `errors.Is(err, decoder.ErrReleased)` | none |
 | encode failed (`Encode`, `EncodeContext` and the `Encoder` methods, and `NewEncoder` for an `Options.Metadata` that no file can hold; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code (`VP8_STATUS_INVALID_PARAM` for a file over the RIFF size limit with its metadata), or none (a dimension out of range, an invalid `AlphaCompression`) |
 | output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
 | animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |

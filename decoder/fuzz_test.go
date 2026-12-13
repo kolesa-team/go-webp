@@ -278,7 +278,8 @@ func FuzzNewDecoderStream(f *testing.F) {
 // FuzzNewDecoderBytes decodes arbitrary inputs through NewDecoderBytes,
 // which does not copy them, and through NewDecoder: both must return the
 // same error, or the same features and then the same pixels or errors from
-// Decode, DecodeInto and DecodeNYCbCrA; and the input must be unchanged
+// Decode, DecodeInto and DecodeNYCbCrA, and from Animation the same as
+// NewAnimationDecoder over a stream; and the input must be unchanged
 // afterwards, up to its capacity. The seeds include every kind of ALPH
 // chunk (an unfiltered raw one is used in place as the alpha plane), and
 // leave out the files above 16 KiB, whose minimization would take most of
@@ -336,6 +337,13 @@ func FuzzNewDecoderBytes(f *testing.F) {
 		}
 		if diff := decodeEach(d).diff(decodeEach(want)); diff != "" {
 			t.Fatal(diff)
+		}
+		// Animation over the borrowed input: as over a stream, for the
+		// first 64 frames of a canvas up to 1M pixels.
+		a, err := d.Animation(nil)
+		wantA, wantErr := NewAnimationDecoder(bytes.NewReader(data), o)
+		if got, want := animOutcome(a, err, 64), animOutcome(wantA, wantErr, 64); got != want {
+			t.Fatalf("Animation: %s, over a stream: %s", got, want)
 		}
 		if !bytes.Equal(in[:cap(in)], orig) {
 			t.Fatal("the decode changed its input")

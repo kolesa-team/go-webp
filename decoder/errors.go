@@ -27,9 +27,9 @@ import (
 )
 
 // ErrEmptyInput is returned for an empty input by NewDecoder and
-// NewDecoderBytes (and so by the webp decode functions), webp.DecodeConfig
-// and webp.GetFeatures. Its text is "data is empty", as before; its status
-// is VP8_STATUS_NOT_ENOUGH_DATA.
+// NewDecoderBytes (and so by NewAnimationDecoder and the webp decode
+// functions), webp.DecodeConfig and webp.GetFeatures. Its text is
+// "data is empty", as before; its status is VP8_STATUS_NOT_ENOUGH_DATA.
 var ErrEmptyInput error = emptyInputError{}
 
 // emptyInputError is the type of ErrEmptyInput: v1's text, with the status

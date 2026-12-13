@@ -47,10 +47,11 @@ import (
 // pictures, as libwebp does.
 //
 // cl.ctx, if it can be cancelled, is checked after each batch of rows
-// committed to sink.
+// committed to sink. A lossless picture is decoded in the working memory
+// cl.lossless when it is not nil.
 func decodeFrame(parsed *container.Image, sink pipeline.Sink, c *Config, cl call) error {
 	if parsed.VP8L != nil {
-		return vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads})
+		return vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads, State: cl.lossless})
 	}
 	opts := vp8.Options{
 		BypassFiltering:   c.BypassFiltering,

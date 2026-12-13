@@ -39,6 +39,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
@@ -133,15 +134,18 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 //
 // The Decoder never writes to data (nor past its length), but reads it
 // again on every decode (Decode, DecodeInto, DecodeYCbCr and their
-// variants, and Metadata), so data must not be modified while the Decoder
-// is in use, until the last of these calls has returned; a change during a
-// call is also a data race. DecodeInto does not write to data either when
-// its dst shares memory with it: only the bytes of dst.Pix before data are
-// used, and a new buffer is allocated if they are too few. Several Decoders
-// may read the same data at once, on any goroutines. Once they are done,
-// data may be reused, for example for the next picture: decoded images and
-// metadata never share memory with data, and nothing but the Decoders refer
-// to it.
+// variants, Metadata, Animation, and the Next and NextContext calls of the
+// AnimationDecoders that Animation makes), so data must not be modified
+// while the Decoder is in use, until the last of these calls has returned
+// (for an AnimationDecoder, until Release has returned or Next or
+// NextContext has returned io.EOF or another error that fails it, see
+// Animation); a change during a call is also a data race. DecodeInto does
+// not write to data either when its dst shares memory with it: only the
+// bytes of dst.Pix before data are used, and a new buffer is allocated if
+// they are too few. Several Decoders may read the same data at once, on any
+// goroutines. Once they are done, data may be reused, for example for the
+// next picture: decoded images and metadata never share memory with data,
+// and nothing but the Decoders and their AnimationDecoders refer to it.
 func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
 	// The full slice expression keeps the Decoder off the spare capacity
 	// of data, which the caller may be using.
@@ -386,6 +390,10 @@ type call struct {
 	// ctx cancels the decode (DecodeContext); nil if it cannot be
 	// cancelled.
 	ctx context.Context
+	// lossless, if not nil, is the working memory of the lossless
+	// decoder, which an AnimationDecoder keeps from frame to frame;
+	// nil to take it from the pool of package vp8l.
+	lossless *vp8l.State
 }
 
 func (d *Decoder) decode(c call) (*image.NRGBA, error) {
