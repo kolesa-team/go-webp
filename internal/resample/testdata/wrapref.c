@@ -1,7 +1,7 @@
 // wrapref: runs libwebp 1.6.0's WebPRescaler on generated rows, the oracle
 // of wrapCases in wrap_test.go (rescales where the 32-bit accumulators of
 // libwebp's rescaler wrap, lose precision, or where its NEON or SSE2 rows
-// differ from its portable C ones).
+// differ from its portable C ones), or on a raw RGBA picture.
 //
 // usage: wrapref c|simd < cases
 //
@@ -21,6 +21,18 @@
 // -noasm on x86 does; "simd" runs the NEON rows on arm64 and the SSE2 rows
 // on x86, the ones dwebp picks by default.
 //
+// usage: wrapref rgba sw sh dw dh < in.rgba > out.rgba
+//
+// Scales the raw RGBA picture on the input, sw x sh (a PAM file without
+// its header, such as anim_raw's frame_0000.pam), to dw x dh as
+// libwebp's lossless decoder does (vp8l_dec.c, EmitRescaledRowsRGBA and
+// Export): each row premultiplied with WebPMultARGBRow_C, rescaled with
+// the C rows, each output row unpremultiplied. It prints the raw RGBA
+// output. This is the oracle of the posters of scaleWrapCases in
+// decoder/scale_wrap_test.go, whose canvases are too wide for a still
+// picture. It assumes a little-endian host, where the uint32 of an RGBA
+// pixel holds alpha in its top byte, as WebPMultARGBRow_C wants.
+//
 // The struct and the row functions are global symbols of the static
 // libwebp.a, but src/utils/rescaler_utils.h and src/dsp/dsp.h, which
 // declare them, are not installed, so the declarations below are copies
@@ -28,7 +40,7 @@
 // libwebp-1.6.0-linux-* tarball or Homebrew's /opt/homebrew):
 //   cc -O2 wrapref.c "$L/lib/libwebp.a" "$L/lib/libsharpyuv.a" -lm -lpthread
 //     -o wrapref
-// (one line). Exit status 2 is a usage or allocation error.
+// (one line). Exit status 2 is a usage, allocation or input error.
 // It is under testdata so that the go tool ignores it.
 #include <stdint.h>
 #include <stdio.h>
@@ -77,6 +89,16 @@ void WebPRescalerExportRowExpand_C(WebPRescaler* const wrk);
 void WebPRescalerExportRowShrink_C(WebPRescaler* const wrk);
 void WebPRescalerDspInitSSE2(void);
 void WebPRescalerDspInitNEON(void);
+void WebPMultARGBRow_C(uint32_t* const ptr, int width, int inverse);
+
+// UseCRows replaces the rows that WebPRescalerInit, through
+// WebPRescalerDspInit, picks once with the portable C ones.
+static void UseCRows(void) {
+  WebPRescalerImportRowExpand = WebPRescalerImportRowExpand_C;
+  WebPRescalerImportRowShrink = WebPRescalerImportRowShrink_C;
+  WebPRescalerExportRowExpand = WebPRescalerExportRowExpand_C;
+  WebPRescalerExportRowShrink = WebPRescalerExportRowShrink_C;
+}
 
 static uint32_t rng;
 
@@ -101,12 +123,53 @@ static void GenRow(uint8_t* row, long n, long ch, long pattern,
   }
 }
 
+// Rgba is "wrapref rgba".
+static int Rgba(long sw, long sh, long dw, long dh) {
+  WebPRescaler r;
+  rescaler_t* const work = calloc(2 * (size_t)dw * 4, sizeof(*work));
+  uint32_t* const src = malloc((size_t)sw * 4);
+  uint32_t* const dst = malloc((size_t)dw * 4);
+  long y = 0;
+  if (work == NULL || src == NULL || dst == NULL) return 2;
+  if (!WebPRescalerInit(&r, (int)sw, (int)sh, (uint8_t*)dst, (int)dw,
+                        (int)dh, 0, 4, work)) {
+    return 2;
+  }
+  UseCRows();
+  for (;;) {
+    while (r.dst_y < r.dst_height && r.y_accum <= 0) {
+      WebPRescalerExportRow(&r);
+      WebPMultARGBRow_C(dst, (int)dw, 1);
+      if (fwrite(dst, 4, (size_t)dw, stdout) != (size_t)dw) return 2;
+    }
+    if (y >= sh) break;
+    if (fread(src, 4, (size_t)sw, stdin) != (size_t)sw) return 2;
+    WebPMultARGBRow_C(src, (int)sw, 0);
+    WebPRescalerImport(&r, 1, (const uint8_t*)src, 0);
+    ++y;
+  }
+  free(work);
+  free(src);
+  free(dst);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   long sw, sh, dw, dh, ch, pattern;
   unsigned long seed;
   int simd;
+  if (argc == 6 && !strcmp(argv[1], "rgba")) {
+    sw = atol(argv[2]);
+    sh = atol(argv[3]);
+    dw = atol(argv[4]);
+    dh = atol(argv[5]);
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return 2;
+    return Rgba(sw, sh, dw, dh);
+  }
   if (argc != 2 || (strcmp(argv[1], "c") && strcmp(argv[1], "simd"))) {
-    fprintf(stderr, "usage: wrapref c|simd < cases\n");
+    fprintf(stderr,
+            "usage: wrapref c|simd < cases\n"
+            "       wrapref rgba sw sh dw dh < in.rgba > out.rgba\n");
     return 2;
   }
   simd = !strcmp(argv[1], "simd");
@@ -125,12 +188,7 @@ int main(int argc, char** argv) {
                           (int)ch, work)) {
       return 2;
     }
-    // WebPRescalerInit ran WebPRescalerDspInit, which picks the rows once;
-    // override its choice.
-    WebPRescalerImportRowExpand = WebPRescalerImportRowExpand_C;
-    WebPRescalerImportRowShrink = WebPRescalerImportRowShrink_C;
-    WebPRescalerExportRowExpand = WebPRescalerExportRowExpand_C;
-    WebPRescalerExportRowShrink = WebPRescalerExportRowShrink_C;
+    UseCRows();
     if (simd) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
       WebPRescalerDspInitNEON();

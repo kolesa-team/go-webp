@@ -22,10 +22,15 @@
 package decoder
 
 import (
+	"bytes"
 	"encoding/hex"
+	"hash/fnv"
 	"image"
 	"image/color"
+	"strings"
 	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/encoder"
 )
 
 // vp8lColor returns the VP8L bitstream of a w x h picture of one color:
@@ -78,17 +83,29 @@ var (
 	wrapBlack = color.NRGBA{0, 0, 0, 255}
 	wrapWhite = color.NRGBA{255, 255, 255, 255}
 	wrapPink  = color.NRGBA{255, 0, 128, 255}
+	wrapBrown = color.NRGBA{200, 100, 50, 255}
 	wrapHalf  = color.NRGBA{200, 100, 50, 128}
 )
 
-// scaleWrapCases are scaled where the sums of libwebp's rescaler wrap or
-// come close (see internal/resample/wrap_test.go): one destination row
-// averages over 2^32/255 = 16843009 premultiplied samples of a column, at
-// 16384x1029 and more for one row. want is what libwebp 1.6.0's portable
-// C rescaler gives (dwebp -noasm on x86-64 for the still pictures; for
-// the posters, on anim_raw's frame_0000 premultiplied), not the mean of
-// the picture. libwebp's NEON rescaler gives other pixels for most of
-// them (TestInteropScaleWrap).
+// scaleWrapCases are scaled where the 32-bit arithmetic of libwebp's
+// rescaler overflows (see internal/resample/wrap_test.go). Mostly where
+// its sums wrap or come close: a destination sample adds up about
+// 255*X*H/h for an opaque picture H pixels high scaled to h rows, where
+// X is its width, or the width of Scale minus 1 when Scale enlarges the
+// width, and that wraps from X*H/h >= 2^32/255 = 16843009 on, at
+// 16384x1029 and more for one row. Also where a picture 1 pixel wide is
+// enlarged vertically to at most 2 pixels wide, which turns every sample
+// to 0.
+//
+// want is what libwebp 1.6.0's portable C rescaler gives, not the mean of
+// the picture. For the still pictures, dwebp -noasm on x86-64
+// (TestInteropScaleWrap checks them against dwebp). For the posters, its
+// C rows on anim_raw's frame_0000 as its lossless decoder runs them,
+// premultiplied (internal/resample/testdata/wrapref.c rgba), as no still
+// picture can copy a canvas over 16383 pixels wide; TestInteropScaleWrap
+// checks the posters up to 16383 pixels wide against dwebp on a lossless
+// copy of frame_0000. libwebp's NEON rescaler gives other pixels for most
+// of them.
 var scaleWrapCases = []scaleWrapCase{
 	// Row 1.8a of the animation design: alpha 1f and 7f, not ff.
 	{16384, 16384, wrapBlack, image.Rectangle{}, 3, 2, "0000001f0000001f0000001f0000001f0000001f0000001f"},
@@ -101,26 +118,97 @@ var scaleWrapCases = []scaleWrapCase{
 	{16384, 1100, wrapPink, image.Rectangle{}, 3, 1, "ff008011ff008011ff008011"},
 	// Half transparent: the premultiplied sums fit.
 	{16384, 1100, wrapHalf, image.Rectangle{}, 3, 1, "c7643280c7643280c7643280"},
+	// Enlarging the width: 1028*16383 fits, 1029*16383 wraps.
+	{2, 16383, wrapBlack, image.Rectangle{}, 1029, 1, strings.Repeat("000000ff", 1029)},
+	{2, 16383, wrapBlack, image.Rectangle{}, 1030, 1, strings.Repeat("00000000", 1030)},
+	// 1 pixel wide, enlarged vertically: transparent at 2x3, as at 1x2
+	// or 2x2; 3x3 enlarges with x_add 2 and keeps the color.
+	{1, 1, wrapBrown, image.Rectangle{}, 2, 3, strings.Repeat("00000000", 6)},
+	{1, 1, wrapBrown, image.Rectangle{}, 3, 3, strings.Repeat("c86432ff", 9)},
 	// Posters: a frame on the whole canvas, and frames on part of it,
 	// which leave transparent columns on one side.
 	{16384, 1029, wrapBlack, image.Rect(0, 0, 16384, 1029), 3, 1, "000000000000000000000000"},
 	{16384, 1100, wrapWhite, image.Rect(0, 0, 16000, 1100), 3, 1, "ffffff11ffffff11ffffffed"},
 	{16384, 1100, wrapPink, image.Rect(384, 0, 16384, 1100), 5, 1, "ff0080e1ff008011ff008011ff008011ff008011"},
+	{16383, 1100, wrapWhite, image.Rect(0, 0, 16000, 1100), 5, 1, "ffffff11ffffff11ffffff11ffffff11ffffffe1"},
+	{16383, 1100, wrapPink, image.Rect(384, 0, 16383, 1100), 3, 1, "ff0080edff008011ff008011"},
 }
 
 // TestScaleWrapLibwebpC decodes scaleWrapCases with Scale and compares
-// the pixels with libwebp's.
+// the pixels with libwebp's. -short skips those that cost over 4M
+// samples per channel: wrapping takes 2^32/255.
 func TestScaleWrapLibwebpC(t *testing.T) {
-	if testing.Short() {
-		t.Skip("pictures of 18 to 268 megapixels")
-	}
 	for _, c := range scaleWrapCases {
+		if testing.Short() && max(c.w, c.dw)*c.h > 4<<20 {
+			continue
+		}
 		img, err := newDec(t, c.file(), &Options{Scale: image.Rect(0, 0, c.dw, c.dh)}).Decode()
 		if err != nil {
 			t.Fatalf("%dx%d %v at %v -> %dx%d: %v", c.w, c.h, c.c, c.frame, c.dw, c.dh, err)
 		}
 		if got := hex.EncodeToString(img.(*image.NRGBA).Pix); got != c.want {
 			t.Errorf("%dx%d %v at %v -> %dx%d:\n got %s\nwant %s", c.w, c.h, c.c, c.frame, c.dw, c.dh, got, c.want)
+		}
+	}
+}
+
+// TestScaleWrapLossyLibwebpC scales lossy pictures whose luma sums wrap:
+// the encoder's white 16383x1200 pictures, opaque and with alpha 254, at
+// quality 75. The decoder rescales their Y, U, V and alpha planes one by
+// one. One output row adds up 235*16383*1200 > 2^32 of luma per column,
+// and alpha 254 as much, and the white picture comes out black, almost
+// transparent with alpha 254; two rows fit, over 2^31, and come out 1 too
+// low (fe). want is what libwebp 1.6.0's portable C rescaler gives on
+// the encoder's bytes, whose hash pins them (dwebp -scale -noasm on
+// x86-64, or a dwebp built without SIMD).
+func TestScaleWrapLossyLibwebpC(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pictures of 20 megapixels")
+	}
+	for _, c := range []struct {
+		alpha byte
+		hash  uint64 // FNV-1a of the encoder's file
+		want  []string
+	}{
+		{255, 0xc0b449f6136183e2, []string{
+			"000000ff",
+			strings.Repeat("000000ff", 17),
+			strings.Repeat("fefefeff", 6),
+		}},
+		{254, 0x593bbbef973bcd26, []string{
+			"00000023",
+			strings.Repeat("00000023", 17),
+			strings.Repeat("fefefefd", 6),
+		}},
+	} {
+		img := image.NewNRGBA(image.Rect(0, 0, 16383, 1200))
+		for i := range img.Pix {
+			img.Pix[i] = 255
+			if i%4 == 3 {
+				img.Pix[i] = c.alpha
+			}
+		}
+		o, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 75)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := encodeTo(&buf, img, o); err != nil {
+			t.Fatal(err)
+		}
+		h := fnv.New64a()
+		h.Write(buf.Bytes())
+		if h.Sum64() != c.hash {
+			t.Fatalf("alpha %d: the encoder's file has hash %#016x, want %#016x: derive want anew with dwebp -scale -noasm", c.alpha, h.Sum64(), c.hash)
+		}
+		for i, s := range []image.Rectangle{image.Rect(0, 0, 1, 1), image.Rect(0, 0, 17, 1), image.Rect(0, 0, 3, 2)} {
+			got, err := newDec(t, buf.Bytes(), &Options{Scale: s}).Decode()
+			if err != nil {
+				t.Fatalf("alpha %d -> %v: %v", c.alpha, s.Max, err)
+			}
+			if g := hex.EncodeToString(got.(*image.NRGBA).Pix); g != c.want[i] {
+				t.Errorf("alpha %d -> %v:\n got %s\nwant %s", c.alpha, s.Max, g, c.want[i])
+			}
 		}
 	}
 }
