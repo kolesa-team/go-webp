@@ -10,7 +10,7 @@
 #
 #	.github/fuzz/campaign.sh -d duration -o dir [options]
 #
-#   -d duration  wall-clock time of the whole campaign: 24h, 90m, 1h30m,
+#   -d duration  wall-clock time of the whole campaign: 21h, 90m, 1h30m,
 #                3600s or 3600; at most 24h, anything longer is refused
 #   -o dir       output directory, outside the checkout (created if need
 #                be). Running the script again with the same directory
@@ -24,27 +24,39 @@
 #   -f regexp    only the targets whose "<package>.<Target>" matches this
 #                extended regexp
 #   -j cores     cores to use (default: all that nproc counts)
-#   -w workers   fuzzing workers per go test process, its -parallel
-#                (default 4)
+#   -w workers   fuzzing workers per go test process, its -parallel, at
+#                least (default 4)
 #   -s dir       start the corpora from those in dir: an earlier campaign's
 #                output directory, or a fuzz cache, $(go env GOCACHE)/fuzz
 #   -n           print the plan and exit, without writing anything
 #
-# The targets are those targets.sh lists for this machine's GOOS and
-# GOARCH: the copy in the checkout being fuzzed, else the one next to this
-# script (so a release branch cut before targets.sh existed can be fuzzed
-# with -C). With -t all the core targets share 75% of the time equally and
-# the others the rest; the time of a target is split between a run without
-# tags and, with -p, a run with -tags purego.
+# The machine is lent for 24 hours in all, so the 24 hours bound every
+# campaign on it together. A campaign started with -s from an earlier
+# campaign's output directory counts the duration of that campaign, and of
+# the ones it continued, in full (they can still be resumed), and refuses a
+# -d that would take the sum past 24 hours.
+#
+# The targets are those targets.sh lists for this machine's GOOS, GOARCH
+# and cgo setting: the copy in the checkout being fuzzed, else the one next
+# to this script (so a release branch cut before targets.sh existed can be
+# fuzzed with -C). With -t all the core targets share 75% of the time
+# equally and the others the rest; the time of a target is split between a
+# run without tags and, with -p, a run with -tags purego.
 #
 # The script runs about cores/workers go test -fuzz processes at once, each
-# with -parallel workers, so that the workers add up to the cores. It starts
-# the core targets first, never runs one target in two processes at once,
-# and gives each job its planned fuzzing time scaled to fit the time left,
-# counting the time a job spends besides fuzzing (the build and the start:
-# at first a guess of 30 s, less in a short campaign, then the average
-# measured). At the end of the duration it
-# stops whatever still runs: the campaign takes no more than the duration,
+# with -parallel workers, so that the workers add up to the cores; when the
+# core targets do not fill whole rounds of processes, it runs fewer, wider
+# processes, so that they do. It starts the core targets first and never
+# runs one target in two processes at once. The plan gives each target the
+# time that lets every job finish within the duration when the jobs are
+# started in that order, counting the time a job spends besides fuzzing
+# (the build and the start: at first a guess of 30 s, less in a short
+# campaign); a core target that would get more than that has its time cut,
+# and the other targets get what this frees. Each job then starts with its
+# planned time, scaled down as little as possible when the jobs still to
+# run would no longer fit in the time left (the measured average of that
+# other time replaces the guess). At the end of the duration it stops
+# whatever still runs: the campaign takes no more than the duration,
 # however often it is resumed.
 #
 # A job that finds a failing input ends; the campaign goes on with the
@@ -60,10 +72,11 @@
 # stop it with SIGKILL: its go test processes would go on running (the next
 # run stops them).
 #
-# Exit status: 0 when every job fuzzed without a failure; 1 when a job
-# found a failing input or failed (the gate fails); 3 when the time ran out
-# before every job could run; 128 + the signal number when stopped by a
-# signal; 2 for a usage or setup error.
+# Exit status: 0 when every job fuzzed at least 90% of its planned time
+# without a failure; 1 when a job found a failing input or failed (the gate
+# fails); 3 when some job did not get 90% of its time (the gate does not
+# pass either); 128 + the signal number when stopped by a signal; 2 for a
+# usage or setup error.
 #
 # The output directory:
 #
@@ -87,7 +100,21 @@
 #
 #	git clone https://github.com/kolesa-team/go-webp.git && cd go-webp
 #	git worktree add ../release origin/release/v2.2.0
-#	.github/fuzz/campaign.sh -C ../release -d 24h -o ~/fuzz-v2.2.0 -p 10
+#	.github/fuzz/campaign.sh -C ../release -n -d 21h -o ~/fuzz-v2.2.0 -p 10
+#	.github/fuzz/campaign.sh -C ../release -d 21h -o ~/fuzz-v2.2.0 -p 10
+#
+# 21h, not 24h: the machine is lent for 24 hours in all, and the rest of
+# the day is for the setup, the anim_raw replay of the corpus and a re-run
+# of the targets a fix touches. Keep the corpus for the next campaigns:
+#
+#	tar -C ~/fuzz-v2.2.0/gocache -czf ~/corpus-v2.2.0.tgz fuzz
+#
+# After a fix of something the campaign found, fuzz the affected targets
+# again on the new commit, from the corpus of the first campaign, in a new
+# directory and in the time left of the 24 hours (here 3h at most):
+#
+#	.github/fuzz/campaign.sh -C ../release -d 2h -o ~/fuzz-v2.2.0-fix1 \
+#	    -s ~/fuzz-v2.2.0 -f '^(decoder|internal/vp8l)\.'
 #
 # To reproduce a failure, copy the failing inputs into the checkout and run
 # the target's seed corpus, which includes them:
@@ -327,6 +354,8 @@ if [[ ${conf_exists} == true && ${dry} == false ]]; then
   WORKERS=$(conf_get workers)
   MODULE=$(conf_get module)
   COMMIT=$(conf_get commit)
+  PRIOR=$(conf_get prior)
+  [[ ${PRIOR} =~ ^[0-9]+$ ]] || PRIOR=0
   if [[ -n ${opt_d} ]]; then
     d=$(parse_duration "${opt_d}") || die "invalid duration ${opt_d}"
     check_same -d "${d}s" "${DURATION}s"
@@ -352,6 +381,31 @@ else
   fi
   if [[ ${DURATION} -lt 10 ]]; then
     die "a duration of ${opt_d} is too short"
+  fi
+  # The corpora to start from: an earlier campaign's, or a fuzz cache.
+  SEED=
+  if [[ -n ${opt_s} ]]; then
+    SEED=${opt_s}
+    if [[ -f ${opt_s}/campaign.conf ]]; then
+      SEED=${opt_s}/gocache/fuzz
+    fi
+    [[ -d ${SEED} ]] || die "no corpus in ${opt_s}"
+  fi
+  # The campaigns this one continues: their durations count against the
+  # machine's 24 hours too.
+  PRIOR=0
+  if [[ -n ${opt_s} && -f ${opt_s}/campaign.conf ]]; then
+    p_duration=$(sed -n 's/^duration=//p' "${opt_s}/campaign.conf" | head -n 1)
+    p_prior=$(sed -n 's/^prior=//p' "${opt_s}/campaign.conf" | head -n 1)
+    [[ ${p_duration} =~ ^[0-9]+$ ]] || die "cannot read the duration of the campaign in ${opt_s}"
+    [[ ${p_prior} =~ ^[0-9]+$ ]] || p_prior=0
+    PRIOR=$((p_prior + p_duration))
+  fi
+  if [[ $((PRIOR + DURATION)) -gt ${MAX_SECONDS} ]]; then
+    if [[ ${PRIOR} -ge ${MAX_SECONDS} ]]; then
+      die "${opt_s} and the campaigns it continues have planned all of the machine's 24h (${PRIOR} s): no time is left for another"
+    fi
+    die "${opt_s} and the campaigns it continues have planned ${PRIOR} s of the machine's 24h: -d may be at most $((MAX_SECONDS - PRIOR)) s, not ${opt_d}"
   fi
   TIER=${opt_t:-all}
   case ${TIER} in
@@ -402,11 +456,18 @@ head_commit() {
 
 # ---- The plan.
 
-# slots N prints how many go test processes run at once for N targets:
-# cores/workers, at least one, and no more than there are targets (one
-# target never runs in two processes at once).
+# slots N NCORE prints how many go test processes run at once for N
+# targets of which NCORE are core targets: cores/workers, at least one, and
+# no more than there are targets (one target never runs in two processes at
+# once). When the core targets need more than one round of processes, fewer
+# and wider processes run them, so that the last round is not left half
+# empty: 14 core targets on 12 slots run as 2 rounds of 7, not 12 and then
+# 2 while 10 slots idle. With other targets, these fill what the core
+# rounds leave, and the number is the fewest that still run the core
+# targets in as many rounds; with core targets only, it is the number that
+# leaves the least of the rounds empty (14 on 4 slots: 7 rounds of 2).
 slots() {
-  local w=${WORKERS} s
+  local w=${WORKERS} s r c idle least
   if [[ ${w} -gt ${CORES} ]]; then
     w=${CORES}
   fi
@@ -414,74 +475,235 @@ slots() {
   if [[ ${s} -gt $1 ]]; then
     s=$1
   fi
+  if [[ $2 -gt ${s} && $2 -lt $1 ]]; then
+    r=$((($2 + s - 1) / s))
+    s=$((($2 + r - 1) / r))
+  elif [[ $2 -gt ${s} ]]; then
+    # The empty part of the rounds, in thousandths.
+    least=1000
+    for ((c = s; c >= 1; c--)); do
+      r=$((($2 + c - 1) / c))
+      idle=$(((c * r - $2) * 1000 / (c * r)))
+      if [[ ${idle} -lt ${least} ]]; then
+        least=${idle}
+        s=${c}
+      fi
+    done
+  fi
   printf '%d\n' "${s}"
 }
+
+# SIM_AWK simulates how the loop at the end of this script runs the jobs:
+# a slot that frees takes the first job, in plan order, whose target is not
+# running on another slot. makespan() returns the time at which the last
+# of the jobs to start ends (the running ones end when they end), given
+#   S                   the number of slots;
+#   bfree[k], bkey[k]   slot k runs target bkey[k] for bfree[k] more
+#                       seconds (0 and "" for a free slot);
+#   nj, jk[i], jl[i]    the jobs to start, in plan order: their target and
+#                       length, the time besides fuzzing included.
+readonly SIM_AWK='
+function makespan(   k, i, best, T, pick, nxt, key, first, left, mk) {
+  split("", sfr); split("", sky); split("", until); split("", on); split("", done)
+  mk = 0
+  for (k = 0; k < S; k++) {
+    sfr[k] = bfree[k] + 0
+    sky[k] = bkey[k]
+    if (sky[k] != "") { until[sky[k]] = sfr[k]; on[sky[k]] = k }
+  }
+  first = 1
+  left = nj
+  while (left > 0) {
+    best = 0
+    for (k = 1; k < S; k++) if (sfr[k] < sfr[best]) best = k
+    T = sfr[best]
+    pick = 0
+    for (i = first; i <= nj; i++) {
+      if (i in done) continue
+      key = jk[i]
+      if ((key in until) && until[key] > T && on[key] != best) continue
+      pick = i
+      break
+    }
+    if (!pick) {
+      # Nothing it may start: the slot waits for the next one to free.
+      nxt = -1
+      for (k = 0; k < S; k++) if (sfr[k] > T && (nxt < 0 || sfr[k] < nxt)) nxt = sfr[k]
+      if (nxt < 0) return 1e18
+      sfr[best] = nxt
+      continue
+    }
+    done[pick] = 1
+    left--
+    while (first <= nj && (first in done)) first++
+    sfr[best] = T + jl[pick]
+    sky[best] = jk[pick]
+    until[jk[pick]] = sfr[best]
+    on[jk[pick]] = best
+    if (sfr[best] > mk) mk = sfr[best]
+  }
+  return mk
+}'
+
+# PLAN_AWK reads "<package>.<Target> <class> <has a purego run: 0 or 1>"
+# per target and prints "<core seconds> <other seconds>", the fuzzing time
+# of a core and of another target (its purego run included), or "short"
+# when the duration is too short. The time of the slots (S slots of W
+# seconds, less G per job) goes C% to the core targets and the rest to the
+# others; then a core target gets at most what lets the core jobs, run
+# first, end within W, and the other targets the most that lets all the
+# jobs end within W, as SIM_AWK runs them.
+# shellcheck disable=SC2016 # an awk program
+readonly PLAN_AWK='
+{ n++; tk[n] = $1; tcl[n] = $2; tpu[n] = $3; if ($2 == "core") nc++; else no++ }
+function pure_part(t, pu,   p) {
+  p = 0
+  if (P > 0 && pu) { p = int(t * P / 100); if (p < MIN) p = 0 }
+  return p
+}
+function build(tc, to, coreonly,   pass, cls, i, t, p) {
+  nj = 0
+  for (pass = 1; pass <= 4; pass++) {
+    cls = (pass <= 2) ? "core" : "other"
+    if (coreonly && cls == "other") break
+    for (i = 1; i <= n; i++) {
+      if (tcl[i] != cls) continue
+      t = (cls == "core") ? tc : to
+      p = pure_part(t, tpu[i])
+      if (pass % 2 == 1) { if (t - p > 0) { nj++; jk[nj] = tk[i]; jl[nj] = t - p + G } }
+      else if (p > 0) { nj++; jk[nj] = tk[i]; jl[nj] = p + G }
+    }
+  }
+}
+function fits(tc, to, coreonly) { build(tc, to, coreonly); return makespan() <= W }
+# most_core(lo, hi, to, coreonly): the largest core time in [lo, hi] that
+# fits, lo fitting; most_other likewise for the other time.
+function most_core(lo, hi, to, coreonly,   mid) {
+  if (fits(hi, to, coreonly)) return hi
+  while (hi - lo > 1) { mid = int((lo + hi) / 2); if (fits(mid, to, coreonly)) lo = mid; else hi = mid }
+  return lo
+}
+function most_other(lo, hi, tc,   mid) {
+  if (fits(tc, hi, 0)) return hi
+  while (hi - lo > 1) { mid = int((lo + hi) / 2); if (fits(tc, mid, 0)) lo = mid; else hi = mid }
+  return lo
+}
+END {
+  for (k = 0; k < S; k++) { bfree[k] = 0; bkey[k] = "" }
+  npj = 0
+  for (i = 1; i <= n; i++) if (P > 0 && tpu[i]) npj++
+  usable = S * W - (n + npj) * G
+  if (nc > 0 && no > 0) {
+    tc = int(usable * C / 100 / nc)
+    to = int(usable * (100 - C) / 100 / no)
+  } else {
+    tc = int(usable / n)
+    to = tc
+  }
+  if (tc < MIN || to < MIN) { print "short"; exit }
+  if (nc > 0) {
+    if (!fits(MIN, MIN, 1)) { print "short"; exit }
+    tc = most_core(MIN, tc, MIN, 1)
+  }
+  if (no > 0) {
+    # At most the time the core jobs leave of the slots.
+    build(tc, MIN, 1)
+    load = 0
+    for (i = 1; i <= nj; i++) load += jl[i]
+    hi = int((S * W - load) / no)
+    if (hi < to) hi = to
+    if (fits(tc, MIN, 0)) to = most_other(MIN, hi, tc)
+    else if (nc > 0 && fits(MIN, MIN, 0)) { tc = most_core(MIN, tc, MIN, 0); to = MIN }
+    else { print "short"; exit }
+  }
+  print tc, to
+}'
+
+# FIT_AWK reads "busy <slot> <seconds> <package>.<Target>" per running job
+# and "job <package>.<Target> <seconds>" per job to start, in plan order,
+# and prints three numbers: the largest factor f, in ten-thousandths and
+# at most 10000, such that the jobs fit in L seconds when each runs for f
+# times its seconds (at least MIN) plus OV (-1 when not even MIN each
+# fits); and at that factor, when the last job ends and the sum of the
+# jobs' lengths.
+# shellcheck disable=SC2016 # an awk program
+readonly FIT_AWK='
+$1 == "busy" { bfree[$2] = $3; bkey[$2] = $4; next }
+$1 == "job" { nw++; wk[nw] = $2; ww[nw] = $3 }
+function lengths(f,   i, t) {
+  nj = nw
+  for (i = 1; i <= nw; i++) { t = int(f * ww[i]); if (t < MIN) t = MIN; jk[i] = wk[i]; jl[i] = t + OV }
+}
+function fitsf(f) { lengths(f); return makespan() <= L }
+END {
+  for (k = 0; k < S; k++) if (!(k in bfree)) { bfree[k] = 0; bkey[k] = "" }
+  if (fitsf(1)) f = 1
+  else if (!fitsf(0)) f = -1
+  else {
+    lo = 0
+    hi = 1
+    for (it = 0; it < 14; it++) { mid = (lo + hi) / 2; if (fitsf(mid)) lo = mid; else hi = mid }
+    f = lo
+  }
+  lengths((f < 0) ? 0 : f)
+  mk = makespan()
+  busy = 0
+  for (i = 1; i <= nj; i++) busy += jl[i]
+  printf "%d %d %d\n", ((f < 0) ? -1 : int(f * 10000)), mk, busy
+}'
 
 # make_plan writes the plan, one tab-separated line per job: name, class,
 # package, target, tags (- for none) and planned fuzzing seconds.
 make_plan() {
-  local tmp list pure arch pkg target class slug n ncore nother usable each_core each_other t p_time name nslots
-  local -a P_PKG P_TARGET P_CLASS
+  local tmp list pure targets arch cgo pkg target class haspure slug n ncore times t p_time name nslots
   tmp=$(mktemp -d) || die 'cannot make a temporary directory'
   list=${tmp}/list
   pure=${tmp}/purego
+  targets=${tmp}/targets
   local -a args=(-C "${MODULE}" -t "${TIER}")
   if [[ -n ${FILTER} ]]; then
     args+=(-f "${FILTER}")
   fi
   arch=$(go env GOARCH) || die 'go env GOARCH failed'
-  if ! bash "${TARGETS}" "${args[@]}" -a "${arch}" > "${list}"; then
+  # The targets go test builds here: with this machine's cgo setting,
+  # which targets.sh would otherwise set to 1, as on the CI runners.
+  cgo=$(go env CGO_ENABLED) || die 'go env CGO_ENABLED failed'
+  if ! CGO_ENABLED=${cgo} bash "${TARGETS}" "${args[@]}" -a "${arch}" > "${list}"; then
     rm -rf "${tmp}"
     die 'listing the fuzz targets failed'
   fi
   : > "${pure}"
   if [[ ${PUREGO_PCT} -gt 0 ]]; then
-    if ! bash "${TARGETS}" "${args[@]}" -a "${arch}" -T purego > "${pure}"; then
+    if ! CGO_ENABLED=${cgo} bash "${TARGETS}" "${args[@]}" -a "${arch}" -T purego > "${pure}"; then
       rm -rf "${tmp}"
       die 'listing the fuzz targets with -tags purego failed'
     fi
   fi
+  # "<package> <Target> <class> <1 if it has a purego run, else 0>"
+  awk -v p="${PUREGO_PCT}" 'FILENAME == ARGV[1] { pure[$2 " " $3] = 1; next }
+    { print $2, $3, $4, (p > 0 && (($2 " " $3) in pure)) ? 1 : 0 }' "${pure}" "${list}" > "${targets}"
 
-  n=0 ncore=0 nother=0
-  while read -r _ pkg target class; do
-    P_PKG[n]=${pkg}
-    P_TARGET[n]=${target}
-    P_CLASS[n]=${class}
-    n=$((n + 1))
-    if [[ ${class} == core ]]; then
-      ncore=$((ncore + 1))
-    else
-      nother=$((nother + 1))
-    fi
-  done < "${list}"
+  n=$(awk 'END { print NR }' "${targets}")
+  ncore=$(awk '$3 == "core" { c++ } END { print c + 0 }' "${targets}")
   if [[ ${n} -eq 0 ]]; then
     rm -rf "${tmp}"
     die 'no fuzz target to run'
   fi
-  nslots=$(slots "${n}")
+  nslots=$(slots "${n}" "${ncore}")
 
-  # The fuzzing time of all jobs: the slots for the whole duration, less
-  # the stop margin and a guess of each job's build and start.
-  local njobs=${n} npure
-  if [[ ${PUREGO_PCT} -gt 0 ]]; then
-    npure=$(wc -l < "${pure}")
-    njobs=$((n + npure))
+  # The fuzzing time of a core and of another target.
+  times=$(awk '{ print $1 "." $2, $3, $4 }' "${targets}" |
+    LC_ALL=C awk -v S="${nslots}" -v W="$((DURATION - STOP_MARGIN))" -v G="${GUESS}" -v MIN="${MIN_FUZZ}" \
+      -v P="${PUREGO_PCT}" -v C="${CORE_PCT}" "${SIM_AWK} ${PLAN_AWK}")
+  if [[ ${times} == short || -z ${times} ]]; then
+    rm -rf "${tmp}"
+    die "${DURATION} s is too short for ${n} targets run ${nslots} at a time: give a longer -d, fewer targets (-t core, -f) or more cores"
   fi
-  usable=$((nslots * (DURATION - STOP_MARGIN) - njobs * GUESS))
-  if [[ ${ncore} -gt 0 && ${nother} -gt 0 ]]; then
-    each_core=$((usable * CORE_PCT / 100 / ncore))
-    each_other=$((usable * (100 - CORE_PCT) / 100 / nother))
-  else
-    each_core=$((usable / n))
-    each_other=${each_core}
-  fi
+  local each_core=${times% *} each_other=${times#* }
 
   local -a lines_core lines_core_pure lines_other lines_other_pure
-  local i d p
-  for ((i = 0; i < n; i++)); do
-    pkg=${P_PKG[i]}
-    target=${P_TARGET[i]}
-    class=${P_CLASS[i]}
+  local d p
+  while read -r pkg target class haspure; do
     t=${each_other}
     if [[ ${class} == core ]]; then
       t=${each_core}
@@ -493,7 +715,7 @@ make_plan() {
     name=${slug}.${target}
     d=${t}
     p=0
-    if [[ ${PUREGO_PCT} -gt 0 ]] && awk -v p="${pkg}" -v t="${target}" '$2 == p && $3 == t { f = 1 } END { exit !f }' "${pure}"; then
+    if [[ ${haspure} == 1 ]]; then
       p_time=$((t * PUREGO_PCT / 100))
       if [[ ${p_time} -ge ${MIN_FUZZ} ]]; then
         p=${p_time}
@@ -517,9 +739,9 @@ make_plan() {
     fi
     if [[ ${d} -lt ${MIN_FUZZ} && ${d} -gt 0 ]] || [[ ${t} -lt ${MIN_FUZZ} ]]; then
       rm -rf "${tmp}"
-      die "${DURATION} s is too short for ${njobs} jobs run ${nslots} at a time: give a longer -d, fewer targets (-t core, -f) or more cores"
+      die "${DURATION} s is too short for ${n} targets run ${nslots} at a time: give a longer -d, fewer targets (-t core, -f) or more cores"
     fi
-  done
+  done < "${targets}"
   rm -rf "${tmp}"
   # The core targets first, so that a campaign stopped early has spent its
   # time on them.
@@ -545,17 +767,42 @@ elif [[ ${GUESS} -lt ${MIN_FUZZ} ]]; then
   GUESS=${MIN_FUZZ}
 fi
 
-# count_targets prints the number of targets of a plan on standard input.
+# count_targets prints the number of targets of a plan on standard input,
+# and with "core" as its argument the number of core targets.
 count_targets() {
-  awk -F '\t' '!seen[$3 "." $4]++ { n++ } END { print n + 0 }'
+  awk -F '\t' -v c="${1:-}" '(c == "" || $2 == c) && !seen[$3 "." $4]++ { n++ } END { print n + 0 }'
+}
+
+# plan_fit prints how a plan on standard input fits the duration, as
+# FIT_AWK simulates it with no job run yet: "<factor> <end> <busy>".
+plan_fit() {
+  awk -F '\t' '{ print "job", $3 "." $4, $6 }' |
+    LC_ALL=C awk -v S="$1" -v L="$((DURATION - STOP_MARGIN))" -v OV="${GUESS}" -v MIN="${MIN_FUZZ}" "${SIM_AWK} ${FIT_AWK}"
+}
+
+# plan_report prints the plan's slots, end and idle time for the dry run
+# and the log.
+plan_report() {
+  local plan=$1 nt nc ns fit f end busy
+  nt=$(printf '%s\n' "${plan}" | count_targets)
+  nc=$(printf '%s\n' "${plan}" | count_targets core)
+  ns=$(slots "${nt}" "${nc}")
+  fit=$(printf '%s\n' "${plan}" | plan_fit "${ns}")
+  read -r f end busy <<< "${fit}"
+  printf '%s targets (%s core), %s go test processes at once on %s cores (-parallel %s to %s); ' \
+    "${nt}" "${nc}" "${ns}" "${CORES}" "$((CORES / ns))" "$(((CORES + ns - 1) / ns))"
+  printf 'with %s s per job besides fuzzing the jobs end at %s s of %s, the processes busy %s%% of the time\n' \
+    "${GUESS}" "${end}" "$((DURATION - STOP_MARGIN))" "$((busy * 100 / (ns * (DURATION - STOP_MARGIN))))"
+  if [[ ${f} -lt 10000 ]]; then
+    printf 'warning: the plan does not fit (factor %s/10000)\n' "${f}"
+  fi
 }
 
 if [[ ${dry} == true ]]; then
   plan=$(make_plan) || exit 2
-  ntargets=$(printf '%s\n' "${plan}" | count_targets)
-  nslots=$(slots "${ntargets}")
-  printf 'Plan for %s: %s s, tier %s (core %s%%), purego %s%%; %s targets, %s go test processes at once on %s cores\n' \
-    "${MODULE}" "${DURATION}" "${TIER}" "${CORE_PCT}" "${PUREGO_PCT}" "${ntargets}" "${nslots}" "${CORES}"
+  printf 'Plan for %s: %s s, tier %s (core %s%%), purego %s%%\n' \
+    "${MODULE}" "${DURATION}" "${TIER}" "${CORE_PCT}" "${PUREGO_PCT}"
+  plan_report "${plan}"
   printf '%s\n' "${plan}" | awk -F '\t' '{ printf "%-48s %-5s %-6s %7d s\n", $1, $2, $5, $6; s += $6 } END { printf "%d jobs, %d s of fuzzing in all\n", NR, s }'
   exit 0
 fi
@@ -579,15 +826,34 @@ mkdir -p "${OUT}/state/jobs" "${OUT}/logs" "${OUT}/crashers" "${OUT}/gocache" ||
 LOGFILE=${OUT}/campaign.log
 export GOCACHE=${OUT}/gocache
 
-# One campaign per directory at a time.
+# One campaign per directory at a time. The lock holds the pid of the
+# campaign and, on Linux, the id of the boot it runs in.
+boot_id() {
+  cat /proc/sys/kernel/random/boot_id 2> /dev/null || true
+}
+# lock_live PID BOOT: the campaign that took the lock still runs. After a
+# restart, or once that script is gone, the number may belong to any other
+# process (to this very script even): it counts only if it is this boot's
+# and the process runs this script.
+lock_live() {
+  [[ $1 =~ ^[0-9]+$ && $1 != "$$" ]] || return 1
+  local boot
+  boot=$(boot_id)
+  if [[ -n $2 && $2 != "${boot}" ]]; then
+    return 1
+  fi
+  ps -o args= -p "$1" 2> /dev/null | grep -qF -- "${prog}"
+}
 LOCK=${OUT}/state/lock
 if ! mkdir "${LOCK}" 2> /dev/null; then
   other=$(cat "${LOCK}/pid" 2> /dev/null || true)
-  if [[ -n ${other} ]] && kill -0 "${other}" 2> /dev/null; then
-    die "another campaign (pid ${other}) is running in ${OUT}"
+  if lock_live "${other}" "$(cat "${LOCK}/boot" 2> /dev/null || true)"; then
+    die "another campaign (pid ${other}) is running in ${OUT} (if it is not, remove ${LOCK})"
   fi
+  say "taking over the lock of an earlier session (pid ${other:-unknown}), which no longer runs"
 fi
 echo "$$" > "${LOCK}/pid" || die "cannot write ${LOCK}/pid"
+boot_id > "${LOCK}/boot"
 
 HEAD=$(head_commit)
 if [[ ${conf_exists} == false ]]; then
@@ -607,21 +873,19 @@ if [[ ${conf_exists} == false ]]; then
     echo "workers=${WORKERS}"
     echo "module=${MODULE}"
     echo "commit=${HEAD}"
+    echo "prior=${PRIOR}"
     echo "started=${started}"
   } > "${OUT}/campaign.conf.tmp" || die "cannot write ${OUT}/campaign.conf"
   mv "${OUT}/campaign.conf.tmp" "${OUT}/campaign.conf" || die "cannot write ${OUT}/campaign.conf"
   COMMIT=${HEAD}
   echo 0 > "${OUT}/state/consumed"
-  if [[ -n ${opt_s} ]]; then
-    src=${opt_s}
-    if [[ -d ${opt_s}/gocache/fuzz ]]; then
-      src=${opt_s}/gocache/fuzz
-    fi
-    [[ -d ${src} ]] || die "no corpus in ${opt_s}"
+  if [[ -n ${SEED} ]]; then
     mkdir -p "${GOCACHE}/fuzz" || die "cannot make ${GOCACHE}/fuzz"
-    cp -R "${src}/." "${GOCACHE}/fuzz/" || die "cannot copy the corpora of ${src}"
-    say "corpora copied from ${src}"
+    cp -R "${SEED}/." "${GOCACHE}/fuzz/" || die "cannot copy the corpora of ${SEED}"
+    say "corpora copied from ${SEED}"
   fi
+  report=$(plan_report "${plan}")
+  say "plan: ${report//$'\n'/ }"
 elif [[ ${HEAD} != "${COMMIT}" ]]; then
   rm -rf "${LOCK}"
   die "the checkout is at ${HEAD}, the campaign in ${OUT} started at ${COMMIT}: one campaign fuzzes one commit; use another directory"
@@ -698,7 +962,8 @@ while IFS=$'\t' read -r name class pkg target tags planned; do
 done < "${OUT}/plan.tsv"
 [[ ${NJ} -gt 0 ]] || die "${OUT}/plan.tsv has no jobs"
 ntargets=$(count_targets < "${OUT}/plan.tsv")
-SLOTS=$(slots "${ntargets}")
+ncoretargets=$(count_targets core < "${OUT}/plan.tsv")
+SLOTS=$(slots "${ntargets}" "${ncoretargets}")
 # The cores, spread over the slots: the workers of the processes running
 # at once add up to them.
 declare -a S_JOB S_PAR
@@ -739,9 +1004,14 @@ collect_crashers() {
   printf '%d\n' "${c}"
 }
 
+# had_time J: J has fuzzed at least 90% of its planned time.
+had_time() {
+  [[ $((J_FUZZ[$1] * 10)) -ge $((J_PLAN[$1] * 9)) ]]
+}
+
 # finish_job J STATUS_CODE WALL records the end of J's run.
 finish_job() {
-  local j=$1 rc=$2 wall=$3 log parsed el ex seen c status
+  local j=$1 rc=$2 wall=$3 log parsed el ex seen c status ended=false
   log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log
   parsed=$(parse_log "${log}")
   read -r el ex seen <<< "${parsed}"
@@ -756,6 +1026,7 @@ finish_job() {
       *)
         if [[ ${rc} -eq 0 && ${seen} -eq 1 ]]; then
           status=ok
+          ended=true
         else
           status=fail
         fi
@@ -766,10 +1037,22 @@ finish_job() {
   J_FUZZ[j]=$((J_FUZZ[j] + el))
   J_EXECS[j]=$((J_EXECS[j] + ex))
   J_CRASH[j]=$((J_CRASH[j] + c))
-  # Stopped before it fuzzed at all: it has not run.
-  if [[ (${status} == cut || ${status} == stopped) && ${J_FUZZ[j]} -eq 0 ]]; then
-    status=pending
-  fi
+  # A job without a failure is ok once it has had its time (90% of the
+  # plan), however its last run ended. Short: it ran all the time it was
+  # given, but the campaign could give it no more.
+  case ${status} in
+    ok | cut | stopped)
+      if had_time "${j}"; then
+        status=ok
+      elif [[ ${status} == ok ]]; then
+        status=short
+      elif [[ ${J_FUZZ[j]} -eq 0 ]]; then
+        # Stopped before it fuzzed at all: it has not run.
+        status=pending
+      fi
+      ;;
+    *) ;;
+  esac
   J_STATUS[j]=${status}
   J_PID[j]=0
   save_job "${j}"
@@ -782,7 +1065,7 @@ finish_job() {
   fi
   say "${msg}"
   # The time a job spends besides fuzzing, for the jobs still to start.
-  if [[ ${status} == ok && ${wall} -ge ${el} ]]; then
+  if [[ ${ended} == true && ${c} -eq 0 && ${wall} -ge ${el} ]]; then
     OV_SUM=$((OV_SUM + wall - el))
     OV_N=$((OV_N + 1))
     set_overhead
@@ -903,8 +1186,10 @@ write_summary() {
     st=${J_STATUS[j]}
     total_fuzz=$((total_fuzz + J_FUZZ[j]))
     total_execs=$((total_execs + J_EXECS[j]))
+    # Only ok passes: a target that did not get its time is not done
+    # (short, cut, stopped, pending), and the gate does not pass on it.
     case ${st} in
-      ok | cut) n_ok=$((n_ok + 1)) ;;
+      ok) n_ok=$((n_ok + 1)) ;;
       crash | fail | timeout) n_fail=$((n_fail + 1)) ;;
       *) n_open=$((n_open + 1)) ;;
     esac
@@ -912,9 +1197,9 @@ write_summary() {
   if [[ ${n_fail} -gt 0 ]]; then
     verdict="FAILED: ${n_fail} of ${NJ} jobs found a failing input or failed"
   elif [[ ${n_open} -gt 0 ]]; then
-    verdict="INCOMPLETE: ${n_open} of ${NJ} jobs have not run their time (resume, or start a longer campaign)"
+    verdict="INCOMPLETE: ${n_open} of ${NJ} jobs have not had 90% of their time (resume, or fuzz their targets again in a new campaign with -s and -f)"
   else
-    verdict="PASSED: all ${NJ} jobs fuzzed without a failure"
+    verdict="PASSED: all ${NJ} jobs fuzzed at least 90% of their time without a failure"
   fi
   {
     echo "# Fuzz campaign"
@@ -925,6 +1210,9 @@ write_summary() {
     echo "- CPU: ${cpu}; ${CORES} of ${allcpu} cores, ${SLOTS} go test processes at once; memory ${mem}"
     echo "- SIMD: ${simd}"
     echo "- Plan: tier ${TIER} (core ${CORE_PCT}%), purego ${PUREGO_PCT}%${FILTER:+, targets matching \`${FILTER}\`}; ${DURATION} s"
+    if [[ ${PRIOR} -gt 0 ]]; then
+      echo "- Continues earlier campaigns of ${PRIOR} s on this machine (-s): $((PRIOR + DURATION)) s of its 24 hours in all"
+    fi
     echo "- Time used: ${used} s of ${DURATION} s; fuzzed ${total_fuzz} s in all jobs, ${total_execs} executions"
     echo "- Result: **${verdict}**"
     echo
@@ -941,10 +1229,12 @@ write_summary() {
       echo "\`go test -run '^<Target>\$' ./<package>\` in the checkout."
     fi
     echo
-    echo "Statuses: ok, fuzzed its time; cut, stopped at the end of the campaign's time; crash, found"
-    echo "failing inputs; fail, failed without one (a build error, a failing seed; see its log);"
-    echo "timeout, ran ${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal (resumes);"
-    echo "pending, not run yet."
+    echo "Statuses: ok, fuzzed at least 90% of its planned time without a failure; short, ran"
+    echo "all the time it was given, but that was less than 90% of its plan (the campaign fell"
+    echo "behind); cut, stopped at the end of the campaign's time before 90% of its plan; crash,"
+    echo "found failing inputs; fail, failed without one (a build error, a failing seed; see its"
+    echo "log); timeout, ran ${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal"
+    echo "before 90% of its plan (resumes); pending, not run yet. Only ok passes."
   } > "${md}.tmp" && mv "${md}.tmp" "${md}"
   RESULT_FAIL=${n_fail}
   RESULT_OPEN=${n_open}
@@ -992,18 +1282,24 @@ trap cleanup EXIT
 
 say "campaign in ${OUT}: ${MODULE} at ${COMMIT}, ${NJ} jobs, ${SLOTS} at once on ${CORES} cores; ${remaining} s left of ${DURATION} s"
 
-# resumable J: J has fuzzing time left to run.
+# resumable J: J has fuzzing time left to run: at least the shortest run,
+# or less but without it J has not had 90% of its time (then it runs for
+# the shortest run).
 resumable() {
+  local rest=$((J_PLAN[$1] - J_FUZZ[$1]))
   case ${J_STATUS[$1]} in
-    pending | stopped | cut) [[ $((J_PLAN[$1] - J_FUZZ[$1])) -ge ${MIN_FUZZ} ]] ;;
+    pending | stopped | cut | short)
+      [[ ${rest} -ge ${MIN_FUZZ} ]] || { [[ ${rest} -gt 0 ]] && ! had_time "$1"; }
+      ;;
     *) return 1 ;;
   esac
 }
 
-# A stopped job that has fuzzed nearly all its time is done.
+# A job that has fuzzed all its time but a few seconds, and at least 90%
+# of it, is done.
 for ((j = 0; j < NJ; j++)); do
   case ${J_STATUS[j]} in
-    stopped | cut)
+    stopped | cut | short)
       if ! resumable "${j}"; then
         J_STATUS[j]=ok
         save_job "${j}"
@@ -1096,33 +1392,43 @@ while :; do
       if [[ ${pick} -lt 0 ]]; then
         break
       fi
-      # Its planned time, scaled down when the jobs still to run would not
-      # fit in the time left (the slots' remaining time, less what the
-      # running jobs still need and each job's overhead).
-      left=$((STOP_AT - t))
-      need=0
-      npend=0
-      for ((j = 0; j < NJ; j++)); do
-        if [[ ${J_TRIED[j]} == false ]] && resumable "${j}"; then
-          need=$((need + J_PLAN[j] - J_FUZZ[j]))
-          npend=$((npend + 1))
-        fi
-      done
-      busy_left=0
-      for ((m = 0; m < SLOTS; m++)); do
-        i=${S_JOB[m]}
-        if [[ ${i} -ge 0 ]]; then
-          r=$((J_START[i] + J_FZ[i] + OVERHEAD - t))
-          if [[ ${r} -gt 0 ]]; then
-            busy_left=$((busy_left + r))
+      # Its planned time, scaled down as little as possible when the jobs
+      # still to run would not fit in the time left: by the same factor
+      # for each, so that the jobs that start last are not the ones left
+      # short. FIT_AWK runs them as this loop does, with the measured
+      # time a job spends besides fuzzing.
+      now=${SECONDS}
+      left=$((STOP_AT - now))
+      if [[ ${left} -lt $((MIN_FUZZ + OVERHEAD)) ]]; then
+        out_of_time=true
+        break
+      fi
+      fit=$({
+        for ((m = 0; m < SLOTS; m++)); do
+          i=${S_JOB[m]}
+          if [[ ${i} -ge 0 ]]; then
+            r=$((J_START[i] + J_FZ[i] + OVERHEAD - now))
+            if [[ ${r} -lt 1 ]]; then
+              r=1
+            fi
+            printf 'busy %d %d %s.%s\n' "${m}" "${r}" "${J_PKG[i]}" "${J_TARGET[i]}"
           fi
-        fi
-      done
-      capacity=$((SLOTS * left - busy_left - npend * OVERHEAD))
+        done
+        for ((j = 0; j < NJ; j++)); do
+          if [[ ${J_TRIED[j]} == false ]] && resumable "${j}"; then
+            printf 'job %s.%s %d\n' "${J_PKG[j]}" "${J_TARGET[j]}" "$((J_PLAN[j] - J_FUZZ[j]))"
+          fi
+        done
+      } | LC_ALL=C awk -v S="${SLOTS}" -v L="${left}" -v OV="${OVERHEAD}" -v MIN="${MIN_FUZZ}" "${SIM_AWK} ${FIT_AWK}")
+      factor=${fit%% *}
+      [[ ${factor} =~ ^-?[0-9]+$ ]] || factor=10000
       want=$((J_PLAN[pick] - J_FUZZ[pick]))
       fz=${want}
-      if [[ ${need} -gt 0 && ${capacity} -lt ${need} ]]; then
-        fz=$((want * capacity / need))
+      if [[ ${factor} -lt 0 ]]; then
+        # Even the shortest runs do not fit: each gets the shortest.
+        fz=${MIN_FUZZ}
+      elif [[ ${factor} -lt 10000 ]]; then
+        fz=$((want * factor / 10000))
       fi
       if [[ ${fz} -gt $((left - OVERHEAD)) ]]; then
         fz=$((left - OVERHEAD))
@@ -1130,10 +1436,6 @@ while :; do
       # Every target is worth a short run rather than none.
       if [[ ${fz} -lt ${MIN_FUZZ} ]]; then
         fz=${MIN_FUZZ}
-      fi
-      if [[ ${left} -lt $((MIN_FUZZ + OVERHEAD)) ]]; then
-        out_of_time=true
-        break
       fi
       launch_job "${pick}" "${k}" "${fz}"
       running=$((running + 1))

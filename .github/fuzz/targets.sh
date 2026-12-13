@@ -24,7 +24,10 @@
 # A target is a top-level func FuzzXxx(f *testing.F) in a test file that go
 # list selects for the GOOS, GOARCH and tags, so build constraints apply:
 # FuzzEncodeLevelsMatchGo is listed for amd64 only, FuzzEncodeNEONMatchesGo
-# for arm64 only, and neither with the purego tag.
+# for arm64 only, and neither with the purego tag. Files that need cgo count
+# unless CGO_ENABLED=0 is set: listing another architecture than the
+# machine's would otherwise drop them, though the CI runners of both build
+# with cgo.
 #
 # Without -f, the listing fails (exit status 1, a message on standard
 # error) when it selects no target, or when a package of CORE_PACKAGES has
@@ -144,7 +147,7 @@ trap 'rm -f "${list}"' EXIT
 module=$(go list -m)
 for arch in ${archs}; do
   # One "<import path><tab><test file>" line per test file.
-  GOARCH=${arch} go list ${tags:+-tags "${tags}"} \
+  GOARCH=${arch} CGO_ENABLED=${CGO_ENABLED:-1} go list ${tags:+-tags "${tags}"} \
     -f '{{range .TestGoFiles}}{{$.ImportPath}}{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$.ImportPath}}{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' \
     ./... |
     while IFS=$'\t' read -r importpath file; do
