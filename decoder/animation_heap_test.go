@@ -170,10 +170,12 @@ func animTransformed(side, n int) []byte {
 
 // animLossyAlpha returns an animation of n key frames of side x side,
 // each a gray lossy picture (encoded once) with an alpha plane coded
-// losslessly with a predictor, a cross-colour transform and meta Huffman
-// codes (vp8lLayout without its header): the working memory of its
-// alpha decoder is that of a lossless frame of the same size.
-func animLossyAlpha(t testing.TB, side, n int) []byte {
+// losslessly with the transforms and coding tools of layout (vp8lLayout
+// without its header; with a predictor, a cross-colour transform and meta
+// Huffman codes, the working memory of its alpha decoder is that of a
+// lossless frame of the same size). With levels its ALPH header claims
+// quantized levels, so that alpha dithering keeps the whole plane.
+func animLossyAlpha(t testing.TB, side, n int, levels bool, layout ...string) []byte {
 	img := image.NewYCbCr(image.Rect(0, 0, side, side), image.YCbCrSubsampleRatio420)
 	for _, p := range [][]byte{img.Y, img.Cb, img.Cr} {
 		for i := range p {
@@ -193,7 +195,11 @@ func animLossyAlpha(t testing.TB, side, n int) []byte {
 	if string(vp8[:4]) != "VP8 " {
 		t.Fatalf("the encoder wrote %q", vp8[:4])
 	}
-	alph := append([]byte{1}, vp8lLayout(side, side, "pred", "cross", "meta")[5:]...)
+	hdr := byte(1) // lossless
+	if levels {
+		hdr |= 0x10
+	}
+	alph := append([]byte{hdr}, vp8lLayout(side, side, layout...)[5:]...)
 	frame := append(riffChunk("ALPH", alph), vp8...)
 	frames := make([][]byte, n)
 	for i := range frames {
@@ -257,7 +263,14 @@ func heapPeak(f func()) (peak, allocated uint64) {
 //     which such an arena kept growing (canvas + 478 MB);
 //   - "lossy+alpha": 4 lossy frames of 16383x16383 with an alpha plane
 //     coded losslessly with the same transforms, whose working memory
-//     came from the pool of package vp8l (canvas + 816 MB).
+//     came from the pool of package vp8l (canvas + 816 MB);
+//   - "lossy+alpha, dithered": 4 lossy frames of 16383x16383 with an
+//     alpha plane coded losslessly with subtract green and quantized,
+//     decoded with alpha dithering, which needs the whole plane (256
+//     MiB): it is kept from frame to frame (canvas + 282 MB), where a
+//     plane for each frame piled up its garbage and that of the bands it
+//     grows from (canvas + 1100 MB). The bound is the canvas, the plane
+//     and 32 MiB.
 //
 // It needs a 64-bit heap of 2 GB, and runs without -short and without
 // the race detector (about 40 s).
@@ -267,21 +280,25 @@ func TestAnimationHeapPeak(t *testing.T) {
 	}
 	const side = 16384
 	for _, c := range []struct {
-		name string
-		side int
-		data func() []byte
-		same bool // the frames are the same
+		name  string
+		side  int
+		data  func() []byte
+		same  bool // the frames are the same
+		o     *Options
+		plane uint64 // the alpha plane that the decoder keeps
 	}{
-		{"transforms", side, func() []byte { return animTransformed(side, 4) }, true},
+		{"transforms", side, func() []byte { return animTransformed(side, 4) }, true, nil, 0},
 		{"palette", side, func() []byte {
 			l := []string{"pred", "cross", "pal256", "meta"}
 			return animLayouts(side, l, l, l, l)
-		}, true},
+		}, true, nil, 0},
 		{"order", side, func() []byte {
 			return animLayouts(side, []string{"pred"}, []string{"pred", "cross"},
 				[]string{"pal256", "pred", "cross", "meta"}, []string{"pred", "cross", "pal256", "meta"})
-		}, false},
-		{"lossy+alpha", side - 1, func() []byte { return animLossyAlpha(t, side-1, 4) }, true},
+		}, false, nil, 0},
+		{"lossy+alpha", side - 1, func() []byte { return animLossyAlpha(t, side-1, 4, false, "pred", "cross", "meta") }, true, nil, 0},
+		{"lossy+alpha, dithered", side - 1, func() []byte { return animLossyAlpha(t, side-1, 4, true, "green") }, true,
+			&Options{AlphaDitheringStrength: 100}, (side - 1) * (side - 1)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			canvas := int64(4 * c.side * c.side)
@@ -289,7 +306,7 @@ func TestAnimationHeapPeak(t *testing.T) {
 			var got []uint32
 			start := time.Now()
 			peak, allocated := heapPeak(func() {
-				a, err := NewAnimationDecoder(bytes.NewReader(data), nil)
+				a, err := NewAnimationDecoder(bytes.NewReader(data), c.o)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -316,8 +333,12 @@ func TestAnimationHeapPeak(t *testing.T) {
 					t.Fatalf("the frames differ: %x", got)
 				}
 			}
-			if limit := uint64(canvas + 256<<20); peak > limit {
-				t.Errorf("heap peak %d bytes (canvas + %d MiB), over canvas + 256 MiB", peak, (int64(peak)-canvas)>>20)
+			limit := uint64(canvas + 256<<20)
+			if c.plane > 0 {
+				limit = uint64(canvas) + c.plane + 32<<20
+			}
+			if peak > limit {
+				t.Errorf("heap peak %d bytes (canvas + %d MiB), over %d (canvas + %d MiB)", peak, (int64(peak)-canvas)>>20, limit, (int64(limit)-canvas)>>20)
 			}
 		})
 	}
