@@ -806,7 +806,8 @@ func animBomb844(t testing.TB) []byte {
 // 84-byte animation of a 65536x65535 canvas, refused by MaxPixels; and
 // 70 000 frames of 1x1, refused by MaxFrames. None allocates a canvas or
 // anything near it: Animation allocates no pixel. With NoLimit the first
-// two are accepted, still without a canvas.
+// two are accepted, still without a canvas (but for the canvas of the
+// second on 32-bit targets, above the allocation cap).
 func TestAnimationBombs(t *testing.T) {
 	const mb = 1 << 20
 	side := int64(16383)
@@ -850,6 +851,14 @@ func TestAnimationBombs(t *testing.T) {
 			}
 			if c.want != nil {
 				animLimitErr(t, msg, a, err, *c.want)
+				continue
+			}
+			if f := d.GetFeatures(); pipeline.CheckImageSize(f.Width, f.Height) != nil {
+				// On 32-bit targets the canvas of the 84-byte file is
+				// above the allocation cap: refused as Decode refuses it.
+				if a != nil || status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+					t.Fatalf("%s: %v, want VP8_STATUS_OUT_OF_MEMORY", msg, err)
+				}
 				continue
 			}
 			if err != nil {
