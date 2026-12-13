@@ -1,91 +1,82 @@
 name: Fuzz
 
-# Continuous fuzzing: every night the fuzz targets of the decoding path, and
-# all the others in the weekly tier, each on linux/amd64 and linux/arm64
-# (which run different assembly kernels).
+# Fuzzing on demand: Actions > Fuzz > Run workflow. There is no schedule on
+# purpose. The project's Actions budget cannot pay for fuzzing every night
+# or every week. A release is gated instead by one fuzz campaign of at most
+# 24 hours on a dedicated machine, run with .github/fuzz/campaign.sh (see
+# the comment at its top). Use this workflow to take a quick look at a
+# branch, a target or an architecture, or to test the failure report.
 #
-# GitHub runs a schedule from the workflow file of the default branch only,
-# and the code to fuzz is usually on a release branch: the runs check out the
-# branch named by the repository variable FUZZ_BRANCH (Settings > Secrets and
-# variables > Actions > Variables, e.g. release/v2.2.0), or, when it is not
-# set, the branch the run started on: the default branch for a scheduled
-# run, the branch chosen under "Use workflow from" for a run by hand. The
-# fuzz targets are listed from the checked-out code, so targets added on that
-# branch join the matrix without a change to this file: the nightly ones are
-# those matching NIGHTLY below (the repository variable FUZZ_NIGHTLY replaces
-# it), the weekly ones the rest. A tier that selects no target, or a nightly
-# tier without a target of each package in NIGHTLY_PACKAGES, fails the run.
+# Both this workflow and campaign.sh take their fuzz targets from
+# .github/fuzz/targets.sh, which lists them from the checked-out code. A
+# target added on a branch therefore joins the matrix without a change to
+# this file. If the code to fuzz has no targets.sh of its own (a branch
+# from before it existed), the one from this workflow's commit is used. The
+# core tier is the decoding path and the animation targets (CORE in
+# targets.sh); the all tier is every target. The run fails if a tier
+# selects no target, or if the core tier misses a package of CORE_PACKAGES.
+# The exception is a run narrowed by the targets input.
 #
-# Every target keeps its corpus (the inputs that found new coverage) in the
-# Actions cache, under a new key per run, so it grows from run to run.
-# GitHub evicts a cache entry that has not been used for 7 days, so the
-# weekly tier runs twice a week, on Sundays and Wednesdays for 5 minutes per
-# target, rather than once for 10: a corpus is restored 3 or 4 days after it
-# was saved, well before it could be evicted. A failing target uploads its
-# new failing inputs (testdata/fuzz/<Target>/) and log as an artifact, and
-# the report job opens an issue titled "fuzz: <package>.<Target> fails", or
-# comments on the open issue with that title.
+# Each target keeps its corpus (the inputs that found new coverage) in the
+# Actions cache, under a new key per run, so the corpus grows from run to
+# run. A run restores the newest entry of its branch, package, target and
+# architecture. Failing that, it takes the entry of the other architecture,
+# then that of the default branch. GitHub evicts an entry that has gone
+# unused for 7 days, so with no schedule the cache only helps runs a few
+# days apart. The lasting corpus is the one committed under
+# testdata/fuzz/<Target>/. A failing target uploads its new failing inputs
+# and its log as an artifact. The report job then opens an issue titled
+# "fuzz: <package>.<Target> fails", or comments on the open issue with that
+# title. The workflow reads no repository variables.
 #
-# By hand (Actions > Fuzz > Run workflow): another branch, tier, fuzzing
-# time, target filter or architecture; the corpora as artifacts (for a
-# replay, see internal/cmd/fuzzraw); and an artificial failure that tests the
-# artifact and issue path.
-#
-# GitHub disables the schedule of a public repository after 60 days without
-# activity in it: between releases, check that the workflow is enabled.
+# Cost: one job per target and architecture, each about minutes + 3
+# runner-minutes. With the defaults (core tier, amd64 only, 10 minutes)
+# that is 14 jobs, about 3 hours of runner time. The all tier has 76
+# targets per architecture. The run's summary gives the estimate.
 on:
-  schedule:
-    - cron: "23 1 * * *" # nightly tier
-    # The weekly tier, Sundays and Wednesdays. run-name, concurrency and the
-    # TIER of the discover and report jobs compare github.event.schedule
-    # with this string: change them together.
-    - cron: "41 3 * * 0,3"
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag or commit to fuzz (empty for the FUZZ_BRANCH variable, else the branch of "Use workflow from")
+        description: Branch, tag or commit to fuzz (empty for the branch of "Use workflow from")
         type: string
         default: ""
       tier:
-        description: Targets to fuzz
+        description: Targets to fuzz (core, the decoding path and animation; all, every target)
         type: choice
-        options: [nightly, weekly, all]
-        default: nightly
+        options: [core, all]
+        default: core
       minutes:
-        description: Fuzzing time per target in minutes (empty for 25 nightly, 5 weekly, 10 all)
+        description: Fuzzing time per target in minutes (1 to 300)
         type: string
-        default: ""
+        default: "10"
       targets:
         description: Only the targets whose "package.Target" matches this extended regexp, e.g. ^decoder\.FuzzDecode$
         type: string
         default: ""
       arch:
-        description: Architectures
+        description: Architectures (linux/amd64 and linux/arm64 run different assembly kernels)
         type: choice
-        options: [both, amd64, arm64]
-        default: both
-      upload_corpus:
-        description: Upload each target's corpus as an artifact (kept 7 days)
-        type: boolean
-        default: false
+        options: [amd64, arm64, both]
+        default: amd64
       inject_failure:
         description: Add a target that fails at once, to test the artifact and issue path
         type: boolean
         default: false
+      upload_corpus:
+        description: Upload each target's corpus as an artifact (kept 7 days)
+        type: boolean
+        default: false
 
-# The branch is the one "Choose the branch" picks below, in the same order.
-run-name: >-
-  Fuzz ${{ inputs.tier || (github.event.schedule == '41 3 * * 0,3' && 'weekly') || 'nightly' }}
-  ${{ inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}
+run-name: Fuzz ${{ inputs.tier }} ${{ inputs.ref || github.ref_name }} ${{ inputs.arch }}
 
 # Only the report job gets more (issues: write).
 permissions:
   contents: read
 
-# One run at a time per branch and tier; a run queued behind another waits
+# One run at a time per branch and tier. A run queued behind another waits
 # for it instead of cancelling it.
 concurrency:
-  group: fuzz-${{ inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}-${{ inputs.tier || (github.event.schedule == '41 3 * * 0,3' && 'weekly') || 'nightly' }}
+  group: fuzz-${{ inputs.ref || github.ref_name }}-${{ inputs.tier }}
   cancel-in-progress: false
 
 # bash -eo pipefail: a command that fails anywhere in a pipeline fails the
@@ -94,64 +85,32 @@ defaults:
   run:
     shell: bash
 
-env:
-  # The nightly tier: extended regexp over "package.Target". The decoding
-  # path (§9 of the animation design): every target of decoder and
-  # internal/container, the bitstream decoders of internal/vp8, internal/vp8l
-  # and internal/alpha, and the animation targets wherever they live.
-  NIGHTLY: '^(decoder|internal/container)\.Fuzz|^internal/vp8\.FuzzDecode$|^internal/vp8l\.FuzzDecode|^internal/alpha\.FuzzAlpha$|\.FuzzAnim|\.FuzzDemux'
-  # The nightly tier must have a target of each of these packages on each
-  # architecture, or the run fails: a FUZZ_NIGHTLY that selects less (say,
-  # one pasted with its YAML quotes, which matches nothing) would otherwise
-  # pass as a clean night.
-  NIGHTLY_PACKAGES: decoder internal/container internal/vp8 internal/vp8l internal/alpha
-
 jobs:
   discover:
-    # Checks out the branch to fuzz and lists its fuzz targets for each
+    # Checks out the code to fuzz and lists its fuzz targets for each
     # architecture as the matrix of the fuzz job.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      ref: ${{ steps.ref.outputs.ref }}
-      default: ${{ steps.ref.outputs.default }}
+      ref: ${{ steps.targets.outputs.ref }}
       sha: ${{ steps.targets.outputs.sha }}
-      tier: ${{ steps.targets.outputs.tier }}
       count: ${{ steps.targets.outputs.count }}
       matrix: ${{ steps.targets.outputs.matrix }}
     steps:
-      - name: Choose the branch
-        id: ref
-        env:
-          INPUT_REF: ${{ inputs.ref }}
-          FUZZ_BRANCH: ${{ vars.FUZZ_BRANCH }}
-          # The branch the run started on: the default branch for a
-          # scheduled run, the "Use workflow from" one for a run by hand.
-          RUN_REF: ${{ github.ref_name }}
-          # A scheduled run runs on the default branch, so github.ref_name
-          # names it should the event lack the repository field.
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
-        # The same order as run-name, the concurrency group and the report
-        # job's REF: inputs.ref || vars.FUZZ_BRANCH || github.ref_name.
-        run: |
-          if [ -n "$INPUT_REF" ]; then
-            ref=$INPUT_REF; from="the ref input"
-          elif [ -n "$FUZZ_BRANCH" ]; then
-            ref=$FUZZ_BRANCH; from="the FUZZ_BRANCH variable"
-          elif [ "$RUN_REF" = "$DEFAULT_BRANCH" ]; then
-            ref=$RUN_REF; from="the default branch (FUZZ_BRANCH is not set)"
-          else
-            ref=$RUN_REF; from="the branch the workflow runs from (FUZZ_BRANCH is not set)"
-          fi
-          echo "Fuzzing $ref, from $from"
-          {
-            echo "ref=$ref"
-            echo "from=$from"
-            echo "default=$DEFAULT_BRANCH"
-          } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.ref.outputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      # Code from before targets.sh: list its targets with the script of
+      # this workflow's commit.
+      - name: Fetch targets.sh of the workflow
+        if: hashFiles('.github/fuzz/targets.sh') == ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .fuzz-workflow
+          sparse-checkout: /.github/fuzz/
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -160,93 +119,33 @@ jobs:
       - name: List the fuzz targets
         id: targets
         env:
-          REF: ${{ steps.ref.outputs.ref }}
-          REF_FROM: ${{ steps.ref.outputs.from }}
-          TIER: ${{ inputs.tier || (github.event.schedule == '41 3 * * 0,3' && 'weekly') || 'nightly' }}
+          REF: ${{ inputs.ref || github.ref_name }}
+          TIER: ${{ inputs.tier }}
           MINUTES: ${{ inputs.minutes }}
           FILTER: ${{ inputs.targets }}
-          ARCH: ${{ inputs.arch || 'both' }}
-          INJECT: ${{ inputs.inject_failure || false }}
-          NIGHTLY: ${{ vars.FUZZ_NIGHTLY || env.NIGHTLY }}
+          ARCH: ${{ inputs.arch }}
+          INJECT: ${{ inputs.inject_failure }}
         run: |
-          # The weekly tier runs twice a week: 5 minutes a run.
-          case "$TIER" in
-            nightly) minutes=${MINUTES:-25} ;;
-            weekly) minutes=${MINUTES:-5} ;;
-            all) minutes=${MINUTES:-10} ;;
-            *) echo "::error::unknown tier $TIER"; exit 1 ;;
-          esac
-          if ! [[ $minutes =~ ^[1-9][0-9]{0,2}$ ]] || [ "$minutes" -gt 300 ]; then
-            echo "::error::minutes must be from 1 to 300, not $minutes"; exit 1
+          if ! [[ $MINUTES =~ ^[1-9][0-9]{0,2}$ ]] || [ "$MINUTES" -gt 300 ]; then
+            echo "::error::minutes must be from 1 to 300, not $MINUTES"; exit 1
           fi
           case "$ARCH" in
             both) archs="amd64 arm64" ;;
             amd64 | arm64) archs=$ARCH ;;
             *) echo "::error::unknown arch $ARCH"; exit 1 ;;
           esac
-          for re in "$NIGHTLY" "$FILTER"; do
-            case $re in
-              [\'\"]* | *[\'\"])
-                echo "::error::extended regexp in quotes: $re (give it without the quotes)"; exit 1 ;;
-            esac
-            rc=0; grep -Eq -- "$re" < /dev/null || rc=$?
-            if [ "$rc" -gt 1 ]; then echo "::error::invalid extended regexp: $re"; exit 1; fi
-          done
-
-          # "arch package Target" for every fuzz target the branch has on
-          # linux/<arch>: go list applies the build constraints of that
-          # target (FuzzEncodeLevelsMatchGo is amd64 only,
-          # FuzzEncodeNEONMatchesGo arm64 only), and a fuzz target is a
-          # top-level func FuzzXxx(f *testing.F) in one of its test files.
-          module=$(go list -m)
-          list="$RUNNER_TEMP/targets.txt"
-          : > "$list"
-          for arch in $archs; do
-            GOOS=linux GOARCH=$arch CGO_ENABLED=1 go list \
-              -f '{{.ImportPath}}{{range .TestGoFiles}} {{$.Dir}}/{{.}}{{end}}{{range .XTestGoFiles}} {{$.Dir}}/{{.}}{{end}}' ./... |
-            while read -r importpath files; do
-              [ -n "$files" ] || continue
-              pkg=${importpath#"$module"}; pkg=${pkg#/}; pkg=${pkg:-.}
-              # shellcheck disable=SC2086 # one word per file
-              sed -n -E 's/^func (Fuzz[A-Za-z0-9_]*)\([A-Za-z_][A-Za-z0-9_]* \*testing\.F\).*/\1/p' $files |
-              while read -r target; do
-                echo "$arch $pkg $target"
-              done
-            done >> "$list"
-          done
-          sort -u -o "$list" "$list"
-
-          selected="$RUNNER_TEMP/selected.txt"
-          : > "$selected"
-          while read -r arch pkg target; do
-            id="$pkg.$target"
-            nightly=false
-            if grep -Eq -- "$NIGHTLY" <<< "$id"; then nightly=true; fi
-            case "$TIER" in
-              nightly) [ "$nightly" = true ] || continue ;;
-              weekly) [ "$nightly" = false ] || continue ;;
-            esac
-            if [ -n "$FILTER" ] && ! grep -Eq -- "$FILTER" <<< "$id"; then continue; fi
-            echo "$arch $pkg $target $minutes false" >> "$selected"
-          done < "$list"
-
-          # A run that fuzzes nothing would look like a clean one: unless
-          # the targets input narrows the run on purpose, an empty tier
-          # fails it, and so does a nightly tier that leaves out a package
-          # of the decoding path.
-          if [ -n "$FILTER" ]; then
-            if ! [ -s "$selected" ]; then echo "::warning::no fuzz target matches $FILTER"; fi
-          elif ! [ -s "$selected" ]; then
-            echo "::error::the $TIER tier has no fuzz targets (check FUZZ_NIGHTLY)"; exit 1
-          elif [ "$TIER" = nightly ]; then
-            for arch in $archs; do
-              for p in $NIGHTLY_PACKAGES; do
-                if ! awk -v a="$arch" -v p="$p" '$1 == a && $2 == p { f = 1 } END { exit !f }' "$selected"; then
-                  echo "::error::the nightly tier has no fuzz target of $p on $arch (check FUZZ_NIGHTLY)"; exit 1
-                fi
-              done
-            done
+          script=.github/fuzz/targets.sh
+          if ! [ -f "$script" ]; then
+            script=.fuzz-workflow/.github/fuzz/targets.sh
+            echo "::notice::$REF has no .github/fuzz/targets.sh: listing its targets with the workflow's"
           fi
+
+          # "arch package Target class" for every target of the tier on
+          # linux/<arch>; targets.sh fails the step (with an annotation) on
+          # a bad input or an empty tier.
+          bash "$script" -t "$TIER" -a "$archs" -f "$FILTER" > "$RUNNER_TEMP/targets.txt"
+          selected="$RUNNER_TEMP/selected.txt"
+          awk -v m="$MINUTES" '{ print $1, $2, $3, m, "false" }' "$RUNNER_TEMP/targets.txt" > "$selected"
           if [ "$INJECT" = true ]; then
             for arch in $archs; do
               echo "$arch internal/fuzzinject FuzzInjectedFailure 1 true" >> "$selected"
@@ -266,12 +165,13 @@ jobs:
             { include: . }' "$selected")
           count=$(jq '.include | length' <<< "$matrix")
           if [ "$count" -gt 256 ]; then
-            echo "::error::$count jobs, more than a matrix can hold (256): split the tier"; exit 1
+            echo "::error::$count jobs, more than a matrix can hold (256): narrow the run with the targets or arch input"; exit 1
           fi
+          cost=$(jq '[.include[].minutes + 3] | add // 0' <<< "$matrix")
           sha=$(git rev-parse HEAD)
           {
+            echo "ref=$REF"
             echo "sha=$sha"
-            echo "tier=$TIER"
             echo "count=$count"
             echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
@@ -279,13 +179,13 @@ jobs:
           {
             echo "### Fuzzing \`$REF\` at $sha"
             echo
-            echo "Branch from $REF_FROM. Tier $TIER, $minutes minutes per target. Jobs: $count, of $(wc -l < "$list") targets × architectures on the branch."
+            echo "Tier $TIER on $archs, $MINUTES minutes per target: $count jobs, about $cost runner-minutes."
             echo
             echo "| Architecture | Package | Target |"
             echo "|---|---|---|"
             awk '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' "$selected"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Fuzzing $REF at $sha, branch from $REF_FROM: $count jobs"
+          echo "Fuzzing $REF at $sha: $count jobs, about $cost runner-minutes"
           cat "$selected"
 
   fuzz:
@@ -318,7 +218,8 @@ jobs:
         run: |
           importpath=$(go list -m)
           if [ "$PKG" != . ]; then importpath=$importpath/$PKG; fi
-          echo "dir=$(go env GOCACHE)/fuzz/$importpath/$TARGET" >> "$GITHUB_OUTPUT"
+          gocache=$(go env GOCACHE)
+          echo "dir=$gocache/fuzz/$importpath/$TARGET" >> "$GITHUB_OUTPUT"
       # Cache keys are immutable: each run saves a new one, and the next run
       # restores the newest under the prefix of its branch, package, target
       # and architecture, else of another architecture, else of the default
@@ -332,7 +233,7 @@ jobs:
           restore-keys: |
             fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-
             fuzz-${{ needs.discover.outputs.ref }}-${{ matrix.pkg }}-${{ matrix.target }}-
-            fuzz-${{ needs.discover.outputs.default }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-
+            fuzz-${{ github.event.repository.default_branch }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ matrix.arch }}-
       - name: Add the artificial failure
         if: ${{ matrix.inject }}
         run: |
@@ -456,10 +357,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          EVENT: ${{ github.event_name }}
+          TIER: ${{ inputs.tier }}
           # discover may have failed before setting its outputs.
-          TIER: ${{ needs.discover.outputs.tier || inputs.tier || (github.event.schedule == '41 3 * * 0,3' && 'weekly') || 'nightly' }}
-          REF: ${{ needs.discover.outputs.ref || inputs.ref || vars.FUZZ_BRANCH || github.ref_name }}
+          REF: ${{ needs.discover.outputs.ref || inputs.ref || github.ref_name }}
           SHA: ${{ needs.discover.outputs.sha || 'an unknown commit' }}
           DISCOVER: ${{ needs.discover.result }}
           FUZZ: ${{ needs.fuzz.result }}
@@ -505,12 +405,12 @@ jobs:
           for m in failures/meta.json failures/*/meta.json; do
             if [ -f "$m" ]; then metas+=("$m"); fi
           done
-          when="the $TIER run ($EVENT) of \`$REF\` at $SHA"
+          when="the $TIER run of \`$REF\` at $SHA"
           if [ "${#metas[@]}" -eq 0 ]; then
             {
               echo "[A Fuzz run]($RUN_URL) failed before any target reported a failure: $when."
               echo
-              echo "Discover: $DISCOVER, fuzz: $FUZZ. A job may have failed to set up or timed out, the branch may be gone (the FUZZ_BRANCH variable), or the tier may have selected no targets (the FUZZ_NIGHTLY variable); see the run's log."
+              echo "Discover: $DISCOVER, fuzz: $FUZZ. A job may have failed to set up or timed out, the ref input may name no branch, tag or commit, an input may be invalid, or the tier may have lost a package (CORE and CORE_PACKAGES in .github/fuzz/targets.sh); see the run's log."
             } > body.md
             file_issue "fuzz: the Fuzz workflow fails" body.md
             exit 0

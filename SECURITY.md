@@ -90,6 +90,8 @@ Out of scope:
 - problems of libwebp itself (see above), of the Go toolchain or of the
   standard library.
 
-Crashes found by the project's own nightly fuzzing
-([fuzz.yml](.github/workflows/fuzz.yml)) are filed as issues automatically
-and handled like other reports.
+Crashes found by the project's own fuzzing are handled like other reports.
+That fuzzing is a campaign before each release
+([campaign.sh](.github/fuzz/campaign.sh)), plus runs started by hand
+([fuzz.yml](.github/workflows/fuzz.yml)), which file the issues
+themselves.

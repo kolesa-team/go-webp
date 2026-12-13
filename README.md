@@ -1043,9 +1043,13 @@ top) and fails when the total drops below 95%. The report of master, the
 same as `go tool cover -html` shows, is at
 [kolesa-team.github.io/go-webp](https://kolesa-team.github.io/go-webp/).
 
-CI also fuzzes the decoding path every night and every other fuzz target
-twice a week, on linux/amd64 and linux/arm64
-([fuzz.yml](.github/workflows/fuzz.yml)).
+Before a release, one fuzz campaign of at most 24 hours runs every fuzz
+target on a dedicated machine: [campaign.sh](.github/fuzz/campaign.sh)
+(the comment at its top says how). The release ships only if the campaign
+finds no new failure. CI fuzzes only on demand, with no schedule:
+Actions > Fuzz > Run workflow ([fuzz.yml](.github/workflows/fuzz.yml))
+fuzzes a branch for a few minutes per target on linux/amd64 or
+linux/arm64, and opens an issue for each target that fails.
 `go run ./internal/cmd/fuzzraw` turns a fuzz corpus into raw files for
 other tools.
 
