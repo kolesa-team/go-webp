@@ -630,6 +630,19 @@ call. For a service that decodes or encodes untrusted pictures:
   set a field to `decoder.NoLimit`. Never for untrusted input: without
   `MaxPixels`, that 84-byte file asks on 64-bit targets for about 16 GiB
   in one buffer, and where the memory is missing the process dies.
+- Recover panics around every codec call on untrusted input: the library
+  swallows none. An input that triggers a bug panics on the goroutine that
+  made the call, also when the bug is in one of the codec's helper
+  goroutines (`UseThreads`, `ThreadLevel`), whose panic is raised again
+  there with the helper's stack. `net/http` recovers the panic of a
+  handler, but only logs it and drops the connection, and nothing
+  recovers a goroutine you start yourself: its panic ends the process. In
+  each worker (and handler), `defer` a function that calls `recover()`,
+  logs the panic with a hash of the input, keeps the input and answers
+  500; then report the input privately, through GitHub's
+  [private vulnerability reporting](https://github.com/kolesa-team/go-webp/security/advisories/new),
+  not in a public issue. Since v2.2.0 an animated file goes through a new
+  demuxer on the default `Decode` path.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.
