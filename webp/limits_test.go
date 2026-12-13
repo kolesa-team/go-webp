@@ -74,17 +74,21 @@ func (s *streamReader) Read(p []byte) (int, error) {
 
 // limitsInput is a picture of TestContractK10Limits: DecodeConfig gives
 // w x h, and ycbcr, nycbcra tell whether DecodeYCbCr and DecodeNYCbCrA
-// decode it (they refuse the others, at any limit, before the limits).
+// decode it (they refuse the others, at any limit, before the limits);
+// frames is the count of frames of an animation, 0 for a still picture.
 type limitsInput struct {
 	name           string
 	data           []byte
 	w, h           int
 	ycbcr, nycbcra bool
+	frames         int
 }
 
 // limitsEntry is an entry point that decodes pixels, either a method of a
 // Decoder (dec) or a function reading r (read). nrgba is false for the
-// Y'CbCr methods; defaults marks image.Decode, which takes no options.
+// Y'CbCr methods; defaults marks image.Decode, which takes no options;
+// anim marks the animation decoder (its first frame), which checks
+// MaxFrames and MaxTotalPixels too.
 type limitsEntry struct {
 	name     string
 	dec      func(d *decoder.Decoder) (image.Image, error)
@@ -92,6 +96,17 @@ type limitsEntry struct {
 	ycbcr    bool
 	nycbcra  bool
 	defaults bool
+	anim     bool
+}
+
+// firstFrame returns the first frame of a, or the error of its making
+// or of the frame.
+func firstFrame(a *decoder.AnimationDecoder, err error) (image.Image, error) {
+	if err != nil {
+		return nil, err
+	}
+	img, _, err := a.Next()
+	return asImage(img, err)
 }
 
 // asImage returns img as an image.Image, nil on error (not a typed nil).
@@ -140,6 +155,10 @@ func limitsEntries() []limitsEntry {
 		{name: "image.Decode", defaults: true, read: func(r io.Reader, _ *decoder.Options) (image.Image, error) {
 			img, _, err := image.Decode(r)
 			return img, err
+		}},
+		{name: "Decoder.Animation", anim: true, dec: func(d *decoder.Decoder) (image.Image, error) { return firstFrame(d.Animation(nil)) }},
+		{name: "decoder.NewAnimationDecoder", anim: true, read: func(r io.Reader, o *decoder.Options) (image.Image, error) {
+			return firstFrame(decoder.NewAnimationDecoder(r, o))
 		}},
 	}
 }
@@ -209,7 +228,8 @@ func outcome(img image.Image, err error) string {
 
 // TestContractK10Limits is the table test of the limits (contract K10):
 // every entry point that decodes pixels (the Decoder methods of NewDecoder
-// and NewDecoderBytes, the webp functions, image.Decode), every way of
+// and NewDecoderBytes, the webp functions, image.Decode, and the first
+// frame of Decoder.Animation and NewAnimationDecoder), every way of
 // reading the input (in memory, a stream, NewDecoderBytes) and every kind
 // of picture (lossy with and without alpha, lossless, animated) give
 //   - a *LimitError for LimitPixels with the exact area as Value when the
@@ -220,17 +240,20 @@ func outcome(img image.Image, err error) string {
 //   - the result of NoLimit when the area equals MaxPixels, with the
 //     default limits, and with MaxFrames and MaxTotalPixels at 1 (only
 //     the animation decoder checks them), also when Scale makes the output
-//     larger than MaxPixels.
+//     larger than MaxPixels; the animation decoder refuses the animation
+//     with these: a *LimitError for LimitTotalPixels (exceeded by the
+//     first frame, before MaxFrames by the second), whose Value counts
+//     every frame at the larger of the canvas and the output.
 //
 // image.Decode takes the defaults: the 84-byte animation of a 65536x65535
 // canvas fails through it, as through every other entry point. DecodeConfig,
 // GetFeatures and the constructors apply no limit: they report the size.
 func TestContractK10Limits(t *testing.T) {
 	inputs := []limitsInput{
-		{"lossy", readPath(t, "../internal/container/testdata/grad_17x33_q70.webp"), 17, 33, true, true},
-		{"lossy with alpha", readPath(t, "../internal/container/testdata/grada_17x33_q70.webp"), 17, 33, false, true},
-		{"lossless", readPath(t, "../internal/container/testdata/grada_17x33_ll.webp"), 17, 33, false, false},
-		{"animated", readPath(t, "../internal/container/testdata/anim.webp"), 3, 7, false, false},
+		{"lossy", readPath(t, "../internal/container/testdata/grad_17x33_q70.webp"), 17, 33, true, true, 0},
+		{"lossy with alpha", readPath(t, "../internal/container/testdata/grada_17x33_q70.webp"), 17, 33, false, true, 0},
+		{"lossless", readPath(t, "../internal/container/testdata/grada_17x33_ll.webp"), 17, 33, false, false, 0},
+		{"animated", readPath(t, "../internal/container/testdata/anim.webp"), 3, 7, false, false, 2},
 	}
 	noLimit := decoder.Limits{MaxPixels: decoder.NoLimit, MaxFrames: decoder.NoLimit, MaxTotalPixels: decoder.NoLimit}
 	for _, in := range inputs {
@@ -267,6 +290,11 @@ func TestContractK10Limits(t *testing.T) {
 					for _, l := range passes {
 						o.Limits = l
 						img, err, _ := e.run(ctor, in.data, &o)
+						if e.anim && in.frames > 0 && l.MaxTotalPixels == 1 {
+							cost := max(area, int64(o.Scale.Dx()*o.Scale.Dy()))
+							checkLimitError(t, msg, err, decoder.LimitError{Limit: decoder.LimitTotalPixels, Value: int64(in.frames) * cost, Max: 1})
+							continue
+						}
 						if got := outcome(img, err); got != ref {
 							t.Errorf("%s %+v: %s, want %s as with NoLimit", msg, l, got, ref)
 						}
@@ -544,6 +572,18 @@ func TestLimitsInvalid(t *testing.T) {
 		// image.Decode cannot pass options, and GetConfig refuses them.
 		if _, err := o.GetConfig(); err == nil || err.Error() != want {
 			t.Errorf("%+v GetConfig: %v", c.l, err)
+		}
+		// Animation takes options of its own: the same refusal, of
+		// animations and still pictures alike, before the limits.
+		for name, data := range map[string][]byte{"m4_q75.webp": lossy, "bomb": bomb} {
+			d, err := decoder.NewDecoderBytes(data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := d.Animation(o)
+			if code, ok := StatusCode(err); a != nil || code != utils.Vp8StatusInvalidParam || !ok || err.Error() != want {
+				t.Errorf("%+v Animation %s: %v (%v), want %q", c.l, name, err, code, want)
+			}
 		}
 	}
 }

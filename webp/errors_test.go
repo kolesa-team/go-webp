@@ -50,7 +50,7 @@ const (
 	rowBodyTooLarge = "body too large"                     // errors.As(err, new(*http.MaxBytesError))
 	rowReadDeadline = "read deadline"                      // errors.Is(err, os.ErrDeadlineExceeded)
 	rowEmpty        = "empty"                              // errors.Is(err, ErrEmptyInput)
-	rowReleased     = "released"                           // errors.Is(err, encoder.ErrReleased)
+	rowReleased     = "released"                           // errors.Is(err, encoder.ErrReleased), errors.Is(err, decoder.ErrReleased)
 	rowEncode       = "encode failed"                      // an encode: the code of the cause, or none
 	rowOutOfMemory  = "out of memory (cap or broken ALPH)" // VP8_STATUS_OUT_OF_MEMORY
 	rowUnsupported  = "unsupported"                        // VP8_STATUS_UNSUPPORTED_FEATURE
@@ -86,7 +86,7 @@ func classify(err error) string {
 		return rowReadDeadline
 	case errors.Is(err, ErrEmptyInput):
 		return rowEmpty
-	case errors.Is(err, encoder.ErrReleased):
+	case errors.Is(err, encoder.ErrReleased), errors.Is(err, decoder.ErrReleased):
 		return rowReleased
 	// A service tells a failed encode by the call it made; classify, which
 	// takes the errors of every entry point, tells it by v1's text. Its
@@ -219,7 +219,8 @@ func modifyALPH(t *testing.T, file []byte, f func([]byte) []byte) []byte {
 // that v2.2.0 has so far, through the entry points that return it, with
 // the cases of v2.1.0 (webp.DecodeIntoContext with a done ctx,
 // cancellation while reading, NewDecoderBytes(nil), Scale above the cap, a
-// JPEG through http.MaxBytesReader).
+// JPEG through http.MaxBytesReader) and of AnimationDecoder (the limits
+// of animations, a cancelled frame, a broken frame, Release).
 func classCases(t *testing.T) []classCase {
 	lossy := readTestFile(t, "m4_q75.webp")
 	small := readTestFile(t, "100x150_lossy.webp")
@@ -259,6 +260,27 @@ func classCases(t *testing.T) []classCase {
 		badLimits = "VP8_STATUS_INVALID_PARAM: invalid Limits.MaxPixels -2 (want 0 for the default, NoLimit, or a positive bound)"
 	)
 	bomb := animBomb(t)
+	garbage, err := os.ReadFile("../decoder/testdata/anim/craft_vp8l_garbage_frame2.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	animation := func(data []byte, o *decoder.Options, f func(*decoder.AnimationDecoder) error) error {
+		a, err := decoder.NewAnimationDecoder(bytes.NewReader(data), o)
+		if err != nil {
+			return err
+		}
+		return f(a)
+	}
+	nextContext := func(ctx context.Context) func(*decoder.AnimationDecoder) error {
+		return func(a *decoder.AnimationDecoder) error { _, _, err := a.NextContext(ctx); return err }
+	}
+	next := func(a *decoder.AnimationDecoder) error {
+		for {
+			if _, _, err := a.Next(); err != nil {
+				return err
+			}
+		}
+	}
 	tight := &decoder.Options{Limits: decoder.Limits{MaxPixels: 100*150 - 1}}
 	invalid := &decoder.Options{Limits: decoder.Limits{MaxPixels: -2}}
 	broken := bytes.Clone(lossy[:200])
@@ -284,6 +306,23 @@ func classCases(t *testing.T) []classCase {
 		{name: "image.Decode, animation canvas above the default MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
 			text: limitText + "(4294901760 > 268435456)", is: limitIs,
 			err: func(*testing.T) error { _, _, err := image.Decode(bytes.NewReader(bomb)); return err }},
+		{name: "NewAnimationDecoder, MaxFrames", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxFrames (2 > 1)", is: limitIs,
+			err: func(*testing.T) error {
+				_, err := decoder.NewAnimationDecoder(bytes.NewReader(anim), &decoder.Options{Limits: decoder.Limits{MaxFrames: 1}})
+				return err
+			}},
+		{name: "Decoder.Animation, MaxTotalPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: "cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxTotalPixels (42 > 41)", is: limitIs,
+			err: func(*testing.T) error {
+				return decodeBytes(anim, nil, func(d *decoder.Decoder) error {
+					_, err := d.Animation(&decoder.Options{Limits: decoder.Limits{MaxTotalPixels: 41}})
+					return err
+				})
+			}},
+		{name: "NewAnimationDecoder, animation canvas above the default MaxPixels", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
+			text: limitText + "(4294901760 > 268435456)", is: limitIs,
+			err: func(*testing.T) error { _, err := decoder.NewAnimationDecoder(bytes.NewReader(bomb), nil); return err }},
 		{name: "DecodeContext, animation canvas above the default MaxPixels, stream", row: rowLimit, code: utils.Vp8StatusOutOfMemory, ok: true,
 			text: limitText + "(4294901760 > 268435456)", is: limitIs, isNot: []error{context.Canceled},
 			err: func(*testing.T) error {
@@ -369,6 +408,12 @@ func classCases(t *testing.T) []classCase {
 					return err
 				})
 			}},
+		{name: "AnimationDecoder.NextContext, canceled", row: rowCanceled, code: userAbort, ok: true,
+			text: "decoder: frame 0: VP8_STATUS_USER_ABORT: context canceled", is: []error{context.Canceled},
+			err: func(*testing.T) error { return animation(anim, nil, nextContext(canceled)) }},
+		{name: "AnimationDecoder.NextContext, still picture, deadline", row: rowDeadline, code: userAbort, ok: true,
+			text: "decoder: frame 0: VP8_STATUS_USER_ABORT: context deadline exceeded", is: []error{context.DeadlineExceeded},
+			err: func(*testing.T) error { return animation(lossy, nil, nextContext(expired)) }},
 		{name: "Decoder.DecodeIntoContext, canceled", row: rowCanceled, code: userAbort, ok: true,
 			text: abortText + "context canceled", is: []error{context.Canceled},
 			err: func(*testing.T) error {
@@ -520,8 +565,31 @@ func classCases(t *testing.T) []classCase {
 				}
 				return decode(bytes.NewReader(data), nil)
 			}},
+		// A frame of an animation: its number, then the code.
+		{name: "AnimationDecoder.Next, corrupt lossless frame", row: rowCorrupt, code: utils.Vp8StatusBitstreamError, ok: true,
+			text: "decoder: frame 1: VP8_STATUS_BITSTREAM_ERROR",
+			err:  func(*testing.T) error { return animation(garbage, nil, next) }},
 
 		// Invalid options.
+		{name: "Decoder.Animation, incomplete Scale", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
+			text: "VP8_STATUS_INVALID_PARAM: incomplete Scale 50x0 (set both sizes or neither)",
+			err: func(*testing.T) error {
+				return decodeBytes(anim, nil, func(d *decoder.Decoder) error {
+					_, err := d.Animation(&decoder.Options{Scale: image.Rect(0, 0, 50, 0)})
+					return err
+				})
+			}},
+		{name: "NewAnimationDecoder, Crop outside the canvas", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
+			text: "VP8_STATUS_INVALID_PARAM: crop rectangle outside of the canvas",
+			err: func(*testing.T) error {
+				_, err := decoder.NewAnimationDecoder(bytes.NewReader(small), &decoder.Options{Crop: image.Rect(90, 0, 20, 20)})
+				return err
+			}},
+		{name: "NewAnimationDecoder, invalid Limits", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true, text: badLimits,
+			err: func(*testing.T) error {
+				_, err := decoder.NewAnimationDecoder(bytes.NewReader(anim), invalid)
+				return err
+			}},
 		{name: "Decode, Crop outside the frame", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
 			text: "cannot decode picture: VP8_STATUS_INVALID_PARAM",
 			err: func(*testing.T) error {
@@ -589,10 +657,27 @@ func classCases(t *testing.T) []classCase {
 				_, err := DecodeContext(ctx, bytes.NewReader(nil), invalid)
 				return err
 			}},
+		{name: "NewAnimationDecoder, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
+			err: func(*testing.T) error { _, err := decoder.NewAnimationDecoder(bytes.NewReader(nil), nil); return err }},
 		{name: "GetFeatures, empty", row: rowEmpty, code: utils.Vp8StatusNotEnoughData, ok: true, same: ErrEmptyInput,
 			err: func(*testing.T) error { _, err := GetFeatures(bytes.NewReader(nil)); return err }},
 
 		// A call after Release.
+		{name: "AnimationDecoder.Next after Release", row: rowReleased, same: decoder.ErrReleased,
+			err: func(*testing.T) error {
+				return animation(anim, nil, func(a *decoder.AnimationDecoder) error {
+					a.Release()
+					_, _, err := a.Next()
+					return err
+				})
+			}},
+		{name: "AnimationDecoder.NextContext after Release, canceled", row: rowReleased, same: decoder.ErrReleased,
+			err: func(*testing.T) error {
+				return animation(lossy, nil, func(a *decoder.AnimationDecoder) error {
+					a.Release()
+					return nextContext(canceled)(a)
+				})
+			}},
 		{name: "Encoder.Encode after Release", row: rowReleased, same: encoder.ErrReleased,
 			err: func(t *testing.T) error {
 				e, err := encoder.NewEncoder(src, nil)
