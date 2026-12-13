@@ -463,9 +463,9 @@ func TestCanvasSinkBlend(t *testing.T) {
 	})
 }
 
-// TestCanvasSinkReset checks that Reset gives the scratch rows of a frame
-// whose decode stopped early back to the pool, and leaves the state of
-// NewCanvasSink: neither blending nor UseScratch carries over.
+// TestCanvasSinkReset checks that Reset leaves the state of NewCanvasSink
+// (neither blending nor UseScratch carries over), and that it gives the
+// scratch rows of a frame whose decode stopped early back to the pool.
 func TestCanvasSinkReset(t *testing.T) {
 	canvas := image.NewNRGBA(image.Rect(0, 0, 8, 8))
 	s := NewCanvasSink(canvas, image.Rect(1, 1, 5, 5))
@@ -479,6 +479,31 @@ func TestCanvasSinkReset(t *testing.T) {
 	s.Reset(canvas, frame)
 	if want := NewCanvasSink(canvas, frame); *s != *want {
 		t.Fatalf("after Reset: %+v, want %+v", *s, *want)
+	}
+
+	// The race detector makes sync.Pool drop a share of what it is given.
+	if raceEnabled {
+		return
+	}
+	// Buffer takes the rows from the pool, emptying the slot of the
+	// current P if they were there, and Reset puts them back into that
+	// slot, from which Get takes them first. The goroutine may move to
+	// another P in between, or a GC empty the pool: try a few times.
+	for try := 0; ; try++ {
+		s.UseScratch()
+		s.Buffer(0, 2)
+		p := s.scratch
+		s.Reset(canvas, frame)
+		got, _ := scratchPool.Get().(*[]byte)
+		if got == p {
+			break
+		}
+		if got != nil {
+			scratchPool.Put(got)
+		}
+		if try == 20 {
+			t.Fatal("Reset does not give the scratch rows back to the pool")
+		}
 	}
 }
 
