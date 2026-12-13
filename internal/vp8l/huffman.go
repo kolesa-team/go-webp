@@ -400,7 +400,7 @@ func (d *decoder) readHuffmanCodes(md *metadata, xsize, ysize, cacheBits int, al
 	if allowRecursion && br.read(1) == 1 {
 		bits := int(br.read(3)) + 2
 		hx, hy := subSampleSize(xsize, bits), subSampleSize(ysize, bits)
-		img, err := d.decodeSubImage(hx, hy)
+		img, err := d.decodeSubImage(subEntropy, hx, hy)
 		if err != nil {
 			return err
 		}
