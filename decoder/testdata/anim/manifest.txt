@@ -192,6 +192,17 @@ out 0 ts 100 sha256 085fe70b9a637064746f8379d9763470e218a63fbb20d15d972e0b262bc8
 out 1 ts 200 sha256 95a95e8158d9c054a2ef1f61eb3c5456e5ad6efd7cad79af11397e0225b2fcf9
 out 2 ts 300 sha256 5012a983f0f97b89a007525e74988d92909dec2bef1cb985cf08d3ce36ecf3b8
 
+file mux_keyframe_chain.webp size 522 sha256 90ebf0bf7525f247ca40ccb2d9a273ac22eae4a47de4dfbd5abc85182c5c3e20
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 4 flags 0x12
+frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+frame 2 x 0 y 0 w 64 h 48 dur 100 dispose 1 blend 1 alpha 1 size 168
+frame 3 x 20 y 10 w 16 h 16 dur 100 dispose 1 blend 1 alpha 1 size 62
+frame 4 x 36 y 24 w 20 h 16 dur 100 dispose 0 blend 1 alpha 1 size 76
+out 0 ts 100 sha256 18d7586363c74418ec28f0b54fb7441e3e0f6c470aa18b4a69f7e5600017975d
+out 1 ts 200 sha256 bda1627bc21bd1f6cc8ec66c7b2d2eeb0ad154185d302aa255f2fc0e9d5dc395
+out 2 ts 300 sha256 b25ef8fa0222ec7cd21b0b835b5cdcbcede5284d9a0ef4596e0bc9281c4e2379
+out 3 ts 400 sha256 05ff87916b0b30eb0cd68bd88537a50cd32ed9790ad501b3a57f0b993a11bdae
+
 file mux_keyframe_dispose.webp size 990 sha256 a1a5d698dfcd8751862db0594f0c45ffd2168370c35be6be9e31e7409f89a299
 canvas 64 48 loop 0 bgcolor 0xffffffff frames 6 flags 0x12
 frame 1 x 10 y 8 w 20 h 16 dur 100 dispose 1 blend 1 alpha 1 size 76

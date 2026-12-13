@@ -99,6 +99,14 @@ webpmux -frame a.webp +100+10+8+1+b -frame b.webp +100+30+20+0+b \
 webpmux -frame a.webp +50+10+8+0+b -frame bg.webp +50+0+0+0+b \
 	-frame a.webp +50+20+20+0+b -frame fa_lossy.webp +50+0+0+0-b \
 	-frame c.webp +50+2+2+0+b -o ../mux_keyframe_full.webp
+# A chain of keyframes that shows two frames late: frame 2 covers the
+# canvas, has alpha and is blended (not a keyframe) and is disposed to the
+# background, so frame 3 is a keyframe for that; frame 3 is disposed too,
+# so frame 4 is a keyframe for following one, and is not blended over the
+# transparent pixels outside frame 3.
+webpmux -frame a.webp +100+10+8+0+b -frame fa.webp +100+0+0+1+b \
+	-frame c.webp +100+20+10+1+b -frame a.webp +100+36+24+0+b \
+	-o ../mux_keyframe_chain.webp
 webpmux -frame a.webp +100+11+9+0+b -frame c.webp +100+3+5+0+b \
 	-o ../mux_odd_offsets.webp
 # 160x96, frame 1 at an offset (the canvas around it stays transparent).
@@ -139,8 +147,9 @@ for f in \
 	craft_vp8x_alpha_flag_off craft_zero_frames \
 	gif_lossy \
 	mux_bg_then_fa mux_blend_over_opaque mux_blend_translucent \
-	mux_durations_loop_bg mux_findblendrange mux_keyframe_dispose \
-	mux_keyframe_full mux_odd_offsets mux_wide_lossy mux_wide_lossy_full \
+	mux_durations_loop_bg mux_findblendrange mux_keyframe_chain \
+	mux_keyframe_dispose mux_keyframe_full mux_odd_offsets mux_wide_lossy \
+	mux_wide_lossy_full \
 	seq_lossless_exact seq_minsize_dur \
 	spr_clear_lossy spr_clear_mixed_k12 \
 	spr_clear_opaque_lossless spr_clear_opaque_lossy; do

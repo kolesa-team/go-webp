@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"testing"
@@ -393,7 +394,7 @@ func TestAnimReferenceManifest(t *testing.T) {
 	if len(entries) < 30 {
 		t.Fatalf("%d fixtures in the manifest, want at least 30", len(entries))
 	}
-	var blended, failed, rejected int
+	var blended, failed, rejected, chained int
 	for _, e := range entries {
 		data, err := os.ReadFile(filepath.Join(animDir, e.Name))
 		if err != nil {
@@ -433,9 +434,33 @@ func TestAnimReferenceManifest(t *testing.T) {
 				break
 			}
 		}
+		if animKeyChain(e) {
+			chained++
+		}
 	}
 	// The manifest must keep testing what this gate is for.
-	if blended < 10 || failed < 2 || rejected < 5 {
-		t.Errorf("%d fixtures blend a frame, %d fail on a frame, %d are rejected; want at least 10, 2 and 5", blended, failed, rejected)
+	if blended < 10 || failed < 2 || rejected < 5 || chained < 1 {
+		t.Errorf("%d fixtures blend a frame, %d fail on a frame, %d are rejected, %d hold a chain of keyframes; want at least 10, 2, 5 and 1",
+			blended, failed, rejected, chained)
 	}
+}
+
+// animKeyChain reports whether the manifest entry e holds a frame with
+// alpha and WEBP_MUX_BLEND, outside the rectangle of the frame before it,
+// that libwebp does not blend only because the frame before it is a
+// keyframe for following a full frame that is not one: the branch
+// "IsFullFrame(prev)" of IsKeyFrame, which otherwise shows in no canvas.
+func animKeyChain(e animManifestEntry) bool {
+	key := animKeyFrames(e)
+	full := func(f animFrameInfo) bool { return f.W == e.CanvasW && f.H == e.CanvasH }
+	rect := func(f animFrameInfo) image.Rectangle { return image.Rect(f.X, f.Y, f.X+f.W, f.Y+f.H) }
+	for k := 2; k < len(e.Frames); k++ {
+		f, prev, full2 := e.Frames[k], e.Frames[k-1], e.Frames[k-2]
+		if key[k] && f.Blend && f.HasAlpha && !full(f) && !rect(f).In(rect(prev)) &&
+			key[k-1] && prev.Dispose && !full(prev) &&
+			!key[k-2] && full2.Dispose && full(full2) {
+			return true
+		}
+	}
+	return false
 }

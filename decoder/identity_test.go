@@ -302,7 +302,9 @@ func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *O
 // the corrupted copy of craft_zero_frames.webp with the byte at len/3
 // flipped, which declares a canvas of 356518912 pixels, with a
 // *LimitError (VP8_STATUS_OUT_OF_MEMORY) before the demuxer runs. The
-// hashes of the still pictures are those of 8f8f3bc.
+// hashes of the still pictures are those of 8f8f3bc; that of
+// mux_keyframe_chain.webp, a fixture added later, is that of its poster
+// when it was added.
 var decodeIdentity = map[string]string{
 	"decoder/testdata/alpha_bomb_vp8_truncated.webp":            "11b26fdadff761b6",
 	"decoder/testdata/alpha_truncated_both.webp":                "56a8693cdfa32c91",
@@ -327,6 +329,7 @@ var decodeIdentity = map[string]string{
 	"decoder/testdata/anim/mux_blend_translucent.webp":          "cfd7ed200791e974",
 	"decoder/testdata/anim/mux_durations_loop_bg.webp":          "a33a124d266ee970",
 	"decoder/testdata/anim/mux_findblendrange.webp":             "120521c13a26f983",
+	"decoder/testdata/anim/mux_keyframe_chain.webp":             "91fcc3904210928e",
 	"decoder/testdata/anim/mux_keyframe_dispose.webp":           "590c336d54aa2e5a",
 	"decoder/testdata/anim/mux_keyframe_full.webp":              "2bfe46c9ca42cae7",
 	"decoder/testdata/anim/mux_odd_offsets.webp":                "1d9c5dbac0b79523",

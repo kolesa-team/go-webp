@@ -557,12 +557,15 @@ func TestAnimKeyFrames(t *testing.T) {
 	// mux_keyframe_full cover the canvas without alpha or without
 	// blending, and so does frame 2 of craft_vp8l_alpha_hint_off, whose
 	// hint is cleared. Frame 2 of mux_bg_then_fa covers the canvas, but is
-	// blended and has alpha.
+	// blended and has alpha; so does frame 2 of mux_keyframe_chain, which
+	// is disposed to the background, so that frame 3 is a keyframe, and
+	// frame 4 one for following it.
 	want := map[string]string{
 		"mux_keyframe_dispose.webp":      "110000",
 		"mux_keyframe_full.webp":         "11010",
 		"craft_vp8l_alpha_hint_off.webp": "110",
 		"mux_bg_then_fa.webp":            "100",
+		"mux_keyframe_chain.webp":        "1011",
 	}
 	for _, e := range readAnimManifest(t) {
 		w, ok := want[e.Name]

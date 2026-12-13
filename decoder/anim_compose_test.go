@@ -311,6 +311,14 @@ func noise(r *rand.Rand, b []byte) {
 // pool, sometimes one past the canvas (the demuxer rejects the file);
 // the VP8X alpha flag, the ANIM background and loop count; a crop. A
 // fuzz target can make next from its input.
+//
+// Frames cover the canvas more often than chance would have them, and
+// some animations hold a chain of keyframes that shows only two frames
+// late: a frame that covers the canvas, has alpha, is blended and is
+// disposed to the background (not a keyframe: the frame before it is not
+// disposed); then a smaller frame disposed to the background, a keyframe
+// for following the full frame; then a frame with alpha and blending,
+// which libwebp does not blend, as a keyframe for following that one.
 func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
 	t.Helper()
 	var w, h int
@@ -327,21 +335,44 @@ func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
 	anim := []byte{byte(next(256)), byte(next(256)), byte(next(256)), byte(next(256)), byte(next(3)), 0}
 	chunks := [][]byte{vp8xChunk(flags, w, h), riffChunk("ANIM", anim)}
 	le24 := func(b []byte, v int) []byte { return append(b, byte(v), byte(v>>8), byte(v>>16)) }
-	for range 1 + next(8) {
-		var fits []int
-		for i, sz := range animPoolSizes {
-			if sz.X <= w && sz.Y <= h {
-				fits = append(fits, i)
-			}
+	var fits, smaller []int
+	cover := -1 // the size of the canvas, if in the pool
+	for i, sz := range animPoolSizes {
+		switch {
+		case sz.X == w && sz.Y == h:
+			cover = i
+		case sz.X <= w && sz.Y <= h:
+			smaller = append(smaller, i)
 		}
+	}
+	fits = append(fits, smaller...)
+	if cover >= 0 {
+		fits = append(fits, cover)
+	}
+	n := 1 + next(8)
+	chain := -1 // the full frame of the chain of keyframes, if any
+	if cover >= 0 && len(smaller) > 0 && n >= 4 && next(4) == 0 {
+		chain = 1 + next(n-3)
+	}
+	for i := range n {
 		size := fits[next(len(fits))]
+		if cover >= 0 && next(4) == 0 {
+			size = cover
+		}
+		inChain := chain >= 0 && i >= chain-1 && i <= chain+2
+		switch {
+		case i == chain:
+			size = cover
+		case i == chain+1 && chain >= 0:
+			size = smaller[next(len(smaller))]
+		}
 		sz := animPoolSizes[size]
 		x, y := 2*next((w-sz.X)/2+1), 2*next((h-sz.Y)/2+1)
-		if next(32) == 0 {
+		if next(32) == 0 && !inChain {
 			x = w + w&1 // past the canvas
 		}
 		fw, fh := sz.X, sz.Y
-		if next(8) == 0 {
+		if next(8) == 0 && !inChain {
 			fw, fh = 1+next(64), 1+next(64)
 		}
 		dur := []int{0, 1, 100, 0xFFFFFF, next(1000)}[next(5)]
@@ -357,11 +388,25 @@ func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
 		if next(3) == 0 {
 			method |= 1
 		}
-		p = append(p, method)
 		kind := next(animKindBrokenLossless)
 		if next(16) == 0 {
 			kind = animKindBrokenLossless + next(2)
 		}
+		if inChain {
+			switch i - chain {
+			case -1:
+				method &^= 1
+			case 0:
+				method = 1
+				kind = []int{animKindLossyAlpha, animKindLossless}[next(2)]
+			case 1:
+				method |= 1
+			case 2:
+				method &^= 2
+				kind = []int{animKindLossyAlpha, animKindLossless, animKindHintOff}[next(3)]
+			}
+		}
+		p = append(p, method)
 		p = append(p, animPoolChunks(t, kind, size)...)
 		chunks = append(chunks, riffChunk("ANMF", p))
 	}
@@ -372,6 +417,77 @@ func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
 	}
 	c.threads, c.scratch, c.garbage = next(2) == 1, next(2) == 1, next(2) == 1
 	return c
+}
+
+// TestAnimComposeKeyChain composes a chain of keyframes that shows two
+// frames late (see randomAnimComposeCase) on a 16 x 16 canvas, of
+// lossless frames with alpha from the pool: frame 1 (3 x 5, not
+// disposed); frame 2 (16 x 16, blended: not a keyframe; disposed to the
+// background); frame 3 (8 x 8, disposed to the background: a keyframe,
+// as frame 2 covers the canvas); frame 4 (7 x 4 at (8, 12), blended: a
+// keyframe, as frame 3 is one). libwebp does not blend frame 4, so the
+// canvas is frame 4 decoded alone, at its offset, on transparent black,
+// with the colors under its alpha 0 that blending over the transparent
+// canvas would clear. The test checks that without a model, and holds
+// the compositor to the reference model on it in every mode.
+func TestAnimComposeKeyChain(t *testing.T) {
+	const w, h = 16, 16
+	sizes := map[image.Point]int{}
+	for i, sz := range animPoolSizes {
+		sizes[sz] = i
+	}
+	frame := func(w, h int) []byte { return animPoolChunks(t, animKindLossless, sizes[image.Pt(w, h)]) }
+	data := animFile(w, h,
+		animFrame{0, 0, 3, 5, frame(3, 5)},
+		animFrame{0, 0, w, h, frame(w, h)},
+		animFrame{0, 0, 8, 8, frame(8, 8)},
+		animFrame{8, 12, 7, 4, frame(7, 4)})
+	animSetMethod(data, 1, 1)
+	animSetMethod(data, 2, 1)
+	dm, err := container.Demux(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dm.Frames[1].HasAlpha || !dm.Frames[1].Blend || !dm.Frames[3].Blend {
+		t.Fatal("frame 2 or 4 is not blended, or frame 2 has no alpha")
+	}
+
+	d, err := NewDecoderBytes(riffFile(frame(7, 4)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := d.Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f4 := img.(*image.NRGBA)
+	hidden := 0 // pixels of alpha 0 with a color
+	for i := 0; i < len(f4.Pix); i += 4 {
+		if f4.Pix[i+3] == 0 && f4.Pix[i]|f4.Pix[i+1]|f4.Pix[i+2] != 0 {
+			hidden++
+		}
+	}
+	if hidden == 0 {
+		t.Fatal("frame 4 has no color under alpha 0")
+	}
+	want := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range 4 {
+		copy(want.Pix[(12+y)*want.Stride+4*8:], f4.Pix[y*f4.Stride:][:4*7])
+	}
+
+	a := newAnimCompositor(&dm, image.Rectangle{}, nil)
+	var got *image.NRGBA
+	for range 4 {
+		if got, _, err = a.next(&Config{}, call{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got.Pix, want.Pix) {
+		t.Errorf("frame 4: the canvas is not frame 4 alone on transparent black")
+	}
+	for i := range 8 {
+		checkAnimCompose(t, animComposeCase{data: data, threads: i&1 != 0, scratch: i&2 != 0, garbage: i&4 != 0})
+	}
 }
 
 // TestAnimComposeRandom holds animCompositor to the reference model on
@@ -410,6 +526,7 @@ func TestAnimComposeRandom(t *testing.T) {
 		{"canvases compared", st.compared, 2 * n},
 		{"keyframes covering the canvas", st.keyFull, n / 10},
 		{"keyframes after a disposed keyframe", st.keyDisposed, n / 10},
+		{"frames not blended two frames after a disposed full frame", st.keyChain, n / 40},
 		{"blended frames", st.blended, n},
 		{"blended frames over a disposed rectangle", st.blendedDisposed, n / 15},
 		{"blended frames with the alpha hint off", st.blendedHintOff, n / 10},
@@ -442,12 +559,15 @@ func logAnimComposeCase(t *testing.T, i int, c animComposeCase) {
 // animComposeStats counts what random animations exercise: in the files
 // the demuxer accepts, the frames that libwebp treats as keyframes for
 // covering the canvas or for following a keyframe disposed to the
-// background, and the frames it blends, over the rectangle of a frame
-// disposed to the background, losslessly with the alpha hint cleared, or
-// lossy with ALPH.
+// background, among the latter those that it would blend otherwise and
+// that are keyframes only because the frame before them follows a full
+// frame (the chains of randomAnimComposeCase), and the frames it blends,
+// over the rectangle of a frame disposed to the background, losslessly
+// with the alpha hint cleared, or lossy with ALPH.
 type animComposeStats struct {
 	rejected, cropped, compared  int
 	keyFull, keyDisposed         int
+	keyChain                     int
 	blended, blendedDisposed     int
 	blendedHintOff, blendedLossy int
 	opaqueLossy                  int
@@ -469,13 +589,16 @@ func (st *animComposeStats) add(t *testing.T, c animComposeCase) {
 		return image.Rect(int(f.X), int(f.Y), int(f.X+f.Width), int(f.Y+f.Height))
 	}
 	prevKey := false
+	// chain reports that the last frame is a keyframe only for following
+	// a full frame, not a keyframe, disposed to the background.
+	chain := false
 	for i := range dm.Frames {
 		f := &dm.Frames[i]
 		var parsed container.Image
 		if err := container.ParseInto(f.Fragment, &parsed); err != nil {
 			t.Fatal(err)
 		}
-		key := i == 0
+		key, keyChain := i == 0, false
 		if !key && (!f.HasAlpha || !f.Blend) && full(f) {
 			key = true
 			st.keyFull++
@@ -483,7 +606,16 @@ func (st *animComposeStats) add(t *testing.T, c animComposeCase) {
 		if prev := &dm.Frames[max(i-1, 0)]; !key && i > 0 && prev.DisposeBackground && (full(prev) || prevKey) {
 			key = true
 			st.keyDisposed++
+			keyChain = full(prev) && !prevKey
+			if chain && !full(prev) && !rect(f).In(rect(prev)) && f.Blend && (parsed.VP8L != nil || parsed.ALPH != nil) {
+				// libwebp does not blend this frame because its last
+				// frame is a keyframe for the full one before: a frame
+				// it would blend otherwise, two frames after the full
+				// frame.
+				st.keyChain++
+			}
 		}
+		chain = keyChain
 		if i > 0 && parsed.VP8L == nil && parsed.ALPH == nil {
 			st.opaqueLossy++
 		}
