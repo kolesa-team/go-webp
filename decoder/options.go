@@ -34,7 +34,10 @@ import (
 // corner is rounded down to even coordinates, as libwebp does.
 //
 // Scale.Max holds the output width and height; scaling is enabled when both
-// are positive. Scaling is applied after cropping.
+// are positive. Scaling is applied after cropping. It follows libwebp's
+// portable C rescaler bit for bit, also where its 32-bit arithmetic
+// overflows: at extreme ratios, and for pictures 1 or 2 pixels wide
+// enlarged vertically (see "Running on a server" in the README).
 type Options struct {
 	BypassFiltering        bool
 	NoFancyUpsampling      bool
