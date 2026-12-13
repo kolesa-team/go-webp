@@ -40,10 +40,30 @@ import (
 )
 
 // replayEnv names the directories of more inputs for
-// TestInteropReplayCorpus, separated like PATH: the corpus of a local
-// fuzzing run ($(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2),
-// or raw files (internal/cmd/fuzzraw writes them from a corpus).
+// TestInteropReplayCorpus, separated like PATH: the corpora that fuzzing
+// the targets of replayCorpora leaves in the fuzzing cache, one directory
+// per target, such as $C/decoder/FuzzDecode and
+// $C/internal/container/FuzzDemux with C set to
+// $(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2 (or the
+// corpus directories of a campaign); or raw files (internal/cmd/fuzzraw
+// writes them from a corpus). Corpus files without a []byte or string
+// value, those of the targets that take numbers only, are skipped and
+// counted (replayFileInput), so $C itself works too, though it also
+// replays the byte inputs of targets that read no WebP file.
 const replayEnv = "REPLAY_CORPUS"
+
+// replayCorpora are the committed corpus directories of the fuzz targets
+// whose first argument is a WebP file; a corpus file there without a
+// []byte value is an error. The other fuzz targets of the module take
+// pixels, bitstreams without a RIFF header, or numbers only. A new fuzz
+// target that reads WebP files adds its directory here.
+var replayCorpora = []string{
+	"testdata/fuzz/FuzzDecode",
+	"testdata/fuzz/FuzzNewDecoderStream",
+	"testdata/fuzz/FuzzNewDecoderBytes",
+	"../internal/container/testdata/fuzz/FuzzDemux",
+	"../internal/container/testdata/fuzz/FuzzParse",
+}
 
 // Inputs whose replay would cost too much are left out. anim_raw
 // allocates two canvases once its demuxer has accepted a file, clears one
@@ -64,7 +84,7 @@ const (
 // replayInputs returns the inputs of TestInteropReplayCorpus by name: the
 // files the fuzz targets of this package and of internal/container are
 // seeded with, and their synthetic seeds; the corpus files committed in
-// testdata/fuzz; and the files under the directories of replayEnv, corpus
+// replayCorpora; and the files under the directories of replayEnv, corpus
 // files or raw.
 func replayInputs(t *testing.T) map[string][]byte {
 	inputs := map[string][]byte{}
@@ -89,26 +109,25 @@ func replayInputs(t *testing.T) map[string][]byte {
 	for _, a := range animParseRefused(3, 2) {
 		inputs["animParseRefused/"+a.name] = a.data
 	}
-	corpora, err := filepath.Glob("testdata/fuzz/*/*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	more, err := filepath.Glob("../internal/*/testdata/fuzz/*/*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range append(corpora, more...) {
-		data, err := fuzzCorpusInput(readPath(t, name))
+	for _, dir := range replayCorpora {
+		names, err := filepath.Glob(filepath.Join(dir, "*"))
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatal(err)
 		}
-		inputs[name] = data
+		for _, name := range names {
+			data, err := fuzzCorpusInput(readPath(t, name))
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			inputs[name] = data
+		}
 	}
+	skipped := 0
 	for _, dir := range filepath.SplitList(os.Getenv(replayEnv)) {
 		if dir == "" {
 			continue
 		}
-		n := len(inputs)
+		n, skips := len(inputs), 0
 		err := filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
 			if err != nil || e.IsDir() {
 				return err
@@ -117,20 +136,27 @@ func replayInputs(t *testing.T) map[string][]byte {
 			if err != nil {
 				return err
 			}
-			if bytes.HasPrefix(data, []byte(fuzzCorpusVersion)) {
-				if data, err = fuzzCorpusInput(data); err != nil {
-					return fmt.Errorf("%s: %v", path, err)
-				}
+			input, skip, err := replayFileInput(data)
+			switch {
+			case err != nil:
+				return fmt.Errorf("%s: %v", path, err)
+			case skip:
+				skips++
+			default:
+				inputs[path] = input
 			}
-			inputs[path] = data
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("%s=%s: %v", replayEnv, dir, err)
 		}
 		if len(inputs) == n {
-			t.Fatalf("%s=%s: no files", replayEnv, dir)
+			t.Fatalf("%s=%s: no inputs (%d corpus files without a []byte or string value)", replayEnv, dir, skips)
 		}
+		skipped += skips
+	}
+	if skipped > 0 {
+		t.Logf("%s: skipped %d corpus files without a []byte or string value (fuzz targets that read no WebP file)", replayEnv, skipped)
 	}
 	return inputs
 }

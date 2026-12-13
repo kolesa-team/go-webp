@@ -1207,11 +1207,21 @@ go tool cover -html=coverage.txt           # browse that coverage report
 
 `anim_raw` is `decoder/testdata/anim/anim_raw.c` built against libwebp
 1.6.0, as `decoder/testdata/anim/gen.sh` shows. With it,
-`TestInteropReplayCorpus` replays the seeds and committed corpora of the
-fuzz targets through libwebp and this package and compares the verdicts,
-the frame tables and the posters; `REPLAY_CORPUS` adds directories, such
-as the corpus of a local fuzzing run
-(`$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2`).
+`TestInteropReplayCorpus` compares libwebp and this package on the seeds
+and committed corpora of the fuzz targets that read WebP files: the
+verdicts, the frame tables and the posters. `REPLAY_CORPUS` adds
+directories (a list like `PATH`) of corpus files or raw inputs, such as
+the corpora that fuzzing those targets leaves in the cache:
+
+```bash
+C=$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2
+REPLAY_CORPUS=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse \
+  ANIM_RAW=/tmp/anim_raw go test -tags interop -run TestInteropReplayCorpus ./decoder
+```
+
+Corpus files without a `[]byte` or `string` value (of the targets that
+take numbers only) are skipped and counted, so `$C` itself also works,
+though it replays the byte inputs of every other target too.
 
 CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the
