@@ -1,0 +1,721 @@
+// The MIT License (MIT)
+//
+// Copyright (c) 2019 Amangeldy Kadyl
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+package decoder
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/encoder"
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/utils"
+)
+
+// Tests of animCompositor against the reference model
+// (anim_reference_test.go), which the manifest holds to libwebp: on every
+// fixture and on random animations, with and without threads, with
+// direct decoding and with scratch rows forced, on a new canvas and on
+// one lent with stale bytes in it, on the whole canvas and on crops of
+// it.
+
+// animComposeCase is an animation and the way to compose it.
+type animComposeCase struct {
+	data []byte
+	// crop is the part of the canvas composed; empty for all of it.
+	crop image.Rectangle
+	// threads sets Config.UseThreads, scratch animCompositor.forceScratch.
+	threads, scratch bool
+	// garbage lends the compositor a canvas full of stale bytes.
+	garbage bool
+}
+
+func (c animComposeCase) String() string {
+	return fmt.Sprintf("crop=%v threads=%v scratch=%v garbage=%v", c.crop, c.threads, c.scratch, c.garbage)
+}
+
+// checkAnimCompose composes c.data with animCompositor and with the
+// reference model side by side and requires the same verdicts and
+// canvases: the demuxer rejects the file for both or neither; each canvas
+// of the compositor is the crop of the reference's, with the same
+// timestamp; the compositor fails on the frame where the reference fails,
+// with the same error, or, with a crop, on that frame or later or not at
+// all (it decodes nothing outside the crop and below it); after the last
+// frame it returns io.EOF, and after an error that error, again. It
+// returns the number of canvases compared.
+func checkAnimCompose(t *testing.T, c animComposeCase) int {
+	t.Helper()
+	cfg := &Config{UseThreads: c.threads}
+	ref, refErr := newRefAnimDecoder(c.data, cfg)
+	dm, err := container.Demux(c.data, nil)
+	if (err != nil) != (refErr != nil) || err != nil && err.Error() != refErr.Error() {
+		t.Fatalf("%v: Demux error %v, the reference's %v", c, err, refErr)
+	}
+	if err != nil {
+		return 0
+	}
+	crop := c.crop
+	if crop.Empty() {
+		crop = image.Rect(0, 0, dm.CanvasWidth, dm.CanvasHeight)
+	}
+	var reuse *image.NRGBA
+	if c.garbage {
+		// Larger than the canvas, and not of its shape.
+		n := 4*crop.Dx()*crop.Dy() + 4*7
+		reuse = &image.NRGBA{Pix: bytes.Repeat([]byte{0xAA, 0x55, 0x01, 0xFE, 0x80, 0x00, 0xFF}, n/7+1)[:n], Stride: 4 * 7, Rect: image.Rect(0, 0, 7, n/28)}
+	}
+	a := newAnimCompositor(&dm, c.crop, reuse)
+	a.forceScratch = c.scratch
+	compared := 0
+	for k := 0; ; k++ {
+		got, end, err := a.next(cfg, call{})
+		if !ref.hasMoreFrames() {
+			if err != io.EOF || got != nil {
+				t.Fatalf("%v: after the last frame: %v, want io.EOF", c, err)
+			}
+			if _, _, err := a.next(cfg, call{}); err != io.EOF {
+				t.Fatalf("%v: next again after io.EOF: %v", c, err)
+			}
+			return compared
+		}
+		want, ts, refErr := ref.getNext()
+		if refErr != nil {
+			if err == nil && c.crop.Empty() {
+				t.Fatalf("%v: frame %d composed, the reference fails: %v", c, k, refErr)
+			}
+			if err != nil && status.CodeOf(err) != status.CodeOf(refErr) {
+				t.Fatalf("%v: frame %d fails with %v, the reference with %v", c, k, err, refErr)
+			}
+			if err != nil {
+				if _, _, again := a.next(cfg, call{}); again != err {
+					t.Fatalf("%v: next after the error %v: %v", c, err, again)
+				}
+			}
+			return compared
+		}
+		if err != nil {
+			t.Fatalf("%v: frame %d: %v; the reference composes it", c, k, err)
+		}
+		if got.Rect != image.Rect(0, 0, crop.Dx(), crop.Dy()) || got.Stride != 4*crop.Dx() {
+			t.Fatalf("%v: frame %d: canvas %v stride %d, want the crop", c, k, got.Rect, got.Stride)
+		}
+		if reuse != nil && &got.Pix[0] != &reuse.Pix[0] {
+			t.Fatalf("%v: the canvas does not use the memory lent", c)
+		}
+		if int32(end) != ts {
+			t.Fatalf("%v: frame %d ends at %d, the reference's timestamp is %d", c, k, end, ts)
+		}
+		w4 := dm.CanvasWidth * 4
+		for y := 0; y < crop.Dy(); y++ {
+			g := got.Pix[y*got.Stride:][:4*crop.Dx()]
+			w := want[(crop.Min.Y+y)*w4+4*crop.Min.X:][:4*crop.Dx()]
+			if !bytes.Equal(g, w) {
+				x := 0
+				for g[x] == w[x] {
+					x++
+				}
+				t.Fatalf("%v: frame %d differs from the reference first at (%d, %d) of the crop: %v, want %v", c, k, x/4, y, g[x&^3:x&^3+4], w[x&^3:x&^3+4])
+			}
+		}
+		compared++
+	}
+}
+
+// animCrops returns crops of a w x h canvas: inside it with odd corners,
+// across one edge or corner of it, a single pixel, a row, a column.
+func animCrops(w, h int) []image.Rectangle {
+	crops := []image.Rectangle{
+		image.Rect(w/3, h/4, w/3+(w+1)/2, h/4+(h+1)/2),
+		image.Rect(0, 0, (w+1)/2, h),
+		image.Rect(w/2, h/3, w, h),
+		image.Rect(w-1, h-1, w, h),
+		image.Rect(0, h/2, w, h/2+1),
+		image.Rect(w/2, 0, w/2+1, h),
+	}
+	if w > 6 && h > 6 {
+		crops = append(crops, image.Rect(1, 3, w-3, h-1))
+	}
+	return crops
+}
+
+// TestAnimComposeFixtures holds animCompositor to the reference model on
+// every fixture, threads on and off, scratch forced or not, on a new
+// canvas and on a lent one full of stale bytes, for the whole canvas and
+// for crops of it.
+func TestAnimComposeFixtures(t *testing.T) {
+	entries := readAnimManifest(t)
+	frames := 0
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(animDir, e.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		crops := []image.Rectangle{{}}
+		if e.ErrFrame != -1 {
+			crops = append(crops, animCrops(e.CanvasW, e.CanvasH)...)
+		}
+		t.Run(e.Name, func(t *testing.T) {
+			for _, crop := range crops {
+				for i := range 8 {
+					c := animComposeCase{data: data, crop: crop, threads: i&1 != 0, scratch: i&2 != 0, garbage: i&4 != 0}
+					n := checkAnimCompose(t, c)
+					if crop.Empty() && e.ErrFrame != -1 && n != len(e.Outputs) {
+						t.Fatalf("%v: %d canvases compared, the manifest has %d", c, n, len(e.Outputs))
+					}
+					frames += n
+				}
+			}
+		})
+	}
+	if testing.Verbose() {
+		t.Logf("%d canvases compared", frames)
+	}
+}
+
+// Kinds of the frames of random animations.
+const (
+	animKindLossy          = iota // VP8 alone: opaque
+	animKindLossyAlpha            // ALPH and VP8
+	animKindLossless              // VP8L with alpha, RGB kept under alpha 0
+	animKindOpaque                // VP8L without alpha
+	animKindHintOff               // VP8L with alpha and its alpha hint cleared
+	animKindBrokenLossless        // VP8L whose data after the header is noise
+	animKindBrokenLossy           // ALPH and VP8 whose partitions are noise
+	animKinds
+)
+
+// animPoolSizes are the sizes of the frames of random animations.
+var animPoolSizes = []image.Point{{1, 1}, {2, 2}, {3, 5}, {7, 4}, {8, 8}, {13, 9}, {16, 16}, {21, 14}, {30, 30}, {33, 17}, {40, 40}, {64, 48}}
+
+// animPool holds the image chunks of a frame of each kind and size,
+// pool[kind][size].
+var animPool struct {
+	once sync.Once
+	pool [animKinds][][]byte
+	err  error
+}
+
+// animPoolChunks returns the frame of the given kind and size (index into
+// animPoolSizes), made once.
+func animPoolChunks(t testing.TB, kind, size int) []byte {
+	t.Helper()
+	animPool.once.Do(func() { animPool.err = makeAnimPool() })
+	if animPool.err != nil {
+		t.Fatal(animPool.err)
+	}
+	return animPool.pool[kind][size]
+}
+
+// makeAnimPool encodes the frames of animPool: random pixels whose alpha
+// is 0, 255 or anything, in equal shares (255 everywhere for the opaque
+// kinds), with random colors under alpha 0 too.
+func makeAnimPool() error {
+	r := rand.New(rand.NewPCG(21, 22))
+	lossy, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 70)
+	if err != nil {
+		return err
+	}
+	lossless, err := encoder.NewLosslessEncoderOptions(encoder.PresetDefault, 1)
+	if err != nil {
+		return err
+	}
+	lossless.Exact = 1
+	for kind := range animKinds {
+		for _, sz := range animPoolSizes {
+			img := image.NewNRGBA(image.Rect(0, 0, sz.X, sz.Y))
+			for i := range img.Pix {
+				img.Pix[i] = byte(r.Uint32())
+			}
+			opaque := kind == animKindLossy || kind == animKindOpaque
+			for i := 3; i < len(img.Pix); i += 4 {
+				switch {
+				case opaque:
+					img.Pix[i] = 255
+				case r.IntN(3) == 0:
+					img.Pix[i] = 0
+				case r.IntN(2) == 0:
+					img.Pix[i] = 255
+				}
+			}
+			if !opaque {
+				img.Pix[3] = 128 // some alpha, whatever the draw
+			}
+			o := lossless
+			if kind == animKindLossy || kind == animKindLossyAlpha || kind == animKindBrokenLossy {
+				o = lossy
+			}
+			var buf bytes.Buffer
+			if err := encodeTo(&buf, img, o); err != nil {
+				return err
+			}
+			chunks := stillImageChunks(buf.Bytes())
+			switch kind {
+			case animKindHintOff:
+				chunks[8+4] &^= 0x10
+			case animKindBrokenLossless:
+				noise(r, chunks[8+5:])
+			case animKindBrokenLossy:
+				// The VP8 chunk follows ALPH; its frame header is 10 bytes.
+				off := bytes.Index(chunks, []byte("VP8 "))
+				noise(r, chunks[off+8+10:])
+			}
+			animPool.pool[kind] = append(animPool.pool[kind], chunks)
+		}
+	}
+	return nil
+}
+
+func noise(r *rand.Rand, b []byte) {
+	for i := range b {
+		b[i] = byte(r.Uint32())
+	}
+}
+
+// randomAnimComposeCase makes an animation of up to 8 frames on a canvas
+// of up to 64 x 64 pixels, and the way to compose it, from next, which
+// returns a number in [0, n): random ANMF fields (offsets, durations,
+// dispose and blend, and sometimes a size that disagrees with the
+// bitstream's, which libwebp ignores), frames of every kind from the
+// pool, sometimes one past the canvas (the demuxer rejects the file);
+// the VP8X alpha flag, the ANIM background and loop count; a crop. A
+// fuzz target can make next from its input.
+func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
+	t.Helper()
+	var w, h int
+	if next(2) == 0 {
+		sz := animPoolSizes[next(len(animPoolSizes))]
+		w, h = sz.X, sz.Y // frames of that size cover the canvas
+	} else {
+		w, h = 1+next(64), 1+next(64)
+	}
+	flags := uint32(0x02)
+	if next(4) != 0 {
+		flags |= 0x10
+	}
+	anim := []byte{byte(next(256)), byte(next(256)), byte(next(256)), byte(next(256)), byte(next(3)), 0}
+	chunks := [][]byte{vp8xChunk(flags, w, h), riffChunk("ANIM", anim)}
+	le24 := func(b []byte, v int) []byte { return append(b, byte(v), byte(v>>8), byte(v>>16)) }
+	for range 1 + next(8) {
+		var fits []int
+		for i, sz := range animPoolSizes {
+			if sz.X <= w && sz.Y <= h {
+				fits = append(fits, i)
+			}
+		}
+		size := fits[next(len(fits))]
+		sz := animPoolSizes[size]
+		x, y := 2*next((w-sz.X)/2+1), 2*next((h-sz.Y)/2+1)
+		if next(32) == 0 {
+			x = w + w&1 // past the canvas
+		}
+		fw, fh := sz.X, sz.Y
+		if next(8) == 0 {
+			fw, fh = 1+next(64), 1+next(64)
+		}
+		dur := []int{0, 1, 100, 0xFFFFFF, next(1000)}[next(5)]
+		p := le24(nil, x/2)
+		p = le24(p, y/2)
+		p = le24(p, fw-1)
+		p = le24(p, fh-1)
+		p = le24(p, dur)
+		var method byte // bit 1: no blend; bit 0: dispose to the background
+		if next(4) == 0 {
+			method |= 2
+		}
+		if next(3) == 0 {
+			method |= 1
+		}
+		p = append(p, method)
+		kind := next(animKindBrokenLossless)
+		if next(16) == 0 {
+			kind = animKindBrokenLossless + next(2)
+		}
+		p = append(p, animPoolChunks(t, kind, size)...)
+		chunks = append(chunks, riffChunk("ANMF", p))
+	}
+	c := animComposeCase{data: riffFile(chunks...)}
+	if next(3) == 0 {
+		x, y := next(w), next(h)
+		c.crop = image.Rect(x, y, x+1+next(w-x), y+1+next(h-y))
+	}
+	c.threads, c.scratch, c.garbage = next(2) == 1, next(2) == 1, next(2) == 1
+	return c
+}
+
+// TestAnimComposeRandom holds animCompositor to the reference model on
+// random animations (randomAnimComposeCase), and checks that they test
+// what they are for (animComposeStats).
+func TestAnimComposeRandom(t *testing.T) {
+	n := 10000
+	if testing.Short() {
+		n = 2000
+	}
+	r := rand.New(rand.NewPCG(23, 24))
+	next := func(n int) int { return r.IntN(n) }
+	var st animComposeStats
+	for i := range n {
+		c := randomAnimComposeCase(t, next)
+		st.add(t, c)
+		st.compared += checkAnimCompose(t, c)
+		if t.Failed() {
+			t.Fatalf("case %d", i)
+		}
+	}
+	if testing.Verbose() {
+		t.Logf("%+v", st)
+	}
+	for _, v := range []struct {
+		name     string
+		got, min int
+	}{
+		{"rejected files", st.rejected, n / 50},
+		{"accepted files", n - st.rejected, n * 3 / 4},
+		{"crops", st.cropped, n / 5},
+		{"canvases compared", st.compared, 2 * n},
+		{"keyframes covering the canvas", st.keyFull, n / 10},
+		{"keyframes after a disposed keyframe", st.keyDisposed, n / 10},
+		{"blended frames", st.blended, n},
+		{"blended frames over a disposed rectangle", st.blendedDisposed, n / 15},
+		{"blended frames with the alpha hint off", st.blendedHintOff, n / 10},
+		{"lossy frames with alpha blended", st.blendedLossy, n / 5},
+		{"lossy frames without alpha after the first", st.opaqueLossy, n / 5},
+	} {
+		if v.got < v.min {
+			t.Errorf("%d cases have %d %s, want at least %d", n, v.got, v.name, v.min)
+		}
+	}
+}
+
+// animComposeStats counts what random animations exercise: in the files
+// the demuxer accepts, the frames that libwebp treats as keyframes for
+// covering the canvas or for following a keyframe disposed to the
+// background, and the frames it blends, over the rectangle of a frame
+// disposed to the background, losslessly with the alpha hint cleared, or
+// lossy with ALPH.
+type animComposeStats struct {
+	rejected, cropped, compared  int
+	keyFull, keyDisposed         int
+	blended, blendedDisposed     int
+	blendedHintOff, blendedLossy int
+	opaqueLossy                  int
+}
+
+func (st *animComposeStats) add(t *testing.T, c animComposeCase) {
+	if !c.crop.Empty() {
+		st.cropped++
+	}
+	dm, err := container.Demux(c.data, nil)
+	if err != nil {
+		st.rejected++
+		return
+	}
+	full := func(f *container.Frame) bool {
+		return int(f.Width) == dm.CanvasWidth && int(f.Height) == dm.CanvasHeight
+	}
+	rect := func(f *container.Frame) image.Rectangle {
+		return image.Rect(int(f.X), int(f.Y), int(f.X+f.Width), int(f.Y+f.Height))
+	}
+	prevKey := false
+	for i := range dm.Frames {
+		f := &dm.Frames[i]
+		var parsed container.Image
+		if err := container.ParseInto(f.Fragment, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		key := i == 0
+		if !key && (!f.HasAlpha || !f.Blend) && full(f) {
+			key = true
+			st.keyFull++
+		}
+		if prev := &dm.Frames[max(i-1, 0)]; !key && i > 0 && prev.DisposeBackground && (full(prev) || prevKey) {
+			key = true
+			st.keyDisposed++
+		}
+		if i > 0 && parsed.VP8L == nil && parsed.ALPH == nil {
+			st.opaqueLossy++
+		}
+		if !key && f.Blend && (parsed.VP8L != nil || parsed.ALPH != nil) {
+			st.blended++
+			if prev := &dm.Frames[i-1]; prev.DisposeBackground && rect(prev).Overlaps(rect(f)) {
+				st.blendedDisposed++
+			}
+			if parsed.VP8L != nil && !f.HasAlpha {
+				st.blendedHintOff++
+			}
+			if parsed.ALPH != nil {
+				st.blendedLossy++
+			}
+		}
+		prevKey = key
+	}
+}
+
+// TestAnimComposeErrors checks the errors of the compositor: they are
+// sticky; the context is checked between frames and while the canvas is
+// cleared; composeAnimation returns the errors of the demuxer, of a frame
+// and of a crop outside the canvas, and stops when yield returns false.
+func TestAnimComposeErrors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(animDir, "craft_vp8l_garbage_frame2.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	err = composeAnimation(data, nil, image.Rectangle{}, &Config{}, call{}, func(i int, canvas *image.NRGBA, end int64) bool {
+		got = append(got, i)
+		return true
+	})
+	if status.CodeOf(err) != utils.Vp8StatusBitstreamError || len(got) != 1 {
+		t.Errorf("garbage frame 2: %v after frames %v, want a bitstream error after frame 0", err, got)
+	}
+
+	data, err = os.ReadFile(filepath.Join(animDir, "mux_keyframe_dispose.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = got[:0]
+	err = composeAnimation(data, nil, image.Rect(1, 2, 5, 6), &Config{}, call{}, func(i int, canvas *image.NRGBA, end int64) bool {
+		got = append(got, i)
+		return i < 2
+	})
+	if err != nil || len(got) != 3 {
+		t.Errorf("yield false after frame 2: %v after frames %v", err, got)
+	}
+	got = got[:0]
+	err = composeAnimation(data, nil, image.Rectangle{}, &Config{}, call{}, func(i int, canvas *image.NRGBA, end int64) bool {
+		got = append(got, i)
+		return true
+	})
+	if err != nil || len(got) != 6 {
+		t.Errorf("to the end: %v after frames %v, want 6 frames", err, got)
+	}
+	err = composeAnimation(data, nil, image.Rect(60, 0, 70, 10), &Config{}, call{}, func(int, *image.NRGBA, int64) bool {
+		t.Fatal("yield called")
+		return false
+	})
+	if status.CodeOf(err) != utils.Vp8StatusInvalidParam {
+		t.Errorf("crop outside the canvas: %v, want INVALID_PARAM", err)
+	}
+	if err := composeAnimation(data[:40], nil, image.Rectangle{}, &Config{}, call{}, nil); err == nil {
+		t.Error("truncated file: no error")
+	}
+
+	// Cancelled between frames, and then sticky.
+	dm, err := container.Demux(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a := newAnimCompositor(&dm, image.Rectangle{}, nil)
+	if _, _, err := a.next(&Config{}, call{ctx: ctx}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	_, _, err = a.next(&Config{}, call{ctx: ctx})
+	if !errors.Is(err, context.Canceled) || status.CodeOf(err) != utils.Vp8StatusUserAbort {
+		t.Fatalf("cancelled: %v", err)
+	}
+	if _, _, again := a.next(&Config{}, call{}); again != err {
+		t.Errorf("next after %v: %v", err, again)
+	}
+
+	// Cancelled while a lent canvas is cleared for frame 1 (a keyframe
+	// smaller than the canvas), after the first batch of rows; and while
+	// the frame is decoded.
+	big := animFile(100, 3*animClearBatch, animFrame{0, 0, 2, 2, riffChunk("VP8L", vp8lSolid(2, 2))})
+	if dm, err = container.Demux(big, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, checks := range []int{2, 3} {
+		a = newAnimCompositor(&dm, image.Rectangle{}, image.NewNRGBA(image.Rect(0, 0, 100, 3*animClearBatch)))
+		ctx := &countdownContext{Context: context.Background(), left: checks}
+		if _, _, err := a.next(&Config{}, call{ctx: ctx}); !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled at check %d: %v", checks, err)
+		}
+	}
+	a = newAnimCompositor(&dm, image.Rectangle{}, image.NewNRGBA(image.Rect(0, 0, 100, 3*animClearBatch)))
+	ctx = &countdownContext{Context: context.Background(), left: 4}
+	if _, _, err := a.next(&Config{}, call{ctx: ctx}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled in the decode: %v", err)
+	}
+
+	// A frame that ParseInto refuses (the demuxer does not make one).
+	a = newAnimCompositor(&container.Demuxed{CanvasWidth: 4, CanvasHeight: 4, Frames: []container.Frame{{Fragment: []byte("RIFF"), Width: 4, Height: 4}}}, image.Rectangle{}, nil)
+	if _, _, err := a.next(&Config{}, call{}); err == nil {
+		t.Error("broken fragment: no error")
+	}
+
+	// The errors of pipeline.NewCanvas are the first frame's.
+	a = newAnimCompositor(&container.Demuxed{Frames: dm.Frames}, image.Rectangle{}, nil)
+	if _, _, err := a.next(&Config{}, call{}); status.CodeOf(err) != utils.Vp8StatusInvalidParam {
+		t.Errorf("canvas of 0 pixels: %v, want INVALID_PARAM", err)
+	}
+}
+
+// TestAnimComposeAllocs checks that the compositor itself allocates
+// nothing per frame: the frames of this animation lie outside the crop,
+// so no codec runs, and only the first frame makes the canvas.
+func TestAnimComposeAllocs(t *testing.T) {
+	frames := []animFrame{{0, 0, 4, 4, riffChunk("VP8L", vp8lSolid(4, 4))}}
+	for range 30 {
+		frames = append(frames, animFrame{40, 30, 4, 4, riffChunk("VP8L", vp8lClear(4, 4))})
+	}
+	dm, err := container.Demux(animFile(64, 48, frames...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newAnimCompositor(&dm, image.Rect(0, 0, 8, 8), nil)
+	cfg := &Config{}
+	if _, _, err := a.next(cfg, call{}); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		if _, _, err := a.next(cfg, call{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("%v allocations per frame, want 0", allocs)
+	}
+}
+
+// countdownContext is a context whose Err is nil for its first left
+// calls, and context.Canceled after that.
+type countdownContext struct {
+	context.Context
+	left int
+}
+
+func (c *countdownContext) Done() <-chan struct{} { return make(chan struct{}) }
+func (c *countdownContext) Err() error {
+	if c.left--; c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// BenchmarkAnimCompose measures the compositor on the fixtures that
+// libwebp composes to the end, all of them as one run, and on a larger
+// synthetic animation whose frames blend, reporting the time and the
+// allocations per frame: the baseline of the SIMD kernels of blending.
+func BenchmarkAnimCompose(b *testing.B) {
+	var fixtures [][]byte
+	for _, e := range readAnimManifest(b) {
+		if e.ErrFrame != animNoError {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(animDir, e.Name))
+		if err != nil {
+			b.Fatal(err)
+		}
+		fixtures = append(fixtures, data)
+	}
+	for _, c := range []struct {
+		name  string
+		files [][]byte
+	}{
+		{"fixtures", fixtures},
+		{"blend480x360", [][]byte{animBlendBench(b)}},
+	} {
+		for _, threads := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%s/threads=%v", c.name, threads), func(b *testing.B) {
+				cfg := &Config{UseThreads: threads}
+				frames := 0
+				run := func() {
+					frames = 0
+					for _, data := range c.files {
+						err := composeAnimation(data, nil, image.Rectangle{}, cfg, call{}, func(int, *image.NRGBA, int64) bool {
+							frames++
+							return true
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+				allocs := testing.AllocsPerRun(5, run)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					run()
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*frames), "ns/frame")
+				b.ReportMetric(allocs/float64(frames), "allocs/frame")
+			})
+		}
+	}
+}
+
+// animBlendBench returns an animation of 8 frames on a 480 x 360 canvas
+// whose frames 2 to 8, lossy with alpha and lossless, 320 x 240 and
+// 400 x 300, are blended over the canvas, some of them over the
+// rectangle of a frame disposed to the background.
+func animBlendBench(t testing.TB) []byte {
+	r := rand.New(rand.NewPCG(25, 26))
+	picture := func(w, h int) *image.NRGBA {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				p := img.Pix[y*img.Stride+4*x:]
+				p[0], p[1], p[2] = byte(x+y), byte(x*y/64), byte(r.IntN(32)+y)
+				p[3] = byte((x + 2*y) % 300)
+				if x/40%2 == 0 {
+					p[3] = 255
+				}
+			}
+		}
+		return img
+	}
+	const w, h = 480, 360
+	frames := []animFrame{{0, 0, w, h, posterFrameChunks(t, picture(w, h), false)}}
+	for i := range 7 {
+		fw, fh, lossless := 320, 240, i%2 == 1
+		if lossless {
+			fw, fh = 400, 300
+		}
+		x, y := 2*(i*13%((w-fw)/2)), 2*(i*7%((h-fh)/2))
+		frames = append(frames, animFrame{x, y, fw, fh, posterFrameChunks(t, picture(fw, fh), lossless)})
+	}
+	data := animFile(w, h, frames...)
+	// Frames 3 and 6 are disposed to the background.
+	off := 12
+	for n := 0; off+8 <= len(data); {
+		size := int(binary.LittleEndian.Uint32(data[off+4:]))
+		if string(data[off:off+4]) == "ANMF" {
+			if n == 2 || n == 5 {
+				data[off+8+15] |= 1
+			}
+			n++
+		}
+		off += 8 + size + size&1
+	}
+	return data
+}

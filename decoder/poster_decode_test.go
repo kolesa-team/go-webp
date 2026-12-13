@@ -367,7 +367,12 @@ func posterFrameChunks(t testing.TB, img *image.NRGBA, lossless bool) []byte {
 	if err := encodeTo(&buf, img, o); err != nil {
 		t.Fatal(err)
 	}
-	data := buf.Bytes()
+	return stillImageChunks(buf.Bytes())
+}
+
+// stillImageChunks returns the image chunks of a still WebP file: ALPH (if
+// any) and VP8, or VP8L.
+func stillImageChunks(data []byte) []byte {
 	var out []byte
 	for off := 12; off+8 <= len(data); {
 		size := int(binary.LittleEndian.Uint32(data[off+4:]))
