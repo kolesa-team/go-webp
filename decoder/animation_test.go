@@ -32,6 +32,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -1308,30 +1310,39 @@ func animOutcome(a *AnimationDecoder, err error, frames int) string {
 // TestNewAnimationDecoderStream checks that NewAnimationDecoder is
 // NewDecoder and Animation(nil) on every input of streamCorpus, read
 // through every kind of reader: the same errors (NewDecoder's first, with
-// its early stop), or the same Info, Metadata and frames.
+// its early stop), or the same Info and Metadata, and through one reader
+// the same first frames (the first one only under the race detector).
+// The frames are decoded through one reader only: what NewDecoder reads
+// does not depend on the reader (TestNewDecoderStopsEarly), and decoding
+// them through every reader made this the slowest test of the package
+// under the race detector (CI runs it with a timeout of 30 minutes).
 func TestNewAnimationDecoderStream(t *testing.T) {
 	frames := 3
+	if raceEnabled {
+		frames = 1
+	}
+	ref := func(r io.Reader, frames int) string {
+		d, err := refNewDecoder(r, nil)
+		var a *AnimationDecoder
+		if err == nil {
+			a, err = d.Animation(nil)
+		}
+		return animOutcome(a, err, frames)
+	}
 	for name, data := range streamCorpus(t) {
-		wantD, wantErr := refNewDecoder(bytes.NewReader(data), nil)
-		var wantA *AnimationDecoder
-		if wantErr == nil {
-			wantA, wantErr = wantD.Animation(nil)
-		}
-		want := animOutcome(wantA, wantErr, frames)
-		failD, failErr := refNewDecoder(&failReader{r: bytes.NewReader(data), err: io.ErrUnexpectedEOF}, nil)
-		var failA *AnimationDecoder
-		if failErr == nil {
-			failA, failErr = failD.Animation(nil)
-		}
-		wantFail := animOutcome(failA, failErr, frames)
+		want := ref(bytes.NewReader(data), 0)
+		wantFail := ref(&failReader{r: bytes.NewReader(data), err: io.ErrUnexpectedEOF}, 0)
+		wantFrames := ref(bytes.NewReader(data), frames)
 		for _, sr := range streamReaders(data, uint64(len(data))) {
 			a, err := NewAnimationDecoder(sr.r, nil)
-			got := animOutcome(a, err, frames)
-			w := want
-			if sr.fail != nil && sr.fail.failed {
+			w, n := want, 0
+			switch {
+			case sr.fail != nil && sr.fail.failed:
 				w = wantFail
+			case sr.kind == "chunks":
+				w, n = wantFrames, frames
 			}
-			if got != w {
+			if got := animOutcome(a, err, n); got != w {
 				t.Fatalf("%s, %s reader: %s, want %s", name, sr.kind, got, w)
 			}
 		}
@@ -1339,25 +1350,113 @@ func TestNewAnimationDecoderStream(t *testing.T) {
 }
 
 // TestAnimationLosslessState checks that the working memory of the
-// lossless frames is kept from frame to frame (see vp8l.State and the
-// heap test, TestAnimationHeapPeak), and dropped with the input after the
-// last frame.
+// lossless decoder is kept from frame to frame (see vp8l.State and the
+// heap test, TestAnimationHeapPeak): the same memory after every frame
+// but the last, for lossless frames and for the lossless alpha planes of
+// lossy frames, and dropped with the input after the last frame.
 func TestAnimationLosslessState(t *testing.T) {
-	data := readPath(t, filepath.Join(animDir, "seq_lossless_exact.webp"))
-	a, err := NewAnimationDecoder(bytes.NewReader(data), nil)
-	if err != nil {
-		t.Fatal(err)
+	alpha := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := range alpha.Pix {
+		alpha.Pix[i] = byte(i * 7 / 5)
 	}
-	for k := range a.Info().FrameCount {
-		if _, _, err := a.Next(); err != nil {
+	lossyAlpha := posterFrameChunks(t, alpha, false)
+	if string(lossyAlpha[:4]) != "ALPH" || lossyAlpha[8]&3 != 1 {
+		t.Fatalf("no lossless ALPH chunk: %q", lossyAlpha[:9])
+	}
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"seq_lossless_exact.webp", readPath(t, filepath.Join(animDir, "seq_lossless_exact.webp"))},
+		{"lossy+alpha", animFile(40, 30, animFrame{0, 0, 40, 30, lossyAlpha}, animFrame{0, 0, 40, 30, lossyAlpha}, animFrame{0, 0, 40, 30, lossyAlpha})},
+	} {
+		for _, threads := range []bool{false, true} {
+			a, err := NewAnimationDecoder(bytes.NewReader(c.data), &Options{UseThreads: threads})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var first any
+			for k := range a.Info().FrameCount {
+				if _, _, err := a.Next(); err != nil {
+					t.Fatal(err)
+				}
+				if k == a.Info().FrameCount-1 {
+					break
+				}
+				d := vp8l.StateDecoderForTest(&a.lossless)
+				if d == nil {
+					t.Fatalf("%s, threads %v: no lossless working memory after frame %d", c.name, threads, k)
+				}
+				if first == nil {
+					first = d
+				} else if d != first {
+					t.Fatalf("%s, threads %v: new lossless working memory for frame %d", c.name, threads, k)
+				}
+			}
+			if a.lossless != (vp8l.State{}) {
+				t.Errorf("%s, threads %v: the lossless working memory is kept after the last frame", c.name, threads)
+			}
+		}
+	}
+}
+
+// TestAnimationReuse checks that an AnimationDecoder reuses its memory
+// from frame to frame, on every target and under -short: after the first
+// frame, the frames of a lossless animation with transforms allocate
+// almost nothing (the working memory of the lossless decoder is kept, the
+// canvas and the image of Scale or Flip are reused, and the pools keep
+// the rest while the collector is off), and with Scale or Flip every
+// image is the same memory. A decoder that allocated the image or the
+// lossless working memory for each frame would allocate at least one
+// image (4 to 1024 KiB here) or 300 KiB per frame. Under the race
+// detector, which makes sync.Pool drop a quarter of what it is given, the
+// pooled rows and rescalers come back as new memory now and then: the
+// bound is 128 KiB there.
+func TestAnimationReuse(t *testing.T) {
+	const side, frames = 256, 8
+	data := animTransformed(side, frames)
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	for _, c := range []struct {
+		name string
+		o    Options
+	}{
+		{"no option", Options{}},
+		{"Flip", Options{Flip: true}},
+		{"Scale up", Options{Scale: image.Rect(0, 0, 512, 512)}},
+		{"Scale down", Options{Scale: image.Rect(0, 0, 32, 32)}},
+		{"Crop, Scale, Flip", Options{Crop: cropOpt(10, 20, 200, 100), Scale: image.Rect(0, 0, 50, 30), Flip: true}},
+		{"threads, Flip", Options{UseThreads: true, Flip: true}},
+	} {
+		a, err := NewAnimationDecoder(bytes.NewReader(data), &c.o)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if k < a.Info().FrameCount-1 && a.lossless == (vp8l.State{}) {
-			t.Fatalf("no lossless working memory after frame %d", k)
+		img, _, err := a.Next()
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if a.lossless != (vp8l.State{}) {
-		t.Error("the lossless working memory is kept after the last frame")
+		pix := &img.Pix[0]
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		for k := 1; k < frames; k++ {
+			img, _, err := a.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if &img.Pix[0] != pix {
+				t.Fatalf("%s: frame %d in new memory", c.name, k)
+			}
+		}
+		runtime.ReadMemStats(&m1)
+		perFrame := (m1.TotalAlloc - m0.TotalAlloc) / (frames - 1)
+		t.Logf("%s: %d bytes per frame", c.name, perFrame)
+		limit := uint64(4 << 10)
+		if raceEnabled {
+			limit = 128 << 10
+		}
+		if perFrame > limit {
+			t.Errorf("%s: %d bytes per frame after the first, over %d", c.name, perFrame, limit)
+		}
 	}
 }
 
