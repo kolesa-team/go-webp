@@ -304,9 +304,10 @@ jobs:
       # runs dwebp with -noasm, and with it the tarball's dwebp runs
       # libwebp's portable C rescaler on x86-64 (the SSE2 one is chosen
       # through VP8GetCPUInfo, which -noasm clears). With this runner's
-      # SIMD kernels and with the pure Go code. So must the pictures
-      # whose rescaler sums wrap (TestInteropScaleWrap, which skips on a
-      # dwebp with another rescaler unless the variable is set). Only
+      # SIMD kernels and with the pure Go code. So must the pictures and
+      # posters where the rescaler's 32-bit arithmetic overflows
+      # (TestInteropScaleWrap, which skips on a dwebp with another
+      # rescaler unless the variable is set). Only
       # these tests: internal/pipeline's interop tests read the same
       # variable but run dwebp without -noasm. Not on arm64: there
       # libwebp always uses its NEON rescaler.
