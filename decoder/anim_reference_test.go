@@ -82,6 +82,11 @@ type refAnimDecoder struct {
 	nextFrame            int // from 1
 
 	config *Config // the decoder options (use_threads)
+	// decode, if set, stands for WebPDecode instead of decodeFrame with
+	// config: it writes the pixels of frame frameNum (from 1), whose
+	// fragment is parsed, into sink, or fails as WebPDecode would. The
+	// interop tests compose the frames that dwebp decodes so.
+	decode func(frameNum int, parsed *container.Image, sink *refRGBASink) error
 }
 
 // newRefAnimDecoder is WebPAnimDecoderNew: the demuxer (container.Demux
@@ -310,7 +315,11 @@ func (dec *refAnimDecoder) getNext() (buf []byte, timestamp int32, err error) {
 			return nil, 0, err
 		}
 		sink := &refRGBASink{rgba: dec.currFrame[offset:], stride: stride, width: iter.width, height: iter.height}
-		if err := decodeFrame(&parsed, sink, dec.config, call{}); err != nil {
+		decode := func() error { return decodeFrame(&parsed, sink, dec.config, call{}) }
+		if dec.decode != nil {
+			decode = func() error { return dec.decode(iter.frameNum, &parsed, sink) }
+		}
+		if err := decode(); err != nil {
 			return nil, 0, err
 		}
 	}
