@@ -88,9 +88,10 @@ type decoder struct {
 	single      [maxAlphabetSize]int32 // offset+1 of the shared table per single symbol
 	singleSet   []uint16               // symbols with a non-zero single entry
 
-	arena       []uint32 // sub-images (transform data, entropy image)
-	argb        []uint32 // level-0 decoded pixels (whole image or sliding window)
-	rows        []uint32 // inverse transform output: 1 top row + numCacheRows rows
+	arena       [][]uint32 // sub-images (transform data, entropy image), in chunks (allocArena)
+	chunk       int        // the chunk of arena that allocArena fills
+	argb        []uint32   // level-0 decoded pixels (whole image or sliding window)
+	rows        []uint32   // inverse transform output: 1 top row + numCacheRows rows
 	colorCache  *[1 << maxCacheBits]uint32
 	pal         [256]uint32 // RGBA palette for fused color-index output
 	palReady    bool
@@ -147,11 +148,21 @@ var decoderPool = sync.Pool{New: func() any { return new(decoder) }}
 
 func getDecoder() *decoder {
 	d := decoderPool.Get().(*decoder)
+	d.reset()
+	return d
+}
+
+// reset prepares d, fresh or used by an earlier decode, for a new decode,
+// keeping its buffers.
+func (d *decoder) reset() {
 	d.nTransforms = 0
 	d.seen = 0
 	d.tables = d.tables[:0]
 	d.packed = d.packed[:0]
-	d.arena = d.arena[:0]
+	for i := range d.arena {
+		d.arena[i] = d.arena[i][:0]
+	}
+	d.chunk = 0
 	d.lastRow = 0
 	d.inPixels = false
 	d.px = pixState{}
@@ -166,34 +177,21 @@ func getDecoder() *decoder {
 	d.useThreads = false
 	d.async = nil
 	d.probe = asyncProbe{}
-	return d
 }
 
 const maxPooledPixels = 4 << 20
 
 func putDecoder(d *decoder) {
-	d.sink = nil
-	d.alpha = nil
-	d.br.data = nil
-	for i := range d.transforms {
-		d.transforms[i].data = nil
-	}
+	d.drop()
 	if cap(d.argb) > maxPooledPixels {
 		d.argb = nil
 	}
-	if cap(d.arena) > maxPooledPixels {
-		d.arena = nil
-	}
+	d.trimArena(maxPooledPixels)
 	if cap(d.rows) > maxPooledPixels {
 		d.rows = nil
 	}
 	if cap(d.ib) > 4*maxPooledPixels {
 		d.ib = nil
-	}
-	d.buf = nil
-	d.md0 = metadata{}
-	for i := range d.groups {
-		d.groups[i] = htreeGroup{}
 	}
 	if cap(d.groups) > 1<<12 {
 		d.groups = nil
@@ -204,6 +202,67 @@ func putDecoder(d *decoder) {
 		d.packed = nil
 	}
 	decoderPool.Put(d)
+}
+
+// trimArena keeps the first chunks of the arena, up to limit pixels in
+// all (most decodes take one chunk), and drops the others.
+func (d *decoder) trimArena(limit int) {
+	total := 0
+	for i, c := range d.arena {
+		if total += cap(c); total > limit {
+			clear(d.arena[i:])
+			d.arena = d.arena[:i]
+			return
+		}
+	}
+}
+
+// drop clears the references of d, after a decode, to what it does not
+// own: the input, the sink and the alpha plane, and the views of its own
+// buffers that the next decode makes again. Its buffers stay.
+func (d *decoder) drop() {
+	d.sink = nil
+	d.alpha = nil
+	d.br.data = nil
+	for i := range d.transforms {
+		d.transforms[i].data = nil
+	}
+	d.buf = nil
+	d.md0 = metadata{}
+	for i := range d.groups {
+		d.groups[i] = htreeGroup{}
+	}
+	d.async = nil
+}
+
+// State is the working memory of the lossless decoder, kept from one
+// decode to the next by a caller that decodes a sequence of pictures (the
+// frames of an animation): the window of decoded pixels, the arena of the
+// sub-images of the transforms, the rows of the inverse transforms and
+// the Huffman tables. Without a State every decode takes them from a
+// package pool, which drops any buffer above 4M pixels after the decode:
+// each frame of a large animation would then allocate them again, about
+// 200 MB at 16384x16384, and the garbage of the frames would add up
+// before the collector runs. A State keeps them, whatever their size,
+// until Release; it holds no reference to an input or a sink between two
+// decodes.
+//
+// The zero State is ready to use. It must not be used by two decodes at
+// once.
+type State struct {
+	d *decoder
+}
+
+// Release drops the memory of s, which may be used again.
+func (s *State) Release() { s.d = nil }
+
+// decoder returns the decoder of s, reset for a new decode.
+func (s *State) decoder() *decoder {
+	if s.d == nil {
+		s.d = new(decoder)
+	}
+	s.d.reset()
+	return s.d
 }
 
 // DecodeHeader parses the VP8L chunk payload header (signature byte 0x2f,
@@ -234,6 +293,9 @@ type Options struct {
 	// writes the rows into the sink. The output is the same either way.
 	// libwebp ignores use_threads for lossless images.
 	UseThreads bool
+	// State, if not nil, is the working memory of the decode, kept for
+	// the next decodes with the same State instead of the package pool.
+	State *State
 }
 
 // Decode decodes a VP8L chunk payload and writes non-premultiplied RGBA rows
@@ -261,8 +323,14 @@ func DecodeWithOptions(data []byte, sink pipeline.Sink, opts *Options) error {
 		return status.InvalidParam("vp8l: nil sink")
 	}
 	need := min(sink.NeedRows(), h)
-	d := getDecoder()
-	defer putDecoder(d)
+	var d *decoder
+	if opts != nil && opts.State != nil {
+		d = opts.State.decoder()
+		defer d.drop()
+	} else {
+		d = getDecoder()
+		defer putDecoder(d)
+	}
 	// The bit reader spans the header too: libwebp's end-of-stream limit
 	// depends on the total payload size.
 	d.br.init(data)
@@ -618,17 +686,27 @@ func (d *decoder) readTransform(xsize *int, ysize int) error {
 	return nil
 }
 
-// allocArena returns n (not zeroed) pixels for a sub-image. Earlier
-// sub-images stay valid if the arena grows.
+// allocArena returns n (not zeroed) pixels for a sub-image: from the
+// first chunk of the arena, from d.chunk on, with room for them, or from
+// a new chunk, at least twice as large as the last. Earlier sub-images
+// stay where they are, and the chunks stay for the next decode: a
+// sequence of decodes of the same layout (the frames of an animation,
+// see State) allocates them once.
 func (d *decoder) allocArena(n int) []uint32 {
-	off := len(d.arena)
-	if cap(d.arena)-off < n {
-		na := make([]uint32, 0, max(2*cap(d.arena), off+n, 1024))
-		d.arena = na
-		off = 0
+	for ; d.chunk < len(d.arena); d.chunk++ {
+		c := d.arena[d.chunk]
+		if off := len(c); cap(c)-off >= n {
+			d.arena[d.chunk] = c[:off+n]
+			return c[off : off+n : off+n]
+		}
 	}
-	d.arena = d.arena[:off+n]
-	return d.arena[off : off+n : off+n]
+	size := 1024
+	if k := len(d.arena); k > 0 {
+		size = 2 * cap(d.arena[k-1])
+	}
+	c := make([]uint32, n, max(size, n))
+	d.arena = append(d.arena, c)
+	return c[:n:n]
 }
 
 // decodeSubImage decodes an entropy-coded sub-image (no transforms, no meta
