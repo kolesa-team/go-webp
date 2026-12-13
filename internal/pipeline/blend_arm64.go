@@ -23,18 +23,45 @@
 
 package pipeline
 
-// blendRowNonPremult blends the pixels of src over those of dst, into dst;
-// see blendRowNonPremultGo.
+// blendRowNEON blends the n >= 16 pixels of src over those of dst, into
+// dst (blend_arm64.s). dst and src must not overlap.
+//
+//go:noescape
+func blendRowNEON(dst, src *byte, n int)
+
+// blendNEON selects the NEON kernel; the tests clear it to run the Go
+// one.
+var blendNEON = true
+
+// blendRowNonPremult blends the pixels of src over those of dst, into dst,
+// as blendRowNonPremultGo does, bit for bit: with NEON from 16 pixels on.
+// dst and src must not overlap.
 func blendRowNonPremult(dst, src []byte) {
-	blendRowNonPremultGo(dst, src)
+	dst = dst[:len(src)]
+	n := len(src) / 4
+	if !blendNEON || n < 16 {
+		blendRowNonPremultGo(dst, src)
+		return
+	}
+	blendRowNEON(&dst[0], &src[0], n)
 }
 
-func blendKernels() []string { return []string{"go"} }
+func blendKernels() []string { return []string{"go", "neon"} }
 
-func blendKernel() string { return "go" }
+func blendKernel() string {
+	if blendNEON {
+		return "neon"
+	}
+	return "go"
+}
 
 func setBlendKernel(name string) {
-	if name != "go" {
+	switch name {
+	case "go":
+		blendNEON = false
+	case "neon":
+		blendNEON = true
+	default:
 		panic("pipeline: no blend kernel " + name)
 	}
 }
