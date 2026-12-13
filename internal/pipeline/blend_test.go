@@ -140,15 +140,16 @@ func readBlendTable(t *testing.T) *blendTable {
 }
 
 // blendTableRows returns the source and destination rows of the table for
-// source alpha sa and destination alpha da (see blendvec.c): three pairs of
-// sample values a pixel.
+// source alpha sa and destination alpha da (see blendvec.c): every pair
+// of sample values in each channel, pixel p having pair p in red, pair
+// p + 1/3 of the pairs in green and pair p + 2/3 in blue.
 func blendTableRows(sample []byte, sa, da byte) (src, dst []byte) {
 	n := len(sample)
 	pairs := n * n
-	for p := range (pairs + 2) / 3 {
+	for p := range pairs {
 		var s, d [4]byte
 		for j := range 3 {
-			k := (3*p + j) % pairs
+			k := (p + j*pairs/3) % pairs
 			s[j], d[j] = sample[k/n], sample[k%n]
 		}
 		s[3], d[3] = sa, da

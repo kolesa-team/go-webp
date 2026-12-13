@@ -82,12 +82,13 @@ static void BlendPixelRowNonPremult(uint32_t* const src,
 // ---- end of the copy ----
 
 // The channel values of the exhaustive table: every (src, dst) pair of
-// them, three pairs a pixel (red, green, blue).
+// them in each channel. Pixel p of a row has pair p in red, pair p + 1/3
+// of the pairs in green and pair p + 2/3 in blue (modulo the count).
 static const uint8_t kSample[] = {0,   1,   2,   3,   4,   63,  64,  65,
                                   127, 128, 129, 191, 200, 253, 254, 255};
 #define NUM_SAMPLE ((int)(sizeof(kSample) / sizeof(kSample[0])))
 #define NUM_PAIRS (NUM_SAMPLE * NUM_SAMPLE)
-#define ROW_PIXELS ((NUM_PAIRS + 2) / 3)
+#define ROW_PIXELS NUM_PAIRS
 
 static uint32_t Pixel(int r, int g, int b, int a) {
   return (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16 | (uint32_t)a << 24;
@@ -116,9 +117,10 @@ int main(void) {
   printf("#     a property counted over every (src alpha, dst alpha)\n");
   printf("# sample V...\n");
   printf("#     the channel values of the table: every (src, dst) pair of\n");
-  printf("#     them, pair k = (V[k / n], V[k %% n]) for n values, three\n");
-  printf("#     pairs a pixel (red, green, blue), %d pixels, the last\n", ROW_PIXELS);
-  printf("#     ones wrapping to pair 0\n");
+  printf("#     them in each channel: for n values, pair k is\n");
+  printf("#     (V[k / n], V[k %% n]), and pixel p of a row has pair p in\n");
+  printf("#     red, pair p + n*n/3 in green and pair p + 2*n*n/3 in blue\n");
+  printf("#     (modulo n*n, divisions rounded down), %d pixels\n", ROW_PIXELS);
   printf("# sa A fnv1a64 HEX\n");
   printf("#     for src alpha A: for each dst alpha from 0 to 255, the row of\n");
   printf("#     those pixels blended over the row of their dst pixels;\n");
@@ -165,7 +167,7 @@ int main(void) {
       for (p = 0; p < ROW_PIXELS; ++p) {
         int c[3][2], j;
         for (j = 0; j < 3; ++j) {
-          const int k = (3 * p + j) % NUM_PAIRS;
+          const int k = (p + j * NUM_PAIRS / 3) % NUM_PAIRS;
           c[j][0] = kSample[k / NUM_SAMPLE];
           c[j][1] = kSample[k % NUM_SAMPLE];
         }
