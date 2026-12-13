@@ -71,12 +71,14 @@ func (c animComposeCase) String() string {
 // timestamp; the compositor fails on the frame where the reference fails,
 // with the same error, or, with a crop, on that frame or later or not at
 // all (it decodes nothing outside the crop and below it); after the last
-// frame it returns io.EOF, and after an error that error, again. It
+// frame it returns io.EOF, and after an error that error, again. The
+// reference decodes without threads whatever c.threads, so that a codec
+// whose threaded path differs from its sequential one fails too. It
 // returns the number of canvases compared.
 func checkAnimCompose(t *testing.T, c animComposeCase) int {
 	t.Helper()
 	cfg := &Config{UseThreads: c.threads}
-	ref, refErr := newRefAnimDecoder(c.data, cfg)
+	ref, refErr := newRefAnimDecoder(c.data, &Config{})
 	dm, err := container.Demux(c.data, nil)
 	if (err != nil) != (refErr != nil) || err != nil && err.Error() != refErr.Error() {
 		t.Fatalf("%v: Demux error %v, the reference's %v", c, err, refErr)
@@ -374,7 +376,9 @@ func randomAnimComposeCase(t testing.TB, next func(n int) int) animComposeCase {
 
 // TestAnimComposeRandom holds animCompositor to the reference model on
 // random animations (randomAnimComposeCase), and checks that they test
-// what they are for (animComposeStats).
+// what they are for (animComposeStats). A failing case is logged with its
+// index; with ANIM_COMPOSE_DUMP set to a directory, its file is written
+// there too, as random_INDEX.webp.
 func TestAnimComposeRandom(t *testing.T) {
 	n := 10000
 	if testing.Short() {
@@ -385,11 +389,13 @@ func TestAnimComposeRandom(t *testing.T) {
 	var st animComposeStats
 	for i := range n {
 		c := randomAnimComposeCase(t, next)
-		st.add(t, c)
-		st.compared += checkAnimCompose(t, c)
-		if t.Failed() {
-			t.Fatalf("case %d", i)
-		}
+		func() {
+			// checkAnimCompose ends the test with t.Fatal, which runs
+			// this on its way out.
+			defer logAnimComposeCase(t, i, c)
+			st.add(t, c)
+			st.compared += checkAnimCompose(t, c)
+		}()
 	}
 	if testing.Verbose() {
 		t.Logf("%+v", st)
@@ -413,6 +419,23 @@ func TestAnimComposeRandom(t *testing.T) {
 		if v.got < v.min {
 			t.Errorf("%d cases have %d %s, want at least %d", n, v.got, v.name, v.min)
 		}
+	}
+}
+
+// logAnimComposeCase logs random case i, c, if the test has failed, and
+// writes its file into the directory named by ANIM_COMPOSE_DUMP, if set.
+func logAnimComposeCase(t *testing.T, i int, c animComposeCase) {
+	if !t.Failed() {
+		return
+	}
+	t.Logf("random case %d: %d bytes, %v", i, len(c.data), c)
+	if dir := os.Getenv("ANIM_COMPOSE_DUMP"); dir != "" {
+		file := filepath.Join(dir, fmt.Sprintf("random_%d.webp", i))
+		if err := os.WriteFile(file, c.data, 0o644); err != nil {
+			t.Log(err)
+			return
+		}
+		t.Logf("written to %s", file)
 	}
 }
 
