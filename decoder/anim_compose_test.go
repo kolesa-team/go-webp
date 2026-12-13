@@ -588,6 +588,65 @@ func TestAnimComposeCanvasCap(t *testing.T) {
 	}
 }
 
+// TestAnimComposeOverlap checks that composeAnimation never writes into
+// its input, whatever cl.dst, in the layouts of TestNewDecoderBytesOverlap:
+// a dst whose memory covers data, starts before it or lies inside it, as
+// NewDecoderBytes and DecodeInto allow. The canvas does not use the memory
+// of dst, so it cannot overwrite frames not yet decoded: the canvases
+// equal those of a run without dst, and data is unchanged.
+func TestAnimComposeOverlap(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(animDir, "mux_blend_translucent.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose := func(data []byte, dst *image.NRGBA) (canvases [][]byte) {
+		err := composeAnimation(data, nil, image.Rectangle{}, &Config{}, call{dst: dst}, func(_ int, canvas *image.NRGBA, _ int64) bool {
+			canvases = append(canvases, bytes.Clone(canvas.Pix))
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return canvases
+	}
+	want := compose(src, nil)
+	n := len(want[0]) // the canvas
+	for _, c := range []struct {
+		name string
+		// layout returns data and dst.Pix in one buffer.
+		layout func() (data, pix []byte)
+	}{
+		{"dst over data", func() ([]byte, []byte) {
+			buf := make([]byte, len(src)+n)
+			return buf[:len(src)], buf[:0:len(buf)]
+		}},
+		{"dst before data", func() ([]byte, []byte) {
+			buf := make([]byte, n/2+len(src))
+			return buf[n/2:], buf[:0:len(buf)]
+		}},
+		{"dst inside data", func() ([]byte, []byte) {
+			buf := make([]byte, len(src))
+			return buf, buf[8:8:len(buf)]
+		}},
+	} {
+		data, pix := c.layout()
+		copy(data, src)
+		dst := &image.NRGBA{Pix: pix, Stride: 4, Rect: image.Rect(0, 0, 1, cap(pix)/4)}
+		got := compose(data, dst)
+		if !bytes.Equal(data, src) {
+			t.Errorf("%s: data changed", c.name)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d canvases, want %d", c.name, len(got), len(want))
+		}
+		for k := range got {
+			if !bytes.Equal(got[k], want[k]) {
+				t.Errorf("%s: canvas %d differs", c.name, k)
+			}
+		}
+	}
+}
+
 // TestAnimComposeAllocs checks that the compositor itself allocates
 // nothing per frame: the frames of this animation lie outside the crop,
 // so no codec runs, and only the first frame makes the canvas.

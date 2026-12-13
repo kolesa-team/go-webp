@@ -100,6 +100,10 @@ type animCompositor struct {
 // is empty); checkAnimCanvas must have accepted both. The canvas is made
 // by the first call of next, the size of the crop, in the memory of reuse
 // when it is large enough (stale bytes in it never reach the output).
+// reuse must not share memory with the input of the demuxer: the frames
+// are slices of it, and the canvas is cleared and written before the
+// last of them is read (a caller that lends a dst first applies the rule
+// of decodeInto, see spare).
 func newAnimCompositor(dm *container.Demuxed, crop image.Rectangle, reuse *image.NRGBA) *animCompositor {
 	if crop.Empty() {
 		crop = image.Rect(0, 0, dm.CanvasWidth, dm.CanvasHeight)
@@ -269,9 +273,10 @@ func checkAnimCanvas(dm *container.Demuxed, crop image.Rectangle) error {
 // limit) and composes its frames for the crop of its canvas (all of it
 // when crop is empty), calling yield with the index of each frame, the
 // canvas with it and its end time in milliseconds (see animCompositor),
-// until yield returns false. cl.dst, if large enough, lends its memory to
-// the canvas. It returns the first error, of the demuxer or of a frame; a
-// crop that does not lie inside the canvas is an INVALID_PARAM error.
+// until yield returns false. cl.dst is not used: the canvas never shares
+// memory with data, which may share memory with a dst (NewDecoderBytes,
+// DecodeInto). It returns the first error, of the demuxer, of
+// checkAnimCanvas or of a frame.
 func composeAnimation(data []byte, lim *container.DemuxLimits, crop image.Rectangle, cfg *Config, cl call, yield func(i int, canvas *image.NRGBA, end int64) bool) error {
 	dm, err := container.Demux(data, lim)
 	if err != nil {
@@ -280,7 +285,7 @@ func composeAnimation(data []byte, lim *container.DemuxLimits, crop image.Rectan
 	if err := checkAnimCanvas(&dm, crop); err != nil {
 		return err
 	}
-	a := newAnimCompositor(&dm, crop, cl.dst)
+	a := newAnimCompositor(&dm, crop, nil)
 	for i := 0; ; i++ {
 		canvas, end, err := a.next(cfg, cl)
 		if err == io.EOF {
