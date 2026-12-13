@@ -66,34 +66,44 @@ const animFuzzFrames = 3
 //   - when Animation accepts the file, Decode with the same options gives
 //     the first frame, or fails with the code of its error (K3).
 //
-// The seeds are the files of the package's tests, the rows of the
-// demuxer's verdict table (internal/container/testdata/demux), the
-// 84-byte and 844-byte bombs, the canvas of the largest size the limits
-// accept, and the variants of the poster tests.
+// The seeds are the files of the package's tests (the animated fixtures
+// also with options), the rows of the demuxer's verdict table
+// (internal/container/testdata/demux), the 84-byte and 844-byte bombs,
+// the canvas of the largest size the limits accept, and the variants of
+// the poster tests.
 func FuzzAnimDecode(f *testing.F) {
-	var files []string
-	for _, glob := range []string{
-		filepath.Join(animDir, "*.webp"), "../test_data/images/*.webp", "testdata/*.webp",
-		"../internal/container/testdata/*.webp", "../internal/container/testdata/demux/*.webp",
+	variants := 0
+	for _, g := range []struct {
+		glob    string
+		options bool // each file also with Flip, threads, dithering, Crop and Scale
+	}{
+		{filepath.Join(animDir, "*.webp"), true},
+		{"../test_data/images/*.webp", false},
+		{"testdata/*.webp", false},
+		{"../internal/container/testdata/*.webp", false},
+		{"../internal/container/testdata/demux/*.webp", false},
 	} {
-		names, _ := filepath.Glob(glob)
+		names, _ := filepath.Glob(g.glob)
 		if len(names) == 0 {
-			f.Fatalf("no seeds in %s", glob)
+			f.Fatalf("no seeds in %s", g.glob)
 		}
-		files = append(files, names...)
+		for _, name := range names {
+			data, err := os.ReadFile(name)
+			if err != nil {
+				f.Fatal(err)
+			}
+			if len(data) > 16<<10 {
+				continue // see FuzzNewDecoderBytes
+			}
+			f.Add(data, uint8(0), uint16(0), uint16(0))
+			if g.options {
+				f.Add(data, uint8(0xfd), uint16(0x9a31), uint16(0x2f40))
+				variants++
+			}
+		}
 	}
-	for _, name := range files {
-		data, err := os.ReadFile(name)
-		if err != nil {
-			f.Fatal(err)
-		}
-		if len(data) > 16<<10 {
-			continue // see FuzzNewDecoderBytes
-		}
-		f.Add(data, uint8(0), uint16(0), uint16(0))
-		if strings.HasPrefix(name, animDir) {
-			f.Add(data, uint8(0xfd), uint16(0x9a31), uint16(0x2f40))
-		}
+	if variants == 0 {
+		f.Fatalf("no seed with options in %s", animDir)
 	}
 	f.Add(animBomb(65536, 65535), uint8(0), uint16(0), uint16(0))
 	f.Add(animBomb844(f), uint8(0), uint16(0), uint16(0))
