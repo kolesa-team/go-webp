@@ -22,7 +22,8 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
 - Decoder output is **bit-exact with libwebp 1.6** (`dwebp`), including fancy
   upsampling, `NoFancyUpsampling`, `BypassFiltering`, dithering, alpha
   dithering, cropping and flipping. Scaling uses libwebp's rescaler
-  (bit-exact with its portable C version).
+  (bit-exact with its portable C version, also at the extreme ratios
+  where its sums overflow: see [Running on a server](#running-on-a-server)).
 - Encoder follows libwebp's algorithms (segmentation, RD-optimised mode
   decision, trellis quantization, LZ77/color cache/meta-Huffman for lossless),
   but the bytes are not identical to `cwebp`'s. Measured against cwebp 1.6.0
@@ -434,7 +435,8 @@ corpora; and with `Crop`, `Scale` and `Flip` it is what `dwebp -crop`,
 `-scale` and `-flip` make of a lossless copy of that image (`cwebp
 -lossless -exact`), byte for byte (`Scale` against libwebp's portable C
 rescaler, which `dwebp -noasm` runs on x86-64, as CI checks there:
-libwebp's NEON rescaler rounds by 1 differently in rare cases).
+libwebp's NEON rescaler rounds by 1 differently in rare cases, and
+otherwise entirely at extreme ratios).
 
 ## Threads
 
@@ -622,6 +624,19 @@ call. For a service that decodes or encodes untrusted pictures:
   the canvas, which is the size of its poster), so checking
   `GetFeatures()` before decoding (below) remains the way to apply other
   bounds, such as a maximum width.
+- Bound the ratio of `Scale` as well where wrong pixels matter. Like
+  libwebp's portable C rescaler, which it follows bit for bit, `Scale`
+  adds up each output pixel in 32 bits, and too many source pixels in one
+  output row overflow the sum: the pixels come out unrelated to the
+  picture. A picture W pixels wide and H high (for an animation, its
+  canvas; with `Crop`, the cropped area) scaled to w x h is safe, lossy
+  or lossless, while W·max(H/h, 1) stays under 2^32/255, about 16.8
+  million, or (w−1)·max(H/h, 1) when w > W. An opaque 16384x1029
+  picture scaled to 3x1 comes out transparent, 16384x16384 to 3x2 with
+  alpha 0x1f, as with `dwebp -noasm` on x86-64; libwebp's NEON rescaler,
+  which `dwebp` runs on arm64, gives other wrong pixels there, and
+  differs from half that bound (2^31/255) on, where the C rescaler can be
+  1 too low. Refuse such ratios, or scale in two steps.
 - `image.Decode` always uses the default limits (none when
   `golang.org/x/image/webp` is linked in and decodes instead, see
   [Decode](#decode)); for others pass
