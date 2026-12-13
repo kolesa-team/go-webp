@@ -109,7 +109,13 @@ go run ./_examples/decode
 
 Importing `github.com/kolesa-team/go-webp/v2/webp` also registers the format
 with the standard library, so `image.Decode` and `image.DecodeConfig` work on
-WebP files.
+WebP files. A program that also links in `golang.org/x/image/webp`, imported
+anywhere in it, gets that package's decoder from them instead: both register
+`webp` with the same magic string, `image` uses the first registered format
+that matches, and Go initializes `golang.org/x/image/webp` first. The order
+of initialization follows from the import paths and the imports of the
+packages, not from the order or the place of the import declarations. Call
+`webp.Decode` directly to decode with go-webp in such a program.
 
 #### Encode
 ```go
@@ -389,7 +395,7 @@ image of the canvas size, which is the first image libwebp's
 
 | Entry point | Still file | Animation, v2.0.x and v2.1.x | Animation, since v2.2.0 |
 |---|---|---|---|
-| `image.Decode` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in (it registers first and wins) |
+| `image.Decode` | `*image.NRGBA`; when `golang.org/x/image/webp` is linked in, its result | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in, since `image.Decode` then uses it (see [Decode](#decode)) |
 | `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
 | `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel` | size of the canvas | the same, which is the size `Decode` returns without `Crop` and `Scale`; no limit applies: a canvas larger than `MaxPixels` is reported, and `Decode` refuses it with a `*decoder.LimitError` |
 | `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
@@ -615,7 +621,9 @@ call. For a service that decodes or encodes untrusted pictures:
   the canvas, which is the size of its poster), so checking
   `GetFeatures()` before decoding (below) remains the way to apply other
   bounds, such as a maximum width.
-- `image.Decode` always uses the default limits; for others pass
+- `image.Decode` always uses the default limits (none when
+  `golang.org/x/image/webp` is linked in and decodes instead, see
+  [Decode](#decode)); for others pass
   `Options` to `webp.Decode`, `webp.DecodeIntoContext` or a
   `decoder.Decoder`. To combine two sets of limits, take the stricter
   field by field of their `Effective()` values, which replace 0 with the
@@ -774,7 +782,8 @@ Other differences worth knowing:
 
 - v1, v2.0.x and v2.1.x answered an animated WebP with
   `VP8_STATUS_UNSUPPORTED_FEATURE`; since v2.2.0 `Decode`, `DecodeInto`,
-  their `Context` variants, `webp.Decode*` and `image.Decode` return its
+  their `Context` variants, `webp.Decode*` and `image.Decode` (unless
+  `golang.org/x/image/webp` is linked in, see [Decode](#decode)) return its
   poster (see [Animated WebP](#animated-webp)). Code that relied on that
   error, for example to pass the original file through or to flag it,
   must check `GetFeatures().HasAnimation`.
