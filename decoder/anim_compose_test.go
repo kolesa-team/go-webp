@@ -479,10 +479,11 @@ func (st *animComposeStats) add(t *testing.T, c animComposeCase) {
 	}
 }
 
-// TestAnimComposeErrors checks the errors of the compositor: they are
-// sticky; the context is checked between frames and while the canvas is
-// cleared; composeAnimation returns the errors of the demuxer, of a frame
-// and of a crop outside the canvas, and stops when yield returns false.
+// TestAnimComposeErrors checks the errors of the compositor:
+// composeAnimation returns the errors of the demuxer, of a frame and of a
+// crop outside the canvas, and stops when yield returns false; a fragment
+// that ParseInto refuses and a canvas that cannot be made fail the frame.
+// TestAnimComposeCancel tests the context.
 func TestAnimComposeErrors(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(animDir, "craft_vp8l_garbage_frame2.webp"))
 	if err != nil {
@@ -528,47 +529,13 @@ func TestAnimComposeErrors(t *testing.T) {
 		t.Error("truncated file: no error")
 	}
 
-	// Cancelled between frames, and then sticky.
 	dm, err := container.Demux(data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a := newAnimCompositor(&dm, image.Rectangle{}, nil)
-	if _, _, err := a.next(&Config{}, call{ctx: ctx}); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	_, _, err = a.next(&Config{}, call{ctx: ctx})
-	if !errors.Is(err, context.Canceled) || status.CodeOf(err) != utils.Vp8StatusUserAbort {
-		t.Fatalf("cancelled: %v", err)
-	}
-	if _, _, again := a.next(&Config{}, call{}); again != err {
-		t.Errorf("next after %v: %v", err, again)
-	}
-
-	// Cancelled while a lent canvas is cleared for frame 1 (a keyframe
-	// smaller than the canvas), after the first batch of rows; and while
-	// the frame is decoded.
-	big := animFile(100, 3*animClearBatch, animFrame{0, 0, 2, 2, riffChunk("VP8L", vp8lSolid(2, 2))})
-	if dm, err = container.Demux(big, nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, checks := range []int{2, 3} {
-		a = newAnimCompositor(&dm, image.Rectangle{}, image.NewNRGBA(image.Rect(0, 0, 100, 3*animClearBatch)))
-		ctx := &countdownContext{Context: context.Background(), left: checks}
-		if _, _, err := a.next(&Config{}, call{ctx: ctx}); !errors.Is(err, context.Canceled) {
-			t.Errorf("cancelled at check %d: %v", checks, err)
-		}
-	}
-	a = newAnimCompositor(&dm, image.Rectangle{}, image.NewNRGBA(image.Rect(0, 0, 100, 3*animClearBatch)))
-	ctx = &countdownContext{Context: context.Background(), left: 4}
-	if _, _, err := a.next(&Config{}, call{ctx: ctx}); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled in the decode: %v", err)
-	}
 
 	// A frame that ParseInto refuses (the demuxer does not make one).
-	a = newAnimCompositor(&container.Demuxed{CanvasWidth: 4, CanvasHeight: 4, Frames: []container.Frame{{Fragment: []byte("RIFF"), Width: 4, Height: 4}}}, image.Rectangle{}, nil)
+	a := newAnimCompositor(&container.Demuxed{CanvasWidth: 4, CanvasHeight: 4, Frames: []container.Frame{{Fragment: []byte("RIFF"), Width: 4, Height: 4}}}, image.Rectangle{}, nil)
 	if _, _, err := a.next(&Config{}, call{}); err == nil {
 		t.Error("broken fragment: no error")
 	}
@@ -608,18 +575,229 @@ func TestAnimComposeAllocs(t *testing.T) {
 }
 
 // countdownContext is a context whose Err is nil for its first left
-// calls, and context.Canceled after that.
+// calls, and context.Canceled after that; checks counts the calls.
 type countdownContext struct {
 	context.Context
-	left int
+	left   int
+	checks int
 }
 
 func (c *countdownContext) Done() <-chan struct{} { return make(chan struct{}) }
 func (c *countdownContext) Err() error {
+	c.checks++
 	if c.left--; c.left < 0 {
 		return context.Canceled
 	}
 	return nil
+}
+
+// animSetMethod sets the dispose and blend method byte of the ANMF chunk
+// of frame k (from 0) of the animation data: bit 0 disposes it to the
+// background, bit 1 turns blending off.
+func animSetMethod(data []byte, k int, method byte) {
+	off := 12
+	for n := 0; off+8 <= len(data); {
+		size := int(binary.LittleEndian.Uint32(data[off+4:]))
+		if string(data[off:off+4]) == "ANMF" {
+			if n == k {
+				data[off+8+15] = method
+				return
+			}
+			n++
+		}
+		off += 8 + size + size&1
+	}
+	panic(fmt.Sprintf("no frame %d", k))
+}
+
+// animCancelInput returns an animation of 3 frames on a 100 x 194 canvas
+// for the tests of cancellation: frame 1 is a 2 x 2 square, frame 2
+// covers all of the canvas but its last 2 rows and is disposed to the
+// background, so frame 3, which is not a keyframe, clears 192 rows (3
+// batches of animClearBatch) before it is decoded. All frames are opaque
+// black.
+func animCancelInput() []byte {
+	const w, h = 100, 3*animClearBatch + 2
+	data := animFile(w, h,
+		animFrame{0, 0, 2, 2, riffChunk("VP8L", vp8lSolid(2, 2))},
+		animFrame{0, 0, w, h - 2, riffChunk("VP8L", vp8lSolid(w, h-2))},
+		animFrame{0, h - 2, 2, 2, riffChunk("VP8L", vp8lSolid(2, 2))})
+	animSetMethod(data, 1, 1)
+	return data
+}
+
+// TestAnimComposeCancel checks the cancellation of the compositor, as
+// AnimationDecoder.NextContext promises it. The context is checked before
+// the frame, after the canvas is made, after each batch of animClearBatch
+// rows cleared (at a keyframe on a lent canvas, and at the dispose of the
+// last frame) and after each batch of decoded rows. A cancellation before
+// any work on the frame leaves the compositor as it was, and the next call
+// composes that frame; any later one fails it for good.
+func TestAnimComposeCancel(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join(animDir, "mux_keyframe_dispose.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{}
+	for _, in := range []struct {
+		name string
+		data []byte
+	}{{"mux_keyframe_dispose", fixture}, {"dispose", animCancelInput()}} {
+		dm, err := container.Demux(in.data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, lend := range []bool{false, true} {
+			// Cancel at every check in turn, in a run that goes on
+			// without a context after the cancellation (when the
+			// compositor still can).
+			before, after := 0, 0
+			for left := 0; ; left++ {
+				ref, err := newRefAnimDecoder(in.data, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reuse *image.NRGBA
+				if lend {
+					reuse = &image.NRGBA{Pix: bytes.Repeat([]byte{0xFF}, 4*dm.CanvasWidth*dm.CanvasHeight)}
+				}
+				a := newAnimCompositor(&dm, image.Rectangle{}, reuse)
+				ctx := &countdownContext{Context: context.Background(), left: left}
+				cl := call{ctx: ctx}
+				for k := 0; ; k++ {
+					ctx.checks = 0
+					index, end, prev, clean, canvas := a.index, a.end, a.prev, a.clean, a.canvas
+					var pix []byte
+					if canvas != nil {
+						pix = bytes.Clone(canvas.Pix)
+					}
+					got, ts, err := a.next(cfg, cl)
+					if err == io.EOF && !ref.hasMoreFrames() {
+						break
+					}
+					if errors.Is(err, context.Canceled) && cl.ctx != nil {
+						if status.CodeOf(err) != utils.Vp8StatusUserAbort || got != nil {
+							t.Fatalf("%s lend=%v: cancelled at check %d of frame %d: %v, image %v", in.name, lend, ctx.checks, k, err, got != nil)
+						}
+						cl = call{}
+						if ctx.checks == 1 {
+							// Before any work on the frame: a is unchanged.
+							if a.err != nil || a.index != index || a.end != end || a.prev != prev || a.clean != clean || a.canvas != canvas ||
+								canvas != nil && !bytes.Equal(canvas.Pix, pix) {
+								t.Fatalf("%s lend=%v: cancelled before frame %d, and the compositor changed", in.name, lend, k)
+							}
+							before++
+							k--
+							continue
+						}
+						// After some work on it: a is failed.
+						if _, _, again := a.next(cfg, cl); again != err {
+							t.Fatalf("%s lend=%v: cancelled at check %d of frame %d: %v, then %v", in.name, lend, ctx.checks, k, err, again)
+						}
+						after++
+						break
+					}
+					want, wantTS, refErr := ref.getNext()
+					if err != nil || refErr != nil {
+						t.Fatalf("%s lend=%v: frame %d: %v, the reference's %v", in.name, lend, k, err, refErr)
+					}
+					if !bytes.Equal(got.Pix, want) || int32(ts) != wantTS {
+						t.Fatalf("%s lend=%v left=%d: frame %d differs from the reference", in.name, lend, left, k)
+					}
+				}
+				if ctx.left >= 0 {
+					break // no check left to cancel at
+				}
+			}
+			if before != len(dm.Frames) || after <= 2*len(dm.Frames) {
+				t.Errorf("%s lend=%v: %d cancellations before a frame, %d after work on one; want %d and more than %d",
+					in.name, lend, before, after, len(dm.Frames), 2*len(dm.Frames))
+			}
+		}
+	}
+
+	// Where the checks are, on animCancelInput: what the canvas holds
+	// when the context is done at the check after n checks that pass, in
+	// the call of the given frame. Frame 1 is opaque at (0,0)-(2,2),
+	// frame 2 over rows [0, 192), and frame 3 at (0,192)-(2,194).
+	data := animCancelInput()
+	dm, err := container.Demux(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const w, h = 100, 3*animClearBatch + 2
+	alphaAt := func(img *image.NRGBA, x, y int) byte { return img.Pix[y*img.Stride+4*x+3] }
+	for _, c := range []struct {
+		name  string
+		frame int
+		lend  bool
+		pass  int
+		// want is the alpha of each pixel of the canvas: 0xFF where a
+		// frame is, or where a lent canvas is not cleared yet.
+		want func(x, y int) byte
+	}{
+		// Frame 1 on a new canvas: the check after making it.
+		{"made", 0, false, 1, func(x, y int) byte { return 0 }},
+		// Frame 1 on a lent canvas full of 0xFF: the keyframe clears all
+		// but the frame, a batch of rows at a time (194 rows: 4 batches).
+		{"key clear 1", 0, true, 2, func(x, y int) byte { return clearedBelow(x, y, animClearBatch) }},
+		{"key clear 2", 0, true, 3, func(x, y int) byte { return clearedBelow(x, y, 2*animClearBatch) }},
+		{"key clear 4", 0, true, 5, func(x, y int) byte { return clearedBelow(x, y, h) }},
+		// Frame 3: the dispose of frame 2 clears rows [0, 192) in 3
+		// batches; frame 3 is not decoded yet.
+		{"dispose clear 1", 2, false, 1, func(x, y int) byte { return opaqueBelow(y, animClearBatch, h-2) }},
+		{"dispose clear 2", 2, false, 2, func(x, y int) byte { return opaqueBelow(y, 2*animClearBatch, h-2) }},
+		{"dispose clear 3", 2, false, 3, func(x, y int) byte { return 0 }},
+	} {
+		var reuse *image.NRGBA
+		if c.lend {
+			reuse = &image.NRGBA{Pix: bytes.Repeat([]byte{0xFF}, 4*w*h)}
+		}
+		a := newAnimCompositor(&dm, image.Rectangle{}, reuse)
+		for range c.frame {
+			if _, _, err := a.next(cfg, call{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx := &countdownContext{Context: context.Background(), left: c.pass}
+		_, _, err := a.next(cfg, call{ctx: ctx})
+		if !errors.Is(err, context.Canceled) || ctx.checks != c.pass+1 {
+			t.Errorf("%s: %v after %d checks, want context.Canceled after %d", c.name, err, ctx.checks, c.pass+1)
+			continue
+		}
+		if _, _, again := a.next(cfg, call{}); again != err {
+			t.Errorf("%s: next after %v: %v", c.name, err, again)
+		}
+	pixels:
+		for y := range h {
+			for x := range w {
+				if got, want := alphaAt(a.canvas, x, y), c.want(x, y); got != want {
+					t.Errorf("%s: alpha %#x at (%d, %d), want %#x", c.name, got, x, y, want)
+					break pixels
+				}
+			}
+		}
+	}
+}
+
+// clearedBelow is the alpha of a lent canvas full of 0xFF with frame 1 of
+// animCancelInput on it, when the keyframe clear has cleared the rows
+// above y1: 0xFF in the frame, 0 outside it above y1, 0xFF below.
+func clearedBelow(x, y, y1 int) byte {
+	if x < 2 && y < 2 || y >= y1 {
+		return 0xFF
+	}
+	return 0
+}
+
+// opaqueBelow is the alpha of the canvas of animCancelInput after frame 2
+// when the dispose has cleared the rows above y1: 0 above y1 and from
+// row y2 down, 0xFF in between.
+func opaqueBelow(y, y1, y2 int) byte {
+	if y >= y1 && y < y2 {
+		return 0xFF
+	}
+	return 0
 }
 
 // BenchmarkAnimCompose measures the compositor on the fixtures that
@@ -706,16 +884,7 @@ func animBlendBench(t testing.TB) []byte {
 	}
 	data := animFile(w, h, frames...)
 	// Frames 3 and 6 are disposed to the background.
-	off := 12
-	for n := 0; off+8 <= len(data); {
-		size := int(binary.LittleEndian.Uint32(data[off+4:]))
-		if string(data[off:off+4]) == "ANMF" {
-			if n == 2 || n == 5 {
-				data[off+8+15] |= 1
-			}
-			n++
-		}
-		off += 8 + size + size&1
-	}
+	animSetMethod(data, 2, 1)
+	animSetMethod(data, 5, 1)
 	return data
 }

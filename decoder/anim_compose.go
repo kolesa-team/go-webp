@@ -43,7 +43,8 @@ import (
 // start of the next frame, and the frame is blended straight into it.
 // That makes two promises of the caller real: the canvas returned must
 // not be modified, as the next frame is composed onto it, and an error is
-// sticky, as a frame that fails leaves the canvas half composed.
+// sticky, as a frame that fails leaves the canvas half composed (but for a
+// cancellation before any work on the frame, see next).
 //
 // A frame that is not blended (a keyframe, WEBP_MUX_NO_BLEND, or a lossy
 // frame without alpha, whose pixels are all opaque) and lies inside the
@@ -115,18 +116,26 @@ func newAnimCompositor(dm *container.Demuxed, crop image.Rectangle, reuse *image
 // next composes the next frame and returns the canvas with it, and the
 // end time of the frame in milliseconds (the sum of the durations so far,
 // which libwebp returns as the frame's timestamp). It returns io.EOF after
-// the last frame; any error is returned again by every later call. The
-// codec options of cfg apply to every frame (its crop and scale do not:
-// see newAnimCompositor); cl.ctx, if it can be cancelled, is checked
-// between frames and while one is decoded, and cl.dst is not used.
+// the last frame. The codec options of cfg apply to every frame (its crop
+// and scale do not: see newAnimCompositor), and cl.dst is not used.
+//
+// cl.ctx, if it can be cancelled, is checked before the frame, after the
+// canvas is first allocated, every animClearBatch rows of canvas clearing
+// and after each batch of decoded rows. If it is done before any work on
+// the frame, its error is returned and a is unchanged: the call may be
+// repeated. Any other error is returned again by every later call, as
+// the frame may have left the canvas half composed.
 func (a *animCompositor) next(cfg *Config, cl call) (*image.NRGBA, int64, error) {
-	if a.err == nil && a.index == len(a.frames) {
+	if a.err != nil {
+		return nil, 0, a.err
+	}
+	if a.index == len(a.frames) {
 		return nil, 0, io.EOF
 	}
-	if a.err == nil {
-		a.err = a.compose(cfg, cl)
+	if err := canceled(cl.ctx); err != nil {
+		return nil, 0, err // not sticky: nothing was done
 	}
-	if a.err != nil {
+	if a.err = a.compose(cfg, cl); a.err != nil {
 		return nil, 0, a.err
 	}
 	return a.canvas, a.end, nil
@@ -138,9 +147,6 @@ const animClearBatch = posterBatch
 
 // compose composes frame a.index onto the canvas.
 func (a *animCompositor) compose(cfg *Config, cl call) error {
-	if err := canceled(cl.ctx); err != nil {
-		return err
-	}
 	f := &a.frames[a.index]
 	rect := image.Rect(int(f.X), int(f.Y), int(f.X)+int(f.Width), int(f.Y)+int(f.Height))
 	key := a.isKeyFrame(f, rect)
@@ -150,6 +156,10 @@ func (a *animCompositor) compose(cfg *Config, cl call) error {
 			return err
 		}
 		a.canvas, a.clean = img, !dirty
+		// Making a canvas of up to 1 GiB takes time, as the clearing does.
+		if err := canceled(cl.ctx); err != nil {
+			return err
+		}
 	}
 	frame := rect.Sub(a.crop.Min)
 	switch {
@@ -167,7 +177,15 @@ func (a *animCompositor) compose(cfg *Config, cl call) error {
 			}
 		}
 	case !key && a.prev.dispose:
-		clearRect(a.canvas, a.prev.rect.Sub(a.crop.Min))
+		// The rectangle of the last frame, which may cover all of the
+		// canvas but a band of 2 pixels.
+		r := a.prev.rect.Sub(a.crop.Min).Intersect(a.canvas.Rect)
+		for y := r.Min.Y; y < r.Max.Y; y += animClearBatch {
+			clearRect(a.canvas, image.Rect(r.Min.X, y, r.Max.X, min(y+animClearBatch, r.Max.Y)))
+			if err := canceled(cl.ctx); err != nil {
+				return err
+			}
+		}
 	}
 	if err := container.ParseInto(f.Fragment, &a.parsed); err != nil {
 		return err
