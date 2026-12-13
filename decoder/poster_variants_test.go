@@ -25,7 +25,8 @@ import (
 	"bytes"
 	"image"
 	"math/rand/v2"
-	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/status"
@@ -59,11 +60,8 @@ type posterVariant struct {
 //     frame 1, contract K9).
 //
 // The last case is what img2webp writes for pictures with a transparent
-// background, as testdata/poster/img2webp_transparent_*.webp show (also
-// returned): two 64x48 PNG pictures, transparent but for an opaque 24x18
-// box at (20, 12) and then at (24, 16), through img2webp 1.6.0 with
-// -lossy and with -lossless. img2webp crops frame 1 to the box and writes
-// no alpha flag, since no frame has alpha.
+// background: the fixtures spr_clear_opaque_* of animDir, which
+// TestDecodePosterAlphaFlag checks.
 func posterVariants(t testing.TB) map[string]posterVariant {
 	r := rand.New(rand.NewPCG(7, 8))
 	picture := func(w, h int) *image.NRGBA {
@@ -115,11 +113,6 @@ func posterVariants(t testing.TB) map[string]posterVariant {
 		noAlpha := bytes.Clone(good)
 		noAlpha[20] &^= 0x10 // the alpha flag of VP8X
 		out[base+", alpha flag off"] = posterVariant{data: noAlpha, same: base, noAlpha: true}
-		data, err := os.ReadFile("testdata/poster/img2webp_transparent_" + f1.name + ".webp")
-		if err != nil {
-			t.Fatal(err)
-		}
-		out["img2webp "+f1.name] = posterVariant{data: data, noAlpha: true}
 	}
 	return out
 }
@@ -156,6 +149,69 @@ func TestDecodePosterVariants(t *testing.T) {
 		}
 		if hasAlpha := d.GetFeatures().HasAlpha; hasAlpha == v.noAlpha {
 			t.Errorf("%s: HasAlpha %v", name, hasAlpha)
+		}
+	}
+}
+
+// TestDecodePosterAlphaFlag checks contract K9 on the fixtures of the
+// manifest: the HasAlpha of an animation is the alpha flag of its VP8X
+// chunk, the flag libwebp reports (the manifest's flags), and a poster may
+// be transparent when it is false. spr_clear_opaque_lossy and
+// spr_clear_opaque_lossless (img2webp 1.6.0, -lossy and -lossless, from
+// two 64x48 pictures that are transparent but for an opaque 24x18 box at
+// (20, 12) and then at (24, 16); see gen.sh) show it: no frame has alpha,
+// so img2webp writes no alpha flag, but it crops frame 1 to the box, and
+// the poster, which TestDecodePoster holds to libwebp's first canvas, is
+// transparent around it.
+func TestDecodePosterAlphaFlag(t *testing.T) {
+	const alphaFlag = 0x10 // of VP8X
+	transparent := map[string]bool{}
+	for _, e := range readAnimManifest(t) {
+		if e.ErrFrame == -1 {
+			continue // refused: the manifest has no flags
+		}
+		d, err := NewDecoderBytes(readPath(t, filepath.Join(animDir, e.Name)), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", e.Name, err)
+		}
+		f := d.GetFeatures()
+		if want := e.Flags&alphaFlag != 0; f.HasAlpha != want || !f.HasAnimation {
+			t.Errorf("%s: HasAlpha %v, HasAnimation %v; libwebp's flags 0x%x", e.Name, f.HasAlpha, f.HasAnimation, e.Flags)
+		}
+		if f.HasAlpha || !posterAccepted(e) {
+			continue
+		}
+		img, err := d.Decode()
+		if err != nil {
+			t.Fatalf("%s: %v", e.Name, err)
+		}
+		poster := img.(*image.NRGBA)
+		frame1 := image.Rect(e.Frames[0].X, e.Frames[0].Y, e.Frames[0].X+e.Frames[0].W, e.Frames[0].Y+e.Frames[0].H)
+		zero := 0
+		for y := range e.CanvasH {
+			for x := range e.CanvasW {
+				if !image.Pt(x, y).In(frame1) && poster.NRGBAAt(x, y).A == 0 {
+					zero++
+				}
+			}
+		}
+		if zero > 0 {
+			transparent[e.Name] = true
+		}
+		if strings.HasPrefix(e.Name, "spr_clear_opaque_") {
+			for i, fr := range e.Frames {
+				if fr.HasAlpha {
+					t.Errorf("%s: frame %d has alpha", e.Name, i+1)
+				}
+			}
+			if want := e.CanvasW*e.CanvasH - frame1.Dx()*frame1.Dy(); zero != want {
+				t.Errorf("%s: %d transparent pixels around frame 1, want all %d", e.Name, zero, want)
+			}
+		}
+	}
+	for _, name := range []string{"spr_clear_opaque_lossless.webp", "spr_clear_opaque_lossy.webp"} {
+		if !transparent[name] {
+			t.Errorf("%s: want a poster with transparent pixels and no alpha flag", name)
 		}
 	}
 }

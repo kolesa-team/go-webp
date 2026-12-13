@@ -90,7 +90,7 @@ func replayInputs(t *testing.T) map[string][]byte {
 	inputs := map[string][]byte{}
 	for _, glob := range []string{
 		"../test_data/images/*.webp", "../internal/container/testdata/*.webp",
-		"testdata/*.webp", "testdata/anim/*.webp", "testdata/poster/*.webp",
+		"testdata/*.webp", "testdata/anim/*.webp",
 	} {
 		names, err := filepath.Glob(glob)
 		if err != nil {

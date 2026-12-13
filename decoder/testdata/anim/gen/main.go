@@ -62,6 +62,8 @@ func main() {
 	save(dir, "wide_b130x80.png", wideFrame(130, 80, 1, false))
 	save(dir, "wide_c133x57.png", wideFrame(133, 57, 2, true))
 	save(dir, "wide_full160x96.png", wideFrame(160, 96, 3, true))
+	save(dir, "clear_box0.png", clearBox(20, 12, color.NRGBA{200, 40, 40, 255}))
+	save(dir, "clear_box1.png", clearBox(24, 16, color.NRGBA{40, 200, 40, 255}))
 	saveGIF(dir, "anim.gif")
 }
 
@@ -164,6 +166,21 @@ func spriteSeq(dir, prefix string, clear bool, n int) {
 		}
 		save(dir, prefix+strconv.Itoa(k)+".png", img)
 	}
+}
+
+// clearBox returns a 64x48 picture, transparent black but for an opaque
+// 24x18 box of colour c at (x, y). No pixel is translucent, so img2webp
+// codes no alpha in any frame and writes no alpha flag in VP8X, while it
+// crops frame 1 to the box: the canvas around frame 1 stays transparent
+// (contract K9 of the poster).
+func clearBox(x, y int, c color.NRGBA) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 48))
+	for py := y; py < y+18; py++ {
+		for px := x; px < x+24; px++ {
+			img.SetNRGBA(px, py, c)
+		}
+	}
+	return img
 }
 
 // wideFrame returns a w x h source of the wide lossy frames: 130 pixels

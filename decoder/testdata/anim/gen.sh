@@ -17,7 +17,8 @@
 #             VBMI upsampler runs from 65 px) at non-zero offsets
 #   seq_*, spr_*
 #             img2webp sequences: sub-rectangles, dispose to background,
-#             lossy, lossless and mixed frames
+#             lossy, lossless and mixed frames; spr_clear_opaque_* have
+#             no alpha flag and a transparent canvas around frame 1
 #   gif_lossy gif2webp
 #   craft_*   craft: malformed and unusual files (see craft/main.go)
 # The intermediate files stay in a temporary directory.
@@ -118,6 +119,11 @@ img2webp -lossy -q 80 -d 60 spr_clear0.png spr_clear1.png spr_clear2.png \
 	spr_clear3.png spr_clear4.png -o ../spr_clear_lossy.webp
 img2webp -mixed -kmin 1 -kmax 2 -q 75 -d 60 spr_clear0.png spr_clear1.png \
 	spr_clear2.png spr_clear3.png spr_clear4.png -o ../spr_clear_mixed_k12.webp
+# An opaque box on a transparent background (contract K9): no frame has
+# alpha, so img2webp writes no VP8X alpha flag, but frame 1 is cropped to
+# the box and the canvas around it is transparent.
+img2webp -lossy clear_box0.png clear_box1.png -o ../spr_clear_opaque_lossy.webp
+img2webp -lossless clear_box0.png clear_box1.png -o ../spr_clear_opaque_lossless.webp
 
 gif2webp -quiet -lossy -q 60 anim.gif -o ../gif_lossy.webp
 
@@ -136,6 +142,7 @@ for f in \
 	mux_durations_loop_bg mux_findblendrange mux_keyframe_dispose \
 	mux_keyframe_full mux_odd_offsets mux_wide_lossy mux_wide_lossy_full \
 	seq_lossless_exact seq_minsize_dur \
-	spr_clear_lossy spr_clear_mixed_k12; do
+	spr_clear_lossy spr_clear_mixed_k12 \
+	spr_clear_opaque_lossless spr_clear_opaque_lossy; do
 	cp "$f.webp" "$out/$f.webp"
 done

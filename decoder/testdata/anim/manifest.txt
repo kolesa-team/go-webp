@@ -294,3 +294,17 @@ out 1 ts 120 sha256 d1cc6c11e2da3046b02bfc4ca63f06c1a066edd1650498230a612f4a4f5f
 out 2 ts 180 sha256 b9e77edb1155c6ff12014cc2811c189b867cbdd421b03f9ecd3ceec1facbd3ee
 out 3 ts 240 sha256 af392af274c147367c108517274aad7be3b7f9593d59db6f7b8d520c6d8cd32f
 out 4 ts 300 sha256 e03fd58fbfc548a42f5d5994924246253f6c09f00fb4eaa1c8936387b67aa262
+
+file spr_clear_opaque_lossless.webp size 144 sha256 56bcc8e142cb199f737c08a1115445fb943fb7ba48ec0fd1f343c38abeb38153
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 2 flags 0x2
+frame 1 x 20 y 12 w 24 h 18 dur 100 dispose 1 blend 0 alpha 0 size 26
+frame 2 x 24 y 16 w 24 h 18 dur 100 dispose 0 blend 1 alpha 0 size 26
+out 0 ts 100 sha256 dface47e8b9b17af5343f79a5f1edc1161b0fdee470723106631bb0709cbaabe
+out 1 ts 200 sha256 c692b40be5b6db50390c20cf6c7d6d1c6a23edcf803a75292aded2bc5dac2a4a
+
+file spr_clear_opaque_lossy.webp size 224 sha256 a522cc5e8c92df139b0ee9922bb3a6095b92a6e4e1aff3de27fe5ad275de2e9a
+canvas 64 48 loop 0 bgcolor 0xffffffff frames 2 flags 0x2
+frame 1 x 20 y 12 w 24 h 18 dur 100 dispose 1 blend 0 alpha 0 size 66
+frame 2 x 24 y 16 w 24 h 18 dur 100 dispose 0 blend 1 alpha 0 size 66
+out 0 ts 100 sha256 af411628d720ee88092a64a4d6e86971421c943ca70279383a1c2638072a35fe
+out 1 ts 200 sha256 538c5f7f27a4b7b38be34226d6505774e62fd4dadc593068f65d97ae56422f02

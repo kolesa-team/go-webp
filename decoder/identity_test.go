@@ -336,6 +336,8 @@ var decodeIdentity = map[string]string{
 	"decoder/testdata/anim/seq_minsize_dur.webp":                "ee789760f4224f67",
 	"decoder/testdata/anim/spr_clear_lossy.webp":                "8e057fa1dc13c4fa",
 	"decoder/testdata/anim/spr_clear_mixed_k12.webp":            "4bb4c001cf12bb80",
+	"decoder/testdata/anim/spr_clear_opaque_lossless.webp":      "40209c59f8991adf",
+	"decoder/testdata/anim/spr_clear_opaque_lossy.webp":         "1cf707ab79de0aa5",
 	"decoder/testdata/bigvalue_flip.webp":                       "d2446c76f4e1b302",
 	"decoder/testdata/bigvalue_truncated.webp":                  "15f6b494304f4712",
 	"decoder/testdata/huge_alpha.webp":                          "d552f3b8c096c9de",
