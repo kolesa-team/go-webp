@@ -37,6 +37,7 @@ import (
 
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -544,6 +545,46 @@ func TestAnimComposeErrors(t *testing.T) {
 	a = newAnimCompositor(&container.Demuxed{Frames: dm.Frames}, image.Rectangle{}, nil)
 	if _, _, err := a.next(&Config{}, call{}); status.CodeOf(err) != utils.Vp8StatusInvalidParam {
 		t.Errorf("canvas of 0 pixels: %v, want INVALID_PARAM", err)
+	}
+}
+
+// TestAnimComposeCanvasCap checks that the whole canvas must fit libwebp's
+// allocation cap whatever the crop, as WebPAnimDecoderNew allocates it,
+// before the first frame, and that the compositor and the poster agree on
+// it. The cap is lowered here to see on 64-bit targets what 32-bit ones
+// and wasm refuse: just below a 200 x 200 canvas, composeAnimation and
+// Decode fail with OUT_OF_MEMORY with and without a small crop of it;
+// at the canvas size both decode.
+func TestAnimComposeCanvasCap(t *testing.T) {
+	const w, h = 200, 200
+	data := animFile(w, h, animFrame{0, 0, 2, 2, riffChunk("VP8L", vp8lSolid(2, 2))})
+	defer pipeline.SetMaxOutputBytesForTest(pipeline.SetMaxOutputBytesForTest(4*w*h - 1))
+	for _, capped := range []bool{true, false} {
+		if !capped {
+			pipeline.SetMaxOutputBytesForTest(4 * w * h)
+		}
+		for _, crop := range []image.Rectangle{{}, image.Rect(0, 0, 4, 4), image.Rect(196, 196, 200, 200)} {
+			frames := 0
+			err := composeAnimation(data, nil, crop, &Config{}, call{}, func(int, *image.NRGBA, int64) bool {
+				frames++
+				return true
+			})
+			if capped && (status.CodeOf(err) != utils.Vp8StatusOutOfMemory || frames != 0) || !capped && (err != nil || frames != 1) {
+				t.Errorf("cap %v, crop %v: %v after %d frames", capped, crop, err, frames)
+			}
+			var o Options
+			if !crop.Empty() {
+				o.Crop = image.Rectangle{Min: crop.Min, Max: image.Pt(crop.Dx(), crop.Dy())}
+			}
+			d, err := NewDecoderBytes(data, &o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = d.Decode()
+			if capped != (status.CodeOf(err) == utils.Vp8StatusOutOfMemory) || !capped && err != nil {
+				t.Errorf("cap %v, crop %v: the poster: %v", capped, crop, err)
+			}
+		}
 	}
 }
 

@@ -97,9 +97,9 @@ type animCompositor struct {
 
 // newAnimCompositor returns the compositor of the frames of dm (from
 // container.Demux), for the crop of its canvas (the whole canvas when crop
-// is empty); crop must lie inside the canvas. The canvas is made by the
-// first call of next, the size of the crop, in the memory of reuse when it
-// is large enough (stale bytes in it never reach the output).
+// is empty); checkAnimCanvas must have accepted both. The canvas is made
+// by the first call of next, the size of the crop, in the memory of reuse
+// when it is large enough (stale bytes in it never reach the output).
 func newAnimCompositor(dm *container.Demuxed, crop image.Rectangle, reuse *image.NRGBA) *animCompositor {
 	if crop.Empty() {
 		crop = image.Rect(0, 0, dm.CanvasWidth, dm.CanvasHeight)
@@ -243,6 +243,28 @@ func clearRect(img *image.NRGBA, r image.Rectangle) {
 	}
 }
 
+// checkAnimCanvas checks the canvas of dm, and the crop of it to compose
+// (all of it when crop is empty), before the first frame. The whole
+// canvas must fit libwebp's allocation cap whatever the crop, as
+// WebPAnimDecoderNew allocates two canvases of that size whatever the
+// output (decodePoster checks the same): this refuses only on 32-bit
+// targets and wasm, as on 64-bit ones the demuxer keeps W*H below 2^32,
+// and there a small crop would otherwise accept a file that libwebp
+// rejects. A crop that does not lie inside the canvas is an INVALID_PARAM
+// error.
+func checkAnimCanvas(dm *container.Demuxed, crop image.Rectangle) error {
+	if err := pipeline.CheckImageSize(dm.CanvasWidth, dm.CanvasHeight); err != nil {
+		return err
+	}
+	if !crop.Empty() {
+		p := pipeline.Params{SrcW: dm.CanvasWidth, SrcH: dm.CanvasHeight, Crop: crop}
+		if _, _, _, err := p.Output(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // composeAnimation demuxes data (container.Demux with lim, nil for no
 // limit) and composes its frames for the crop of its canvas (all of it
 // when crop is empty), calling yield with the index of each frame, the
@@ -255,11 +277,8 @@ func composeAnimation(data []byte, lim *container.DemuxLimits, crop image.Rectan
 	if err != nil {
 		return err
 	}
-	if !crop.Empty() {
-		p := pipeline.Params{SrcW: dm.CanvasWidth, SrcH: dm.CanvasHeight, Crop: crop}
-		if _, _, _, err := p.Output(); err != nil {
-			return err
-		}
+	if err := checkAnimCanvas(&dm, crop); err != nil {
+		return err
 	}
 	a := newAnimCompositor(&dm, crop, cl.dst)
 	for i := 0; ; i++ {

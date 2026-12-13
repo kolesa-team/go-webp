@@ -46,6 +46,17 @@ const maxAllocableMemory = uint64(1<<34)*(sizeTBits/64) + uint64(1<<31-1<<16)*(1
 // WEBP_MAX_ALLOCABLE_MEMORY. It is a variable so that tests can lower it.
 var maxOutputBytes = maxAllocableMemory
 
+// SetMaxOutputBytesForTest sets the allocation cap that CheckImageSize and
+// the sinks check, libwebp's WEBP_MAX_ALLOCABLE_MEMORY by default, to n and
+// returns the previous one, so that the tests of other packages can see on
+// 64-bit targets what only 32-bit targets and wasm refuse. Tests only, and
+// not concurrently with a decode.
+func SetMaxOutputBytesForTest(n uint64) uint64 {
+	old := maxOutputBytes
+	maxOutputBytes = n
+	return old
+}
+
 // Params describes the transformations applied to a decoded frame, in
 // libwebp's order: crop, then scale, then vertical flip.
 type Params struct {
