@@ -83,8 +83,8 @@ var wrapCases = []wrapCase{
 	{16384, 1029, 32, 1, 1, 0, 255, 0x0c8210784d8af5a5, "0000000000000000000000000000000000000000000000000000000000000000"},
 	// Sums over 2^31 that fit: fxy_scale gives fe for ff (NEON: ff).
 	{16384, 600, 64, 1, 1, 0, 255, 0xd2015b4ff0c58425, "fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe"},
-	// fe as well (NEON: fe too, as it leaves rows of fewer than 8 bytes,
-	// here 6, to the C code).
+	// fe as well (NEON: fe too, as it leaves the last dw*ch mod 8 bytes of
+	// a row to the C code, here all 3).
 	{5785, 5785, 3, 2, 1, 0, 255, 0x8edd8fa103b9e33d, "fefefefefefe"},
 	// Expanding horizontally X is dw-1: 250..255 * 1000 * 17000 fits
 	// (fc; NEON: 00 but for the last pixel), * 1100 * 17000 wraps (17).
