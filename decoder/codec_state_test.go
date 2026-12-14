@@ -309,8 +309,9 @@ func TestAnimationAlphaInitError(t *testing.T) {
 
 // TestCodecStateRelease checks that the buffer of alpha rows of a
 // codecState comes from planePool, the first time, and that release gives
-// it back, where drop (after a panic) does not, and that a buffer made
-// larger than the pooled one never goes to the pool.
+// it back, where drop (after a panic) does not, that a buffer made larger
+// than the pooled one never goes to the pool, and that release gives the
+// scratch rows of alpha dithering back to the pool of package alpha.
 func TestCodecStateRelease(t *testing.T) {
 	if raceEnabled {
 		t.Skip("sync.Pool drops what it is given at random under the race detector")
@@ -356,6 +357,35 @@ func TestCodecStateRelease(t *testing.T) {
 	st.release()
 	if p, _ := planePool.Get().(*[]byte); p != nil {
 		t.Fatal("release gave a buffer made by the codecState to planePool")
+	}
+
+	// The pool of package alpha is empty: the Dequantizer of st takes its
+	// scratch rows from it and makes them, and release gives them back, so
+	// that the next plane dithered without a codecState finds them there
+	// (11 KB at this width).
+	empty()
+	const pw, ph = 300, 30
+	plane := make([]byte, pw*ph)
+	for i := range plane {
+		plane[i] = byte(i % 5 * 60)
+	}
+	if err := st.alpha.dq.Dequantize(plane, pw, ph, pw, 100); err != nil {
+		t.Fatal(err)
+	}
+	st.release()
+	if !reflect.ValueOf(&st).Elem().IsZero() {
+		t.Fatal("release kept memory")
+	}
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	if err := alpha.Dequantize(plane, pw, ph, pw, 100); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&m1)
+	// Another goroutine of the process (the testing package's) may
+	// allocate a few bytes meanwhile.
+	if n := m1.TotalAlloc - m0.TotalAlloc; n > 64 {
+		t.Errorf("release did not give the scratch rows of alpha dithering to the pool: the next Dequantize allocates %d bytes", n)
 	}
 }
 
