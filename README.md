@@ -43,8 +43,9 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
   scratch/distroless containers.
 
 An animated WebP decodes to its poster, the first frame on a transparent
-canvas (see [Animated WebP](#animated-webp)); v1, v2.0.x and v2.1.x
-reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
+canvas; v1, v2.0.x and v2.1.x reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
+`decoder.AnimationDecoder` returns every frame, by default byte for byte as
+libwebp's `WebPAnimDecoder` (see [Animated WebP](#animated-webp)).
 
 ## Install
 ```bash
@@ -330,9 +331,10 @@ status code that an error carries, and `ok == false` for an error without
 one, such as an error of the reader: a network failure does not look like a
 broken file. An error carries a code when it, or an error it wraps, has a
 method `StatusCode() utils.VP8StatusCode`; the decoder's errors show their
-code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`),
-except `ErrEmptyInput`; the encoder's keep v1's texts, which show none
-(below).
+code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`,
+`decoder: frame 3: VP8_STATUS_BITSTREAM_ERROR` from `AnimationDecoder`),
+except `ErrEmptyInput` and `decoder.ErrReleased`; the encoder's keep v1's
+texts, which show none (below).
 For a service, check the rows in this order; the first that matches
 decides:
 
@@ -371,13 +373,13 @@ default:
 | body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
 | empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
-| encoder or animation decoder used after `Release` | `errors.Is(err, encoder.ErrReleased)`, `errors.Is(err, decoder.ErrReleased)` | none |
+| encoder used after `Release`, or `Next` and `NextContext` of a released `AnimationDecoder` | `errors.Is(err, encoder.ErrReleased)`, `errors.Is(err, decoder.ErrReleased)`; a bug of the caller, not of the input | none |
 | encode failed (`Encode`, `EncodeContext` and the `Encoder` methods, and `NewEncoder` for an `Options.Metadata` that no file can hold; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code (`VP8_STATUS_INVALID_PARAM` for a file over the RIFF size limit with its metadata), or none (a dimension out of range, an invalid `AlphaCompression`) |
 | output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
 | animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
 | truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
 | broken file, or not WebP at all (from a stream, reading stops at the first bytes that show it, so a later error of the reader is not seen) | `StatusCode` | `VP8_STATUS_BITSTREAM_ERROR` |
-| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`, a field of `Options.Limits` negative other than `decoder.NoLimit`) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
+| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`, a field of `Options.Limits` negative other than `decoder.NoLimit`; for `Animation` and `NewAnimationDecoder` also a `Crop` or `Scale` with one size set or a negative size) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
 | any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
 
 The encoder keeps v1's texts: `cannot validate config` for invalid
@@ -389,9 +391,9 @@ text shows none.
 
 ## Animated WebP
 
-Since v2.2.0 every call that decodes pixels returns the poster of an
-animated file: the first frame placed at its offset on a transparent black
-image of the canvas size, which is the first image libwebp's
+Since v2.2.0 every call that decodes a single image returns the poster of
+an animated file: the first frame placed at its offset on a transparent
+black image of the canvas size, which is the first image libwebp's
 `WebPAnimDecoder` gives. Tell animated files apart with
 `GetFeatures().HasAnimation`, not by an error.
 
@@ -438,6 +440,61 @@ corpora; and with `Crop`, `Scale` and `Flip` it is what `dwebp -crop`,
 rescaler, which `dwebp -noasm` runs on x86-64, as CI checks there:
 libwebp's NEON rescaler rounds by 1 differently in rare cases, and
 otherwise entirely at extreme ratios).
+
+#### Every frame: `AnimationDecoder`
+
+`decoder.AnimationDecoder` returns the frames one at a time, each
+composited on the canvas; a still picture is one frame:
+
+```go
+a, err := decoder.NewAnimationDecoder(r, nil) // or (*Decoder).Animation(opts)
+if err != nil {
+	return err
+}
+defer a.Release()
+for {
+	img, frame, err := a.Next() // NextContext(ctx) to cancel
+	if err == io.EOF {
+		break
+	}
+	if err != nil {
+		return err // "decoder: frame N: VP8_STATUS_…"; the frames before were correct
+	}
+	use(img, frame.Start, frame.Duration) // img is valid until the next call
+}
+```
+
+`Info()` gives the canvas and output sizes, the frame count, the loop count
+(plays, 0 for forever), the ANIM background (a hint: frames are composited
+on transparent black) and the total duration. The first image is the
+poster. The pixel memory does not grow with the frames: one canvas, and one
+more image with `Scale` or `Flip`. How the images compare with libwebp
+1.6.0:
+
+| Options | Images | Checked against |
+|---|---|---|
+| default, `UseThreads` | those of `WebPAnimDecoder` (`MODE_RGBA`) byte for byte, including the RGB of transparent pixels; with `NoLimit` in every field of `Limits`, the same files refused and the same failing frame | `WebPAnimDecoder` (`anim_raw`) |
+| `BypassFiltering`, `NoFancyUpsampling`, `DitheringStrength`, `AlphaDitheringStrength` | each frame as `WebPDecode` gives it with the option (dithering restarts at every frame), composited as libwebp does | `dwebp` on each frame of `webpmux -get frame`, composited by a model of libwebp |
+| `Crop`, `Scale`, `Flip` | applied to the canvas, never to a frame: the exact rectangle (not rounded to even), `Scale` on premultiplied RGBA with the portable C rescaler | `dwebp -crop`, `-scale`, `-flip` on a lossless copy of each canvas, as for the poster |
+
+Where it differs from libwebp, on purpose:
+
+- `FrameInfo.Start + Duration` is libwebp's timestamp, but libwebp's is a C
+  `int` that overflows past 2^31−1 ms (about 24.8 days), while `Start` and
+  `Info().Duration` count in `int64` and saturate at the largest
+  `time.Duration`.
+- A still picture gives `Decode`'s image and verdict. `WebPAnimDecoder`
+  drops its ALPH chunk without the VP8X alpha flag and refuses a few files
+  that `WebPDecode` accepts.
+- Lossy frames are decoded at their own size: with `Crop` or `Scale`, an
+  animation of one lossy frame can differ from the same still picture,
+  whose crop is rounded to even and which is scaled in Y'CbCr, without
+  its loop filter below 3/4 of its width and height.
+- The limits (`MaxFrames`, `MaxTotalPixels` and `MaxPixels`; libwebp has
+  none) refuse files libwebp decodes: see
+  [Running on a server](#running-on-a-server). `Animation` also refuses
+  (`VP8_STATUS_INVALID_PARAM`) a `Crop` or `Scale` with one size set or a
+  negative size, which `Decode` ignores, and a `Crop` outside the canvas.
 
 ## Threads
 
@@ -695,6 +752,39 @@ call. For a service that decodes or encodes untrusted pictures:
   bytes however large the file, or a few KB with `UseThreads` (for its
   goroutines). `webp.DecodeIntoContext(ctx, r, dst, options)` decodes a
   reader in one call, without that check.
+- For animations (`decoder.AnimationDecoder`), bound `MaxFrames` (default
+  1<<16) and `MaxTotalPixels` too (default 1<<30, counted as the frames
+  times the larger of the canvas and the `Scale` output: 517 frames of
+  1920x1080, about 17 s at 30 fps). `Animation` and `NewAnimationDecoder`
+  check them while they read the frame headers, after `MaxPixels` and
+  before any pixel, and fail with a `*decoder.LimitError` whose `Value` is
+  the exact demand. A transcoding service can start from `MaxPixels`
+  4096x4096 (1<<24), `MaxFrames` 2000 and `MaxTotalPixels` 1<<28 (about
+  129 frames of 1920x1080, 4.3 s at 30 fps, or 1024 frames of 512x512;
+  `MaxFrames` binds first only below about 366x366), then adjust them to
+  its traffic. On a `*LimitError` for `MaxFrames` or `MaxTotalPixels` it
+  can serve the poster instead: `Decode` checks `MaxPixels` only. The
+  limits bound the decoder's work; that of an encoder fed with the frames
+  is yours to bound, from `Info()` and with a deadline.
+- An `AnimationDecoder` holds its memory from `Animation` to `Release` (or
+  to the `io.EOF` or failing error of `Next`): count it as one call in the
+  semaphore for that whole time, weighted by its memory. That is the input
+  (once with `NewDecoderBytes`, twice with `NewDecoder` of a
+  `bytes.Reader`, which it copies), 4 bytes per pixel of the canvas (of
+  the `Crop`), 4 per pixel of the output with `Scale` or `Flip`, the
+  working memory of the largest lossless frame or alpha plane (at most
+  about 21 MB at 4096x4096, 212 MB at 16384x16384), 1 byte per pixel of
+  the largest quantized alpha plane with `AlphaDitheringStrength`, a few
+  MB of rows, and about 48 bytes per frame: for a 4096x4096 canvas
+  without `Scale` and `Flip`, about 90 MB besides the input. Only the
+  frame table grows with the number of frames, but the limits bound one
+  request: concurrent ones multiply the total. To decode without a copy
+  and with cancellation, read the body yourself (bounded as above), then
+  call `decoder.NewDecoderBytes`, `GetFeatures()`, `Animation(opts)` and
+  `NextContext(ctx)` for each frame. Leave the buffer untouched until
+  `Release` returns, or until `Next` or `NextContext` has returned `io.EOF`
+  or another error that fails the decoder (a `NextContext` cancelled
+  before any work on the frame does not).
 - Set `GOMEMLIMIT` to about 1.3-1.5x the expected working set (roughly
   4-5 bytes per pixel per concurrent decode, plus encodes), below the
   container's memory limit; the garbage collector then keeps large
