@@ -624,15 +624,23 @@ func demuxInputs(t testing.TB) [][]byte {
 	return append(inputs, bomb84())
 }
 
-// TestDemuxMatchesReference runs checkDemux on every input, every
-// truncation of it and every one-byte change of its first 128 bytes, and
-// of its last 64.
+// TestDemuxMatchesReference runs checkDemux and checkRemux on every
+// input, every truncation of it and every one-byte change of its first
+// 128 bytes, and of its last 64.
 func TestDemuxMatchesReference(t *testing.T) {
 	n := 0
 	for _, data := range demuxInputs(t) {
 		check := func(b []byte) {
 			n++
 			if err := checkDemux(b); err != nil {
+				t.Fatalf("%v\ninput: %x", err, b)
+			}
+			// With -short, mux∘demux is checked on one input in 8
+			// (TestWriteAnimationRemux checks it on all the inputs).
+			if testing.Short() && n%8 != 0 {
+				return
+			}
+			if err := checkRemux(b); err != nil {
 				t.Fatalf("%v\ninput: %x", err, b)
 			}
 		}
@@ -1278,7 +1286,8 @@ func TestDemuxChangedInput(t *testing.T) {
 // (verdict, canvas, flags, loop, background, every frame and its fragment);
 // frames lie inside the canvas, fragments inside the input and its RIFF
 // payload, with GetFeatures of a fragment giving the frame's size; still
-// images that Parse accepts have Parse's size and format. The limits hold
+// images that Parse accepts have Parse's size and format; WriteAnimation
+// writes animations back as they demux (checkRemux). The limits hold
 // as checkDemuxLimits expects: MaxFrames, MaxTotalPixels and OutputPixels
 // from the input's tail, with MaxPixels one below GetFeatures' area, which
 // must fail every input GetFeatures accepts, and at that area.
@@ -1298,6 +1307,9 @@ func FuzzDemux(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if err := checkDemux(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkRemux(data); err != nil {
 			t.Fatal(err)
 		}
 		var maxFrames, maxTotal, output int64
