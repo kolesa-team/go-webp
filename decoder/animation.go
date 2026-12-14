@@ -41,7 +41,7 @@ import (
 )
 
 // ErrReleased is returned by Next and NextContext of a released
-// AnimationDecoder.
+// AnimationDecoder. It carries no status code.
 var ErrReleased = errors.New("decoder: AnimationDecoder used after Release")
 
 // AnimationInfo describes the file from its chunk headers alone. For a still
@@ -52,38 +52,79 @@ type AnimationInfo struct {
 	CanvasWidth, CanvasHeight int // as DecodeConfig reports
 	Width, Height             int // of the images Next returns (after Crop, Scale)
 	FrameCount                int
-	// LoopCount is the number of plays; 0 means forever. image/gif counts
-	// repetitions instead; the GIF example shows the conversion.
+	// LoopCount is the number of plays, from the ANIM chunk; 0 means
+	// forever. image/gif counts repetitions instead: LoopCount n > 1 is
+	// gif.GIF.LoopCount n-1, 1 is -1, and 0 is 0.
 	LoopCount int
 	// Background is the ANIM colour, as in GetFeatures: a hint for viewers.
 	// Frames are composited on transparent black, as libwebp does.
 	Background color.NRGBA
-	// Duration is the sum of the frame durations (saturated at the maximum
-	// time.Duration, reachable only with MaxFrames far above its default or
-	// NoLimit).
+	// Duration is the sum of the frame durations. It does not overflow
+	// past 2^31-1 ms as the C int timestamps of libwebp do: it saturates
+	// at the maximum time.Duration, reachable only with MaxFrames far
+	// above its default or NoLimit.
 	Duration time.Duration
 }
 
-// FrameInfo describes the image returned by Next. Fields may be added.
+// FrameInfo describes the image returned by Next. Fields may be added. For
+// a still picture it is Index 0, Start 0, Duration 0 and the whole picture
+// as Rect.
 type FrameInfo struct {
-	Index    int           // 0 for the first frame
-	Start    time.Duration // sum of the earlier durations, saturated like Duration
-	Duration time.Duration // whole milliseconds, possibly 0
+	Index int // 0 for the first frame
+	// Start is the sum of the durations of the earlier frames, saturated
+	// like AnimationInfo.Duration. Start+Duration is the timestamp that
+	// libwebp's WebPAnimDecoderGetNext returns with the frame (its end),
+	// up to 2^31-1 ms (about 24.8 days, which 129 frames of the longest
+	// duration pass): beyond, libwebp's C int timestamp overflows, while
+	// Start keeps counting.
+	Start time.Duration
+	// Duration is the frame's duration from its ANMF chunk, in whole
+	// milliseconds below 2^24, possibly 0.
+	Duration time.Duration
 	// Rect is the canvas area of the frame's bitstream: the ANMF offset and the
 	// bitstream size (not the ANMF size fields), before Crop and Scale.
 	Rect image.Rectangle
 }
 
 // AnimationDecoder decodes the frames of an animated WebP one at a time,
-// composited on a single canvas. For a file within the Limits and with the
-// default options, its images are those of libwebp 1.6's WebPAnimDecoder in
-// MODE_RGBA, byte for byte, including the RGB of fully transparent pixels;
-// with every field of Limits set to NoLimit and without Crop it accepts and
-// rejects the same animated files. Its first image is the poster that
-// Decode returns with the same options. For an animated file, Crop, Scale and
-// Flip apply to the composited canvas; the other options apply to each
-// frame's decode. Its pixel memory does not depend on the number of frames.
-// It is not safe for concurrent use.
+// composited on a single canvas. Its first image is the poster that Decode
+// returns with the same options. Its pixel memory does not depend on the
+// number of frames: one canvas (the size of Crop), and one more image with
+// Scale or Flip. It is not safe for concurrent use. The webp package and
+// image.Decode return the poster at most (see package webp).
+//
+// How its images compare with libwebp 1.6.0 depends on the options:
+//
+//   - Exact, against libwebp itself: with the default options, also with
+//     UseThreads (which changes no pixel), the images of a file within the
+//     Limits are those of WebPAnimDecoder in MODE_RGBA, byte for byte,
+//     including the RGB of fully transparent pixels. With the default
+//     options but NoLimit in every field of Limits, it refuses the same
+//     files as WebPAnimDecoderNew and fails at the same frame as
+//     WebPAnimDecoderGetNext (on 32-bit targets and wasm, see also
+//     Animation).
+//   - Composed of parts that are each exact: BypassFiltering,
+//     NoFancyUpsampling, DitheringStrength and AlphaDitheringStrength apply
+//     to the decode of each frame, which is then WebPDecode of the frame's
+//     bitstream with that option, composited as by WebPAnimDecoder. The
+//     dithering starts its random sequence again at every frame, as
+//     separate WebPDecode calls do. WebPAnimDecoder, whose options lack
+//     them, gives the same images when they are set in its decoder config.
+//   - Defined by go-webp and checked against dwebp: Crop, Scale and Flip
+//     apply to the composited canvas, never to a frame, and give what
+//     dwebp -crop, -scale and -flip make of a lossless copy of the canvas
+//     (cwebp -lossless -exact), byte for byte: Scale resamples
+//     premultiplied RGBA with libwebp's portable C rescaler, also where
+//     its 32-bit sums overflow (see Options). Crop is the exact rectangle
+//     of the canvas, and lossy frames are decoded at their own size:
+//     unlike a lossy still picture, the crop is not rounded to even
+//     coordinates, Scale does not work on Y'CbCr, and the loop filter is
+//     not skipped when scaling down. An animation of one lossy frame,
+//     cropped or scaled, can thus differ from the same picture decoded as
+//     a still.
+//
+// Timestamps (FrameInfo.Start, AnimationInfo.Duration) count in int64 and
+// do not overflow where libwebp's do, past 2^31-1 ms.
 //
 // A still picture is one frame, equal to the image of Decode with the same
 // options (with Decode's rules for Crop and Scale of lossy pictures) and with
@@ -442,14 +483,14 @@ func (a *AnimationDecoder) Metadata() utils.Metadata {
 // bounds (0,0)-(Width,Height). The image belongs to a: it is valid until the
 // next Next, NextContext or Release call and must not be modified, because
 // the next frame is composited onto it; copy it to keep it or to draw on it.
-// It never shares memory with the input. It may be passed straight to
-// encoder.AnimationEncoder.AddFrame, which does not keep it.
-// encoder.NewEncoder uses an *image.NRGBA in place: call Encode before the
-// next Next, or pass a copy.
+// It never shares memory with the input. encoder.NewEncoder uses an
+// *image.NRGBA in place: call Encode before the next Next, or pass a copy.
 //
 // After the last frame Next returns io.EOF, and keeps returning it. Once
 // Next has returned another error, it keeps returning it: the frames returned
-// before were correct, but the animation is incomplete.
+// before were correct, but the animation is incomplete. The error of a frame
+// (of frame 0 for a still picture) reads "decoder: frame N: " followed by
+// the VP8_STATUS_ name of the code that StatusCode returns.
 func (a *AnimationDecoder) Next() (*image.NRGBA, FrameInfo, error) {
 	return a.NextContext(context.Background())
 }

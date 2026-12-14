@@ -20,7 +20,9 @@
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 // Package decoder decodes WebP images (lossy, lossless, with alpha) with a
-// pure Go implementation that produces the same pixels as libwebp.
+// pure Go implementation that produces the same pixels as libwebp. A
+// Decoder decodes a still picture, or the poster of an animation; an
+// AnimationDecoder decodes every frame of an animation.
 package decoder
 
 import (
