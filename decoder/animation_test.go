@@ -24,6 +24,7 @@ package decoder
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -930,6 +931,62 @@ func TestAnimationSaturation(t *testing.T) {
 	} {
 		if got := animLimit(l); got != want {
 			t.Errorf("animLimit(%v) = %v, want %v", l, got, want)
+		}
+	}
+}
+
+// TestAnimationTimestampsPastInt32 checks what the godoc of FrameInfo and
+// AnimationInfo says of the timestamps past 2^31-1 ms, where libwebp's C
+// int overflows: 130 frames of the longest duration, 2^24-1 ms, end past
+// it from frame 128 on, and Start and Duration keep counting. A decoder
+// that wrapped its sum as libwebp does would give frame 129 a negative
+// Start.
+func TestAnimationTimestampsPastInt32(t *testing.T) {
+	const n, longest = 130, 1<<24 - 1
+	frame := animFrame{w: 2, h: 2, chunks: riffChunk("VP8L", vp8lSolid(2, 2))}
+	frames := make([]animFrame, n)
+	for i := range frames {
+		frames[i] = frame
+	}
+	data := animFile(2, 2, frames...)
+	// The duration of every frame: bytes 12 to 14 of its ANMF payload.
+	set := 0
+	for off := 12; off+8 <= len(data); {
+		size := int(binary.LittleEndian.Uint32(data[off+4:]))
+		if string(data[off:off+4]) == "ANMF" {
+			copy(data[off+8+12:], []byte{0xff, 0xff, 0xff})
+			set++
+		}
+		off += 8 + size + size&1
+	}
+	if set != n {
+		t.Fatalf("%d ANMF chunks, want %d", set, n)
+	}
+	ms := func(v int64) time.Duration { return time.Duration(v) * time.Millisecond }
+	for _, ctor := range animCtors {
+		a, err := ctor.make(data, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", ctor.name, err)
+		}
+		if info := a.Info(); info.FrameCount != n || info.Duration != ms(n*longest) {
+			t.Fatalf("%s: Info %+v, want %d frames and %v", ctor.name, info, n, ms(n*longest))
+		}
+		for i := range n {
+			_, fi, err := a.Next()
+			if err != nil {
+				t.Fatalf("%s: frame %d: %v", ctor.name, i, err)
+			}
+			if fi.Index != i || fi.Start != ms(int64(i)*longest) || fi.Duration != ms(longest) {
+				t.Fatalf("%s: frame %d: %+v, want Start %v and Duration %v", ctor.name, i, fi, ms(int64(i)*longest), ms(longest))
+			}
+			// libwebp's timestamp of the frame, its end, as a C int.
+			end := int64(i+1) * longest
+			if wraps := end > math.MaxInt32; wraps != (i >= 128) || (!wraps && int64(int32(end)) != (fi.Start+fi.Duration).Milliseconds()) {
+				t.Fatalf("%s: frame %d ends at %d ms", ctor.name, i, end)
+			}
+		}
+		if _, _, err := a.Next(); err != io.EOF {
+			t.Fatalf("%s: after the last frame: %v", ctor.name, err)
 		}
 	}
 }
