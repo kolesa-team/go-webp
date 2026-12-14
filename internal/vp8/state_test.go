@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
+	"github.com/kolesa-team/go-webp/v2/internal/workers"
 )
 
 // TestStateReuse decodes pictures of different sizes with different
@@ -125,9 +126,13 @@ func TestStateReuse(t *testing.T) {
 }
 
 // TestStateErrors checks that a decode that fails keeps the State usable
-// and that one that panics leaves it empty.
+// and that one that panics leaves it empty, with and without the helper
+// goroutines of UseThreads (batches of 2 macroblock rows, so that the
+// picture of 13 rows runs the pipeline).
 func TestStateErrors(t *testing.T) {
 	data := loadVP8(t, "mix_250x199_o4.webp")
+	setBatch(t, 32)
+	setBudget(t, 4, false)
 	var s State
 	if err := Decode(data[:len(data)/2], nil, &Options{State: &s}, pipeline.NewDirect(image.NewNRGBA(image.Rect(0, 0, 250, 199)))); err == nil {
 		t.Fatal("a truncated picture decoded")
@@ -136,6 +141,7 @@ func TestStateErrors(t *testing.T) {
 		t.Fatal("a failed decode dropped the decoder")
 	}
 	for _, threads := range []bool{false, true} {
+		started := workers.Started()
 		func() {
 			defer func() {
 				if recover() == nil {
@@ -146,6 +152,9 @@ func TestStateErrors(t *testing.T) {
 			sink.panicAt = 2
 			_ = Decode(data, nil, &Options{State: &s, UseThreads: threads}, sink)
 		}()
+		if threads && workers.Started() == started {
+			t.Fatal("the threaded decode started no helper goroutine")
+		}
 		if s.d != nil {
 			t.Fatalf("threads %v: a decode that panicked left its decoder in the State", threads)
 		}
@@ -163,32 +172,40 @@ func TestStateErrors(t *testing.T) {
 // TestStateAllocs checks that a decode with a warm State allocates nothing
 // even when a collection has emptied the package pool since the last
 // decode, which a decode without a State pays with its whole working
-// memory.
+// memory. With UseThreads (batches of 2 macroblock rows, a budget of 4
+// helpers, one P), the State also keeps the state of the pipeline (its
+// batch ring and the caches of the emitter, about 90 KB here): what a
+// decode still allocates is the synchronization of the pipeline, its
+// channels and the Spawn tasks, about 1 KB.
 func TestStateAllocs(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation counts are not meaningful under the race detector")
 	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	setBatch(t, 32)
+	setBudget(t, 4, false)
 	data := loadVP8(t, "mix_250x199_o4.webp")
 	img := image.NewNRGBA(image.Rect(0, 0, 250, 199))
 	sink := pipeline.NewDirect(img)
-	measure := func(o *Options) (allocs, bytes uint64) {
+	measure := func(o *Options) (allocs, bytes uint64, helpers int64) {
 		if err := Decode(data, nil, o, sink); err != nil { // warm up
 			t.Fatal(err)
 		}
 		runtime.GC()
 		runtime.GC() // a pooled decoder survives one collection in the victim cache
 		var a, b runtime.MemStats
+		started := workers.Started()
 		runtime.ReadMemStats(&a)
 		if err := Decode(data, nil, o, sink); err != nil {
 			t.Fatal(err)
 		}
 		runtime.ReadMemStats(&b)
-		return b.Mallocs - a.Mallocs, b.TotalAlloc - a.TotalAlloc
+		return b.Mallocs - a.Mallocs, b.TotalAlloc - a.TotalAlloc, workers.Started() - started
 	}
-	pooledAllocs, pooledBytes := measure(nil)
+	pooledAllocs, pooledBytes, _ := measure(nil)
 	var s State
-	allocs, bytes := measure(&Options{State: &s})
+	allocs, bytes, _ := measure(&Options{State: &s})
 	t.Logf("after a collection: %d allocs, %d bytes without a State; %d allocs, %d bytes with one",
 		pooledAllocs, pooledBytes, allocs, bytes)
 	if allocs > 1 || bytes > 64 {
@@ -196,6 +213,21 @@ func TestStateAllocs(t *testing.T) {
 	}
 	if pooledBytes < 16<<10 {
 		t.Errorf("a decode without a State after a collection allocates %d bytes: the test no longer measures the pool", pooledBytes)
+	}
+
+	pooledAllocs, pooledBytes, _ = measure(&Options{UseThreads: true})
+	var st State
+	allocs, bytes, helpers := measure(&Options{State: &st, UseThreads: true})
+	t.Logf("UseThreads, after a collection: %d allocs, %d bytes without a State; %d allocs, %d bytes, %d helpers with one",
+		pooledAllocs, pooledBytes, allocs, bytes, helpers)
+	if helpers == 0 {
+		t.Fatal("the threaded decode started no helper goroutine")
+	}
+	if bytes > 4<<10 {
+		t.Errorf("a threaded decode with a warm State allocates %d times, %d bytes", allocs, bytes)
+	}
+	if pooledBytes < 32<<10 {
+		t.Errorf("a threaded decode without a State after a collection allocates %d bytes: the test no longer measures the pool", pooledBytes)
 	}
 }
 
