@@ -1,0 +1,465 @@
+// The MIT License (MIT)
+//
+// Copyright (c) 2019 Amangeldy Kadyl
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+package encoder
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"math"
+	"math/rand"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kolesa-team/go-webp/v2/decoder"
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8lenc"
+	"github.com/kolesa-team/go-webp/v2/internal/workers"
+)
+
+// frameCanvas returns a w x h picture like an animation's canvas: smooth
+// gradients with some noise and, if alpha is set, blocks of 8x8 pixels
+// that are transparent (with colors under them), opaque or translucent.
+func frameCanvas(w, h int, alpha bool, seed int64) *image.NRGBA {
+	rnd := rand.New(rand.NewSource(seed))
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			p := img.Pix[y*img.Stride+4*x:][:4:4]
+			p[0] = uint8((x + y + rnd.Intn(8)) / 2)
+			p[1] = uint8((2*x + rnd.Intn(8)) / 3)
+			p[2] = uint8((3*y + rnd.Intn(8)) / 4)
+			p[3] = 0xff
+			if alpha {
+				switch (x/8*7 + y/8*3) % 5 {
+				case 0:
+					p[3] = 0
+				case 1:
+					p[3] = uint8(64 + x%128)
+				}
+			}
+		}
+	}
+	return img
+}
+
+// frameRect is the rectangle of frameCanvas(300, 290, ...) that the tests
+// code as a frame: 262x251 (65762 pixels) at an odd origin, at least
+// minParallelAlphaPixels, so that with ThreadLevel its alpha plane is
+// coded on a helper goroutine.
+var frameRect = image.Rect(13, 7, 275, 258)
+
+// stillOf returns the still WebP file of the frame payload p of a w x h
+// picture, as Encode would write it.
+func stillOf(t *testing.T, p payload, w, h int, lossless bool) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	still := container.Still{Width: w, Height: h, Lossless: lossless, Image: p.image(), ALPH: p.alph}
+	if err := container.WriteExtended(&buf, &still, nil); err != nil {
+		t.Fatalf("WriteExtended: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestEncodeFrameSubImage checks the entry of an animation's frames: a
+// sub-image of a canvas, coded without headroom, gives the chunk payloads
+// of the Encoder's file of the same pixels at the origin (so its bytes
+// are those of v2.1.0, see TestFileIdentity), which decode to the
+// sub-image (exactly for lossless, within the codec's tolerance for
+// lossy), with and without alpha and ThreadLevel (whose alpha plane is
+// then coded on a helper), and are kept at their length.
+func TestEncodeFrameSubImage(t *testing.T) {
+	checkNoLeak(t)
+	defer restoreHooks()
+	var onHelper atomic.Bool
+	alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) ([]byte, error) {
+		if onHelperGoroutine() {
+			onHelper.Store(true)
+		}
+		return encodeAlpha(src, c, interrupt, gates)
+	}
+	w, h := frameRect.Dx(), frameRect.Dy()
+	for _, alpha := range []bool{false, true} {
+		canvas := frameCanvas(300, 290, alpha, 1)
+		sub := canvas.SubImage(frameRect).(*image.NRGBA)
+		if sub.Stride == 4*w {
+			t.Fatal("the sub-image must have a stride above 4*Dx()")
+		}
+		// The same pixels, at the origin and without padding.
+		at0 := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			copy(at0.Pix[y*at0.Stride:][:4*w], sub.Pix[y*sub.Stride:][:4*w])
+		}
+		for _, lossless := range []bool{false, true} {
+			for _, exact := range []int{0, 1} {
+				for _, threads := range []bool{false, true} {
+					if testing.Short() && (lossless && threads || !lossless && exact == 1) {
+						// ThreadLevel splits lossless encodes from 256K
+						// pixels only; TestFileIdentity has lossy with
+						// Exact.
+						continue
+					}
+					name := fmt.Sprintf("alpha %v lossless %v exact %d threads %v", alpha, lossless, exact, threads)
+					var o *Options
+					var err error
+					if lossless {
+						o, err = NewLosslessEncoderOptions(PresetDefault, 2)
+					} else {
+						o, err = NewLossyEncoderOptions(PresetDefault, 75)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					o.Exact, o.ThreadLevel = exact, threads
+					c, err := o.GetConfig()
+					if err != nil {
+						t.Fatal(err)
+					}
+					onHelper.Store(false)
+					var p payload
+					withBudget(t, "1", func() {
+						if p, err = encodeFrame(sub, c, nil); err != nil {
+							t.Fatalf("%s: encodeFrame: %v", name, err)
+						}
+					})
+					wantHelper := alpha && !lossless && threads
+					if got := onHelper.Load(); got != wantHelper {
+						t.Fatalf("%s: alpha coded on a helper = %v, want %v", name, got, wantHelper)
+					}
+					checkFramePayload(t, name, p, lossless, alpha)
+
+					// The Encoder's file of the same pixels has the same
+					// chunk payloads.
+					file := encodeBytes(t, at0, o)
+					parsed, err := container.Parse(file)
+					if err != nil {
+						t.Fatalf("%s: container.Parse of the Encoder's file: %v", name, err)
+					}
+					if !bytes.Equal(parsed.Chunk(), p.image()) || !bytes.Equal(parsed.ALPH, p.alph) {
+						t.Fatalf("%s: the frame's payloads (%d+%d bytes) differ from the Encoder's (%d+%d bytes)",
+							name, len(p.image()), len(p.alph), len(parsed.Chunk()), len(parsed.ALPH))
+					}
+
+					d, err := decoder.NewDecoderBytes(stillOf(t, p, w, h, lossless), &decoder.Options{})
+					if err != nil {
+						t.Fatalf("%s: NewDecoderBytes: %v", name, err)
+					}
+					got, err := d.DecodeInto(nil)
+					if err != nil {
+						t.Fatalf("%s: DecodeInto: %v", name, err)
+					}
+					checkDecodedFrame(t, name, got, sub, lossless, exact == 1)
+				}
+			}
+		}
+	}
+}
+
+// checkFramePayload checks the payloads of encodeFrame: no headroom, the
+// chunk's signature, ALPH exactly when a lossy picture has alpha, and no
+// spare capacity beyond one byte (VP8) or the rounding of an allocation
+// (VP8L, ALPH).
+func checkFramePayload(t *testing.T, name string, p payload, lossless, alpha bool) {
+	t.Helper()
+	if p.headroom != 0 {
+		t.Fatalf("%s: headroom %d, want 0", name, p.headroom)
+	}
+	img := p.image()
+	if lossless {
+		if len(img) < 5 || img[0] != 0x2f {
+			t.Fatalf("%s: the payload does not start with the VP8L signature", name)
+		}
+		if got := img[4]&0x10 != 0; got != alpha {
+			t.Fatalf("%s: VP8L alpha bit %v, want %v", name, got, alpha)
+		}
+		if p.alph != nil {
+			t.Fatalf("%s: a lossless frame has an ALPH payload", name)
+		}
+		if slack := cap(img) - len(img); slack > max(16, len(img)/8) {
+			t.Fatalf("%s: the VP8L payload keeps %d bytes of spare capacity (%d bytes long)", name, slack, len(img))
+		}
+		return
+	}
+	if len(img) < 10 || img[3] != 0x9d || img[4] != 0x01 || img[5] != 0x2a {
+		t.Fatalf("%s: the payload does not start with a VP8 key frame", name)
+	}
+	if cap(img) != len(img)+1 {
+		t.Fatalf("%s: the VP8 payload has capacity %d for %d bytes, want one spare byte", name, cap(img), len(img))
+	}
+	if (p.alph != nil) != alpha {
+		t.Fatalf("%s: ALPH payload %v, want %v", name, p.alph != nil, alpha)
+	}
+	if cap(p.alph) != len(p.alph) {
+		t.Fatalf("%s: the ALPH payload has capacity %d for %d bytes", name, cap(p.alph), len(p.alph))
+	}
+}
+
+// checkDecodedFrame compares the decoded frame got with the source want:
+// exactly for lossless (but for the colors of transparent pixels, unless
+// exact), the alpha exactly and the colors within 30 dB of PSNR (over the
+// pixels that are not transparent) for lossy.
+func checkDecodedFrame(t *testing.T, name string, got, want *image.NRGBA, lossless, exact bool) {
+	t.Helper()
+	w, h := want.Rect.Dx(), want.Rect.Dy()
+	if got.Rect.Dx() != w || got.Rect.Dy() != h {
+		t.Fatalf("%s: decoded %v, want %dx%d", name, got.Rect, w, h)
+	}
+	var sse, n float64
+	for y := range h {
+		g := got.Pix[got.PixOffset(got.Rect.Min.X, got.Rect.Min.Y+y):][:4*w]
+		s := want.Pix[want.PixOffset(want.Rect.Min.X, want.Rect.Min.Y+y):][:4*w]
+		for x := 0; x < 4*w; x += 4 {
+			wp, gp := [4]byte(s[x:x+4]), [4]byte(g[x:x+4])
+			if !exact && wp[3] == 0 {
+				// The encoders may change the colors of transparent
+				// pixels.
+				wp, gp = [4]byte{}, [4]byte{3: gp[3]}
+			}
+			if lossless {
+				if gp != wp {
+					t.Fatalf("%s: pixel (%d, %d) = %v, want %v", name, x/4, y, gp, wp)
+				}
+				continue
+			}
+			if gp[3] != wp[3] {
+				t.Fatalf("%s: alpha at (%d, %d) = %d, want %d", name, x/4, y, gp[3], wp[3])
+			}
+			if wp[3] == 0 {
+				continue
+			}
+			for c := range 3 {
+				d := float64(gp[c]) - float64(wp[c])
+				sse += d * d
+			}
+			n += 3
+		}
+	}
+	if lossless {
+		return
+	}
+	if psnr := 10 * math.Log10(255*255*n/max(sse, 1)); psnr < 30 {
+		t.Fatalf("%s: PSNR %.2f dB, want at least 30", name, psnr)
+	}
+}
+
+// TestEncodeFrameErrors checks that encodeFrame reports a picture of no
+// valid size, and the errors of the encoders.
+func TestEncodeFrameErrors(t *testing.T) {
+	defer restoreHooks()
+	oo := lossyLossless(t)
+	c, err := oo[1].GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []image.Rectangle{image.Rect(0, 0, 0, 4), image.Rect(0, 0, 16384, 1)} {
+		if _, err := encodeFrame(&image.NRGBA{Rect: r}, c, nil); err == nil {
+			t.Fatalf("%v: encodeFrame succeeded", r)
+		}
+	}
+	img := frameCanvas(20, 10, true, 2)
+	if _, err := encodeFrame(img, c, func() bool { return true }); !errors.Is(err, vp8lenc.ErrInterrupted) {
+		t.Fatalf("lossless, interrupted: %v, want %v", err, vp8lenc.ErrInterrupted)
+	}
+	if c, err = oo[0].GetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	errVP8 := errors.New("vp8 failure")
+	vp8Encode = func(*vp8enc.Picture, *vp8enc.Config, int) ([]byte, error) { return nil, errVP8 }
+	if _, err := encodeFrame(img, c, nil); !errors.Is(err, errVP8) {
+		t.Fatalf("lossy: %v, want %v", err, errVP8)
+	}
+}
+
+// TestEncodeFrameNoLateRead checks that encodeFrame, and so encodePayload,
+// reads its picture only until it returns (an animation's AddFrame lets
+// the caller reuse the frame once it has returned), when the alpha plane
+// is coded on a helper goroutine (ThreadLevel): on success, on a failure
+// or a panic of the VP8 frame, on cancellation and on a panic of the
+// helper. The helper reads the whole picture again some time after it has
+// been told to stop, and records whether encodeFrame has returned by then;
+// right after it returns, the test overwrites the canvas, which the race
+// detector reports if the helper is still reading it.
+func TestEncodeFrameNoLateRead(t *testing.T) {
+	checkNoLeak(t)
+	defer restoreHooks()
+	errVP8 := errors.New("vp8 failure")
+	o, err := NewLossyEncoderOptions(PresetDefault, 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.ThreadLevel = true
+	c, err := o.GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		// vp8 codes the frame once the alpha helper has started.
+		vp8         func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, cancel *atomic.Bool) ([]byte, error)
+		alphaPanics bool
+		check       func(err error, recovered any) error
+	}{
+		{
+			name: "success",
+			vp8: func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, _ *atomic.Bool) ([]byte, error) {
+				return vp8enc.EncodeWithHeadroom(pic, cfg, headroom)
+			},
+			check: func(err error, v any) error {
+				if err != nil || v != nil {
+					return fmt.Errorf("error %v, panic %v, want neither", err, v)
+				}
+				return nil
+			},
+		},
+		{
+			name: "vp8 error",
+			vp8: func(*vp8enc.Picture, *vp8enc.Config, int, *atomic.Bool) ([]byte, error) {
+				return nil, errVP8
+			},
+			check: func(err error, v any) error {
+				if !errors.Is(err, errVP8) || v != nil {
+					return fmt.Errorf("error %v, panic %v, want %v", err, v, errVP8)
+				}
+				return nil
+			},
+		},
+		{
+			name: "canceled",
+			vp8: func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, cancel *atomic.Bool) ([]byte, error) {
+				cancel.Store(true)
+				return vp8enc.EncodeWithHeadroom(pic, cfg, headroom)
+			},
+			check: func(err error, v any) error {
+				if !interrupted(err) || v != nil {
+					return fmt.Errorf("error %v, panic %v, want an interruption", err, v)
+				}
+				return nil
+			},
+		},
+		{
+			name: "vp8 panic",
+			vp8: func(*vp8enc.Picture, *vp8enc.Config, int, *atomic.Bool) ([]byte, error) {
+				panic("vp8 boom")
+			},
+			check: func(err error, v any) error {
+				if v != "vp8 boom" {
+					return fmt.Errorf("error %v, panic %v, want the panic of the frame", err, v)
+				}
+				return nil
+			},
+		},
+		{
+			name: "helper panic",
+			vp8: func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, _ *atomic.Bool) ([]byte, error) {
+				return vp8enc.EncodeWithHeadroom(pic, cfg, headroom)
+			},
+			alphaPanics: true,
+			check: func(err error, v any) error {
+				if pe, ok := v.(*workers.PanicError); !ok || !strings.HasPrefix(fmt.Sprint(pe.Value), "alpha boom") {
+					return fmt.Errorf("error %v, panic %v (%T), want the helper's panic re-raised", err, v, v)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canvas := frameCanvas(300, 290, true, 3)
+			sub := canvas.SubImage(frameRect).(*image.NRGBA)
+			var cancel, returned, late atomic.Bool
+			started, helperDone := make(chan struct{}), make(chan struct{})
+			alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) (b []byte, err error) {
+				defer close(helperDone)
+				if !onHelperGoroutine() {
+					t.Error("the alpha plane is not coded on a helper")
+				}
+				close(started)
+				if tc.name == "success" || tc.alphaPanics {
+					b, err = encodeAlpha(src, c, interrupt, gates)
+				} else {
+					// Until told to stop, or for 200 ms if encodeFrame
+					// returns without telling it.
+					for deadline := time.Now().Add(200 * time.Millisecond); !interrupt() && time.Now().Before(deadline); {
+						time.Sleep(time.Millisecond)
+					}
+					err = errAlphaInterrupted
+				}
+				// encodeFrame has had the time to return and the test to
+				// overwrite the canvas, if encodeFrame does not wait for
+				// the helper: nothing synchronizes the read below with
+				// those writes then.
+				time.Sleep(20 * time.Millisecond)
+				sum := 0
+				for _, v := range src.img.Pix {
+					sum += int(v)
+				}
+				if returned.Load() {
+					late.Store(true)
+				}
+				if tc.alphaPanics {
+					panic(fmt.Sprintf("alpha boom %d", sum))
+				}
+				return b, err
+			}
+			vp8Encode = func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int) ([]byte, error) {
+				<-started
+				return tc.vp8(pic, cfg, headroom, &cancel)
+			}
+			var (
+				err error
+				v   any
+			)
+			withBudget(t, "1", func() {
+				func() {
+					defer func() {
+						v = recover()
+						returned.Store(true)
+						// Change the frame's alpha samples, one pixel in
+						// 16: a race with a reader left behind. (The race
+						// detector misses some races with a loop over
+						// the whole canvas.)
+						for y := frameRect.Min.Y; y < frameRect.Max.Y; y++ {
+							for x := frameRect.Min.X; x < frameRect.Max.X; x += 16 {
+								canvas.Pix[canvas.PixOffset(x, y)+3] ^= 0xa5
+							}
+						}
+					}()
+					_, err = encodeFrame(sub, c, func() bool { return cancel.Load() })
+				}()
+			})
+			if e := tc.check(err, v); e != nil {
+				t.Fatal(e)
+			}
+			select {
+			case <-helperDone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the alpha helper did not return")
+			}
+			if late.Load() {
+				t.Fatal("the alpha helper read the picture after encodeFrame returned")
+			}
+		})
+	}
+}

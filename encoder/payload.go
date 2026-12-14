@@ -22,7 +22,9 @@
 package encoder
 
 import (
+	"fmt"
 	"image"
+	"slices"
 
 	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8lenc"
@@ -33,8 +35,9 @@ import (
 // rows and pic is set.
 type payloadSource struct {
 	// img is a picture in non-premultiplied RGBA, coded lossy or
-	// lossless: an Encoder's *image.NRGBA source (used in place) or its
-	// snapshot of a source of another type.
+	// lossless: an Encoder's *image.NRGBA source (used in place), its
+	// snapshot of a source of another type, or a sub-image of an
+	// animation's canvas (encodeFrame).
 	img *image.NRGBA
 	// rows is the source of a one-shot lossless encode (see Encoder.src),
 	// which is converted a row at a time straight into the lossless
@@ -71,7 +74,8 @@ func (p *payload) image() []byte { return p.buf[p.headroom:] }
 // always gets it, the lossy one only without alpha, whose file is
 // assembled from two chunks (the headroom of payload tells which). The
 // Encoder passes container.LosslessHeaderSize or
-// container.LossyHeaderSize, as it has since v2.0.
+// container.LossyHeaderSize, as it has since v2.0; an animation's frames
+// pass 0 (see encodeFrame).
 //
 // When encodePayload returns, by an error or a panic too, it has joined
 // every goroutine it started, and src is no longer read: the alpha plane
@@ -203,4 +207,30 @@ func encodeLossyPayload(src *payloadSource, c *Config, interrupt func() bool, he
 		return payload{}, err
 	}
 	return payload{buf: buf, headroom: headroom, alph: alph}, nil
+}
+
+// encodeFrame codes img, the rectangle of an animation's canvas that a
+// frame changes (a sub-image of it), as encodePayload does for the
+// Encoder, but without headroom: payload.image() is the VP8L or VP8 chunk
+// payload of an ANMF frame, alone in its buffer. img is read only until
+// encodeFrame returns, by an error or a panic too.
+//
+// The payloads are kept until the animation is written, so they take no
+// more memory than their length (plus the rounding of the allocation):
+// the buffer of the lossless encoder, sized from an estimate, is copied
+// when it has spare capacity. The VP8 payload has one byte of it (room
+// for a padding byte), and the ALPH payload none.
+func encodeFrame(img *image.NRGBA, c *Config, interrupt func() bool) (payload, error) {
+	if !validDimensions(img.Rect) {
+		return payload{}, fmt.Errorf("bad dimension %dx%d", img.Rect.Dx(), img.Rect.Dy())
+	}
+	src := payloadSource{img: img, bounds: img.Rect}
+	p, err := encodePayload(&src, c, interrupt, 0)
+	if err != nil {
+		return payload{}, err
+	}
+	if c.Lossless && cap(p.buf) > len(p.buf)+1 {
+		p.buf = slices.Clone(p.buf)
+	}
+	return p, nil
 }
