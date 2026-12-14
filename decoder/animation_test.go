@@ -1594,11 +1594,13 @@ func TestAnimationLosslessState(t *testing.T) {
 // sync.Pool keeps a buffer per P: with several, a frame whose goroutine
 // has moved to another P misses the rows that the previous frame gave
 // back and allocates them again (64 KiB here, as seen on 386). The test
-// runs on one P so that the count is exact (UseThreads starts no helper
-// goroutine for frames this small on any number of Ps). Under the race
-// detector, which makes sync.Pool drop a quarter of what it is given, the
-// pooled rows and rescalers come back as new memory now and then: the
-// bound is 128 KiB there, and allocations are not counted.
+// runs on one P so that the count is exact. UseThreads starts no helper
+// goroutine for frames this small on any number of Ps, so its cases here
+// run the code without helpers: TestAnimationReuseThreads measures frames
+// that start them. Under the race detector, which makes sync.Pool drop a
+// quarter of what it is given, the pooled rows and rescalers come back as
+// new memory now and then: the bound is 128 KiB there, and allocations
+// are not counted.
 func TestAnimationReuse(t *testing.T) {
 	const side, frames = 256, 8
 	lossless := animTransformed(side, frames)

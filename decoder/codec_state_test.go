@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/alpha"
@@ -48,18 +49,8 @@ import (
 // and helper requests from the first frame of each kind on, keeps
 // nothing of a frame after it, and is empty after the last frame.
 func TestAnimationCodecState(t *testing.T) {
-	const w, h, frames = 1024, 320, 9
-	pic := func(k int) *image.NRGBA { return lossyAlphaPicture(w, h, k) }
-	opaque := pic(0)
-	for i := 3; i < len(opaque.Pix); i += 4 {
-		opaque.Pix[i] = 255
-	}
-	kinds := [][]byte{
-		posterFrameChunks(t, opaque, false),
-		lossyAlphaChunks(t, pic(1), 1, 1, false),
-		rawAlphaChunks(t, pic(2), alpha.FilterHorizontal),
-		lossyAlphaChunks(t, pic(3), 1, 0, true),
-	}
+	const w, h, frames = codecStateW, codecStateH, 9
+	kinds := codecStateKinds(t)
 	chunks := make([]animFrame, frames)
 	for k := range chunks {
 		chunks[k] = animFrame{0, 0, w, h, kinds[k%len(kinds)]}
@@ -134,6 +125,145 @@ func TestAnimationCodecState(t *testing.T) {
 				t.Error("the working memory is kept after the last frame")
 			}
 		})
+	}
+}
+
+// The size of the frames of TestAnimationCodecState and
+// TestAnimationReuseThreads: large enough for the UseThreads pipeline of
+// the VP8 decoder (two batches of macroblock rows) and for the helper
+// goroutine of the alpha plane (minHelperPixels).
+const codecStateW, codecStateH = 1024, 320
+
+// codecStateFrames holds the result of codecStateKinds, encoded once per
+// test binary (0.6 s under the race detector).
+var codecStateFrames struct {
+	once  sync.Once
+	kinds [][]byte
+}
+
+// codecStateKinds returns the chunks of four frames of codecStateW x
+// codecStateH: lossy, lossy with an alpha plane coded losslessly, raw and
+// horizontally filtered, and quantized (levels), in that order. The
+// chunks are shared: the caller must not change them.
+func codecStateKinds(t testing.TB) [][]byte {
+	codecStateFrames.once.Do(func() {
+		const w, h = codecStateW, codecStateH
+		pic := func(k int) *image.NRGBA { return lossyAlphaPicture(w, h, k) }
+		opaque := pic(0)
+		for i := 3; i < len(opaque.Pix); i += 4 {
+			opaque.Pix[i] = 255
+		}
+		codecStateFrames.kinds = [][]byte{
+			posterFrameChunks(t, opaque, false),
+			lossyAlphaChunks(t, pic(1), 1, 1, false),
+			rawAlphaChunks(t, pic(2), alpha.FilterHorizontal),
+			lossyAlphaChunks(t, pic(3), 1, 0, true),
+		}
+	})
+	if codecStateFrames.kinds == nil {
+		t.Fatal("the frames of codecStateKinds could not be encoded")
+	}
+	return codecStateFrames.kinds
+}
+
+// TestAnimationReuseThreads is TestAnimationReuse with helper goroutines:
+// frames of codecStateW x codecStateH with UseThreads, on one P with a
+// budget of 4 helpers, so that every measured frame runs the UseThreads
+// pipeline of the VP8 decoder (one helper at least) and, for an alpha
+// plane coded losslessly or raw, the helper goroutine of the alpha plane
+// (one more; a plane of levels with alpha dithering is decoded on the
+// decoding goroutine). The codecState keeps the memory of the threads
+// too: the pipeline state of the VP8 decoder (its batch ring and emitter
+// caches, about 845 KB here) and the state of the alpha helper (its
+// requests and its goroutine function). What a frame still allocates,
+// with the collector off or after two collections, is the
+// synchronization of the VP8 pipeline (its channels, the Spawn task and
+// closures): 7 allocations and about 500 bytes per lossy frame, and 3
+// more for the Spawn of the alpha helper. A decoder that dropped the
+// pipeline state would allocate 845 KB per frame, one that made the
+// function of the alpha helper again one more allocation. The last frame
+// is not counted (see TestAnimationReuse). Under the race detector the
+// bound is 128 KiB and allocations are not counted.
+func TestAnimationReuseThreads(t *testing.T) {
+	const w, h, frames = codecStateW, codecStateH, 6
+	kinds := codecStateKinds(t)
+	whole := func(chunks []byte) []byte {
+		fs := make([]animFrame, frames)
+		for k := range fs {
+			fs[k] = animFrame{0, 0, w, h, chunks}
+		}
+		return animWholeFramesWH(w, h, fs)
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer workers.SetLimitForTest(workers.SetLimitForTest(4))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	// The allocations of the two collections before a frame.
+	var g0, g1 runtime.MemStats
+	runtime.ReadMemStats(&g0)
+	for range frames {
+		runtime.GC()
+		runtime.GC()
+	}
+	runtime.ReadMemStats(&g1)
+	gcAllocs := float64(g1.Mallocs-g0.Mallocs) / frames
+	for _, c := range []struct {
+		name    string
+		data    []byte
+		o       Options
+		helpers int64   // helper goroutines started by each frame, at least
+		allocs  float64 // allocations per frame, at most
+	}{
+		{"lossy, dithering", whole(kinds[0]), Options{DitheringStrength: 50}, 1, 7},
+		{"lossy+alpha", whole(kinds[1]), Options{}, 2, 10},
+		{"lossy+alpha raw, filtered", whole(kinds[2]), Options{}, 2, 10},
+		{"lossy+alpha levels, alpha dithering", whole(kinds[3]), Options{AlphaDitheringStrength: 60}, 1, 7},
+	} {
+		for _, collect := range []bool{false, true} {
+			c.o.UseThreads = true
+			a, err := NewAnimationDecoder(bytes.NewReader(c.data), &c.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := a.Next(); err != nil {
+				t.Fatalf("%s: frame 0: %v", c.name, err)
+			}
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
+			for k := 1; k < frames; k++ {
+				if k == frames-1 {
+					runtime.ReadMemStats(&m1)
+				}
+				if collect {
+					runtime.GC()
+					runtime.GC() // what a pool keeps survives one collection
+				}
+				started := workers.Started()
+				if _, _, err := a.Next(); err != nil {
+					t.Fatalf("%s: frame %d: %v", c.name, k, err)
+				}
+				if n := workers.Started() - started; n < c.helpers {
+					t.Fatalf("%s: frame %d started %d helper goroutines, want %d at least", c.name, k, n, c.helpers)
+				}
+			}
+			n := uint64(frames - 2)
+			perFrame, allocs := (m1.TotalAlloc-m0.TotalAlloc)/n, float64(m1.Mallocs-m0.Mallocs)/float64(n)
+			mode := "collector off"
+			if collect {
+				mode = "collections"
+				allocs -= gcAllocs
+			}
+			t.Logf("%s, %s: %d bytes, %.1f allocations per frame", c.name, mode, perFrame, allocs)
+			limit := uint64(4 << 10)
+			if raceEnabled {
+				limit = 128 << 10
+			}
+			if perFrame > limit {
+				t.Errorf("%s, %s: %d bytes per frame after the first, over %d", c.name, mode, perFrame, limit)
+			}
+			if !raceEnabled && allocs > c.allocs+0.5 {
+				t.Errorf("%s, %s: %.1f allocations per frame after the first, over %v", c.name, mode, allocs, c.allocs)
+			}
+		}
 	}
 }
 
