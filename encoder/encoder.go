@@ -307,14 +307,22 @@ func (e *Encoder) encode(interrupt func() bool) ([]byte, error) {
 		return nil, &encodeError{fmt.Errorf("bad dimension %dx%d", e.bounds.Dx(), e.bounds.Dy())}
 	}
 
-	var (
-		out []byte
-		err error
-	)
+	// The payload is written after room for the RIFF and chunk headers,
+	// which are then filled in place instead of copying the payload into
+	// a new buffer (but for a lossy picture with alpha, see encodePayload).
+	headroom := container.LossyHeaderSize
 	if e.config.Lossless {
-		out, err = e.encodeLossless(interrupt)
-	} else {
-		out, err = e.encodeLossy(interrupt)
+		headroom = container.LosslessHeaderSize
+	}
+	src := payloadSource{img: e.img, rows: e.src, pic: e.pic, bounds: e.bounds}
+	if e.pic != nil {
+		// e.snap holds e.pic, so it is set too.
+		src.alpha = e.snap.alpha
+	}
+	var out []byte
+	p, err := encodePayload(&src, e.config, interrupt, headroom)
+	if err == nil {
+		out, err = e.file(p.buf, p.headroom, p.alph)
 	}
 	if err != nil {
 		return nil, &encodeError{err}
@@ -345,132 +353,6 @@ type sliceWriter struct{ b []byte }
 func (s *sliceWriter) Write(p []byte) (int, error) {
 	s.b = append(s.b, p...)
 	return len(p), nil
-}
-
-func (e *Encoder) encodeLossless(interrupt func() bool) ([]byte, error) {
-	c := e.config
-	cfg := &vp8lenc.Config{
-		Quality:         c.Quality,
-		Method:          c.Method,
-		Exact:           c.Exact,
-		NearLossless:    c.NearLossless,
-		UseDeltaPalette: c.UseDeltaPalette,
-		LowMemory:       c.LowMemory,
-		ThreadLevel:     c.ThreadLevel,
-		ImageHint:       int(c.ImageHint),
-		Interrupt:       interrupt,
-	}
-	var (
-		buf []byte
-		err error
-	)
-	if e.src != nil {
-		var rc rowConverter
-		rc.init(e.src, e.bounds)
-		w := e.bounds.Dx()
-		row := pixPool.Get(4 * w)
-		defer putPix(row)
-		buf, err = vp8lenc.EncodeRowsWithHeadroom(w, e.bounds.Dy(), func(y int) []byte {
-			rc.convertRow(row[:4*w], y)
-			return row
-		}, cfg, container.LosslessHeaderSize)
-	} else {
-		buf, err = vp8lenc.EncodeWithHeadroom(e.img, cfg, container.LosslessHeaderSize)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return e.file(buf, container.LosslessHeaderSize, nil)
-}
-
-func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
-	c := e.config
-	cfg := vp8enc.Config{
-		Quality:         c.Quality,
-		Method:          c.Method,
-		ImageHint:       int(c.ImageHint),
-		TargetSize:      c.TargetSize,
-		TargetPSNR:      c.TargetPSNR,
-		Pass:            c.Pass,
-		Segments:        c.Segments,
-		SNSStrength:     c.SNSStrength,
-		FilterStrength:  c.FilterStrength,
-		FilterSharpness: c.FilterSharpness,
-		FilterType:      c.FilterType,
-		Autofilter:      c.Autofilter,
-		Preprocessing:   c.Preprocessing,
-		Partitions:      c.Partitions,
-		PartitionLimit:  c.PartitionLimit,
-		EmulateJPEGSize: c.EmulateJPEGSize,
-		ThreadLevel:     c.ThreadLevel,
-		LowMemory:       c.LowMemory,
-		Interrupt:       interrupt,
-	}
-
-	var (
-		payload []byte
-		alph    []byte
-		err     error
-	)
-	// Without alpha the file is a simple one: the VP8 payload is written
-	// after room for the RIFF and chunk headers, which are then filled in
-	// place instead of copying the payload into a new buffer.
-	headroom := container.LossyHeaderSize
-	var (
-		src      alphaSource // the alpha samples, if any is below 0xff
-		hasAlpha bool
-	)
-	if e.pic != nil {
-		// e.snap holds e.pic, so it is set too.
-		if a := e.snap.alpha; a != nil {
-			src, hasAlpha = alphaSource{plane: a, w: e.bounds.Dx(), h: e.bounds.Dy()}, true
-		}
-	} else if hasTransparency(e.img) {
-		src, hasAlpha = nrgbaAlpha(e.img), true
-	}
-	var at *alphaTask
-	if hasAlpha {
-		headroom = 0
-		if c.ThreadLevel {
-			// Like libwebp's alpha worker (thread_level > 0), code the
-			// alpha plane concurrently with the VP8 frame when a helper
-			// goroutine is available.
-			at = startAlpha(src, c, interrupt, vp8enc.WavefrontHelpers(e.bounds.Dx(), e.bounds.Dy(), &cfg))
-		}
-		if at != nil {
-			// Joins the helper on every return path, panics included.
-			defer at.cancel()
-			cfg.PassHelpers = &at.passHelpers
-		} else if alph, err = alphaEncode(src, c, interrupt, alphaGates{}); err != nil {
-			return nil, err
-		}
-	}
-	if e.pic != nil {
-		payload, err = vp8Encode(e.pic, &cfg, headroom)
-	} else {
-		dithering := vp8enc.DitheringFor(&vp8enc.Config{Quality: c.Quality, Preprocessing: c.Preprocessing})
-		pic := vp8enc.FromNRGBADithered(e.img, c.UseSharpYUV || c.Preprocessing&4 != 0, c.Exact, dithering)
-		payload, err = vp8Encode(pic, &cfg, headroom)
-		pic.Release()
-	}
-	if at != nil {
-		if err == nil {
-			// The frame's slots are free for the alpha plane.
-			at.frameDone()
-		}
-		// The sequential order codes the alpha plane first, so its errors
-		// take precedence, except an interruption caused by the failure of
-		// the VP8 frame.
-		var aerr error
-		alph, aerr = at.wait(err != nil)
-		if aerr != nil && (err == nil || !interrupted(aerr)) {
-			return nil, aerr
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	return e.file(payload, headroom, alph)
 }
 
 // file returns the WebP file of the coded picture: buf is headroom bytes
