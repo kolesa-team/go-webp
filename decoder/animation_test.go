@@ -1220,6 +1220,66 @@ func TestAnimationRelease(t *testing.T) {
 	}
 }
 
+// TestAnimationCropHidesDamage checks what the godoc says of Crop and
+// damaged frames: a frame that does not reach the Crop is not decoded, so
+// its damage goes unnoticed. In craft_vp8l_garbage_frame1.webp and
+// craft_vp8l_garbage_frame2.webp the frame at (10,8) of 20x16 holds a
+// broken VP8L bitstream. Without Crop, Next fails at it; with a Crop of
+// one pixel at (0,0) every frame comes, then io.EOF, and the first frame
+// of garbage_frame2 is that pixel of the whole one; with a Crop of 2x2 at
+// (29,23), which reaches the corner pixel of the frame, Next fails at it
+// again.
+func TestAnimationCropHidesDamage(t *testing.T) {
+	for _, c := range []struct {
+		file         string
+		frames, at   int
+		pixelOfFirst bool // frame 0 decodes without Crop
+	}{
+		{"craft_vp8l_garbage_frame1.webp", 6, 0, false},
+		{"craft_vp8l_garbage_frame2.webp", 5, 1, true},
+	} {
+		data := readPath(t, filepath.Join(animDir, c.file))
+		for _, ctor := range animCtors {
+			msg := c.file + " " + ctor.name
+			var first *image.NRGBA
+			for _, o := range []*Options{nil, {Crop: cropOpt(29, 23, 2, 2)}} {
+				a, err := ctor.make(data, o)
+				if err != nil {
+					t.Fatalf("%s %+v: %v", msg, o, err)
+				}
+				for i := range c.at {
+					img, _, err := a.Next()
+					if err != nil {
+						t.Fatalf("%s %+v: frame %d: %v", msg, o, i, err)
+					}
+					if i == 0 && o == nil {
+						first = img
+					}
+				}
+				if _, _, err := a.Next(); status.CodeOf(err) != utils.Vp8StatusBitstreamError {
+					t.Fatalf("%s %+v: frame %d: %v, want a bitstream error", msg, o, c.at, err)
+				}
+			}
+			a, err := ctor.make(data, &Options{Crop: cropOpt(0, 0, 1, 1)})
+			if err != nil {
+				t.Fatalf("%s: %v", msg, err)
+			}
+			for i := range c.frames {
+				img, fi, err := a.Next()
+				if err != nil || fi.Index != i || img.Rect != image.Rect(0, 0, 1, 1) {
+					t.Fatalf("%s: Crop 1x1, frame %d: %v %+v", msg, i, err, fi)
+				}
+				if i == 0 && c.pixelOfFirst && !bytes.Equal(img.Pix, first.Pix[:4]) {
+					t.Fatalf("%s: Crop 1x1, frame 0: %v, want %v", msg, img.Pix, first.Pix[:4])
+				}
+			}
+			if _, _, err := a.Next(); err != io.EOF {
+				t.Fatalf("%s: Crop 1x1, after %d frames: %v", msg, c.frames, err)
+			}
+		}
+	}
+}
+
 // TestAnimationCancel checks NextContext: a context done before the frame
 // fails the call with an error that matches it and USER_ABORT, and leaves
 // a unchanged (the next call decodes that frame); one done later, at any

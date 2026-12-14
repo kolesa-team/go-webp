@@ -550,3 +550,60 @@ func TestInteropAnimationTransforms(t *testing.T) {
 	t.Logf("%d files, %d canvases, %d frames compared with dwebp (%d with codec options, %d of them on canvases the options changed; %d scaled, %d of them not exact: premultiplied colors within %d, alpha within %d); %d crops refused by both; canvases each set of codec options changed: %v",
 		len(names), sum.frames, sum.compared, sum.codec, sum.codecChanged, sum.scaled, sum.differ, sum.maxColor, sum.maxAlpha, sum.refused, sum.changed[1:])
 }
+
+// TestInteropAnimationStillAlphaFlag checks why the godoc gives
+// WebPAnimDecoder's images and verdicts for animated files only: a still
+// VP8X picture with an ALPH chunk and the alpha flag of its VP8X chunk
+// cleared is Decode's image with its alpha for AnimationDecoder, as for
+// dwebp, while libwebp's WebPAnimDecoder (anim_raw) drops the ALPH chunk
+// and gives the same colors fully opaque.
+func TestInteropAnimationStillAlphaFlag(t *testing.T) {
+	bin, dwebp := animRawBinary(t), dwebpPath(t)
+	data := bytes.Clone(alphaFiles(t, 67, 45)["67x45 comp1 filter2"])
+	if string(data[12:16]) != "VP8X" || data[20]&0x10 == 0 {
+		t.Fatal("not a VP8X file with the alpha flag set")
+	}
+	data[20] &^= 0x10
+	path := filepath.Join(t.TempDir(), "still_alpha_flag_off.webp")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	want := decode(t, data, nil)
+	translucent := 0
+	for i := 3; i < len(want.Pix); i += 4 {
+		if want.Pix[i] != 255 {
+			translucent++
+		}
+	}
+	if translucent == 0 {
+		t.Fatal("Decode gives an opaque image")
+	}
+	pam := filepath.Join(t.TempDir(), "still.pam")
+	if msg, err := exec.Command(dwebp, path, "-pam", "-o", pam).CombinedOutput(); err != nil {
+		t.Fatalf("dwebp: %v\n%s", err, msg)
+	}
+	if !bytes.Equal(readFramePAM(t, pam, 67, 45), want.Pix) {
+		t.Fatal("Decode's image is not dwebp's")
+	}
+	for _, ctor := range animCtors {
+		a, err := ctor.make(data, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", ctor.name, err)
+		}
+		img, _, err := a.Next()
+		if err != nil || !bytes.Equal(img.Pix, want.Pix) {
+			t.Fatalf("%s: %v, or not Decode's image", ctor.name, err)
+		}
+	}
+
+	c := runAnimRaw(t, bin, path)
+	opaque := bytes.Clone(want.Pix)
+	for i := 3; i < len(opaque); i += 4 {
+		opaque[i] = 255
+	}
+	if c.err != nil || c.w != 67 || c.h != 45 || len(c.frames) != 1 || !bytes.Equal(c.frames[0], opaque) {
+		t.Fatalf("anim_raw: %dx%d, %d canvases, %v; want Decode's colors, opaque", c.w, c.h, len(c.frames), c.err)
+	}
+	t.Logf("%d of %d pixels translucent for Decode and AnimationDecoder, opaque for WebPAnimDecoder", translucent, 67*45)
+}

@@ -96,13 +96,13 @@ type FrameInfo struct {
 // How its images compare with libwebp 1.6.0 depends on the options:
 //
 //   - Exact, against libwebp itself: with the default options, also with
-//     UseThreads (which changes no pixel), the images of a file within the
-//     Limits are those of WebPAnimDecoder in MODE_RGBA, byte for byte,
-//     including the RGB of fully transparent pixels. With the default
-//     options but NoLimit in every field of Limits, it refuses the same
-//     files as WebPAnimDecoderNew and fails at the same frame as
-//     WebPAnimDecoderGetNext (on 32-bit targets and wasm, see also
-//     Animation).
+//     UseThreads (which changes no pixel), the images of an animated file
+//     within the Limits are those of WebPAnimDecoder in MODE_RGBA, byte
+//     for byte, including the RGB of fully transparent pixels. With the
+//     default options but NoLimit in every field of Limits, it refuses the
+//     same animated files as WebPAnimDecoderNew and fails at the same frame
+//     as WebPAnimDecoderGetNext (on 32-bit targets and wasm, see also
+//     Animation). Still pictures follow Decode instead (see below).
 //   - Composed of parts that are each exact: BypassFiltering,
 //     NoFancyUpsampling, DitheringStrength and AlphaDitheringStrength apply
 //     to the decode of each frame, which is then WebPDecode of the frame's
@@ -121,7 +121,10 @@ type FrameInfo struct {
 //     coordinates, Scale does not work on Y'CbCr, and the loop filter is
 //     not skipped when scaling down. An animation of one lossy frame,
 //     cropped or scaled, can thus differ from the same picture decoded as
-//     a still.
+//     a still. A frame that does not reach the Crop is not decoded (its
+//     headers are still read), so with Crop the damaged data of such a
+//     frame goes unnoticed where WebPAnimDecoder, and Next without Crop,
+//     fail at that frame.
 //
 // Timestamps (FrameInfo.Start, AnimationInfo.Duration) count in int64 and
 // do not overflow where libwebp's do, past 2^31-1 ms.

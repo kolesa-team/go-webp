@@ -473,7 +473,7 @@ more image with `Scale` or `Flip`. How the images compare with libwebp
 
 | Options | Images | Checked against |
 |---|---|---|
-| default, `UseThreads` | those of `WebPAnimDecoder` (`MODE_RGBA`) byte for byte, including the RGB of transparent pixels; with `NoLimit` in every field of `Limits`, the same files refused and the same failing frame | `WebPAnimDecoder` (`anim_raw`) |
+| default, `UseThreads` | for animated files, those of `WebPAnimDecoder` (`MODE_RGBA`) byte for byte, including the RGB of transparent pixels; with `NoLimit` in every field of `Limits`, the same animated files refused and the same failing frame | `WebPAnimDecoder` (`anim_raw`) |
 | `BypassFiltering`, `NoFancyUpsampling`, `DitheringStrength`, `AlphaDitheringStrength` | each frame as `WebPDecode` gives it with the option (dithering restarts at every frame), composited as libwebp does | `dwebp` on each frame of `webpmux -get frame`, composited by a model of libwebp |
 | `Crop`, `Scale`, `Flip` | applied to the canvas, never to a frame: the exact rectangle (not rounded to even), `Scale` on premultiplied RGBA with the portable C rescaler | `dwebp -crop`, `-scale`, `-flip` on a lossless copy of each canvas, as for the poster |
 
@@ -490,11 +490,15 @@ Where it differs from libwebp, on purpose:
   animation of one lossy frame can differ from the same still picture,
   whose crop is rounded to even and which is scaled in Y'CbCr, without
   its loop filter below 3/4 of its width and height.
+- With `Crop`, a frame that does not reach the crop is not decoded (only
+  its headers are read): damaged data in it goes unnoticed, where
+  `WebPAnimDecoder` and `Next` without `Crop` fail at that frame.
 - The limits (`MaxFrames`, `MaxTotalPixels` and `MaxPixels`; libwebp has
   none) refuse files libwebp decodes: see
   [Running on a server](#running-on-a-server). `Animation` also refuses
   (`VP8_STATUS_INVALID_PARAM`) a `Crop` or `Scale` with one size set or a
-  negative size, which `Decode` ignores, and a `Crop` outside the canvas.
+  negative size, which `Decode` ignores, and a `Crop` outside the canvas
+  of an animation (a still picture gets `Decode`'s check of `Crop`).
 
 ## Threads
 
