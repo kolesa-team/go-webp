@@ -582,6 +582,13 @@ func classCases(t *testing.T) []classCase {
 		{name: "NewAnimationDecoder, Crop outside the canvas", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
 			text: "VP8_STATUS_INVALID_PARAM: crop rectangle outside of the canvas",
 			err: func(*testing.T) error {
+				_, err := decoder.NewAnimationDecoder(bytes.NewReader(anim), &decoder.Options{Crop: image.Rect(1<<20, 0, 1, 1)})
+				return err
+			}},
+		// A still picture gets Decode's check of Crop, and its error.
+		{name: "NewAnimationDecoder, Crop outside a still picture", row: rowInvalid, code: utils.Vp8StatusInvalidParam, ok: true,
+			text: "cannot decode picture: VP8_STATUS_INVALID_PARAM",
+			err: func(*testing.T) error {
 				_, err := decoder.NewAnimationDecoder(bytes.NewReader(small), &decoder.Options{Crop: image.Rect(90, 0, 20, 20)})
 				return err
 			}},

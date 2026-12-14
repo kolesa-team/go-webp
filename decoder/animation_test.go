@@ -507,14 +507,20 @@ func TestAnimationStill(t *testing.T) {
 // TestAnimationInvalidOptions checks the VP8_STATUS_INVALID_PARAM errors
 // of Animation, for animations and still pictures, through every
 // constructor: a Scale or a Crop with one size set, a negative size, a
-// Crop not inside the canvas, a field of Limits negative other than
-// NoLimit (the error of GetConfig, first). Decode ignores the incomplete
-// ones. The corner of a Crop without sizes, and Scale.Min, are ignored.
+// field of Limits negative other than NoLimit (the error of GetConfig,
+// first), which Decode ignores but for Limits; a Crop not inside the
+// canvas of an animation. A still picture gets Decode's verdict on its
+// Crop instead, error for error: Decode rounds the corner of a lossy
+// picture down to even before it checks the Crop, so some crops past the
+// edge of m4_q75.webp (675 pixels wide) and of 100x150_lossy.webp are
+// accepted. The corner of a Crop without sizes, and Scale.Min, are
+// ignored.
 func TestAnimationInvalidOptions(t *testing.T) {
 	inputs := map[string][]byte{
-		"animation": readPath(t, filepath.Join(animDir, "mux_keyframe_full.webp")),
-		"lossy":     readFile(t, "m4_q75.webp"),
-		"lossless":  readFile(t, "100x150_lossless.webp"),
+		"animation":      readPath(t, filepath.Join(animDir, "mux_keyframe_full.webp")),
+		"lossy":          readFile(t, "m4_q75.webp"),
+		"lossy, 100x150": readFile(t, "100x150_lossy.webp"),
+		"lossless":       readFile(t, "100x150_lossless.webp"),
 	}
 	for name, data := range inputs {
 		f := newDec(t, data, nil).GetFeatures()
@@ -531,15 +537,9 @@ func TestAnimationInvalidOptions(t *testing.T) {
 			{Options{Crop: cropOpt(2, 2, 0, 4)}, "incomplete Crop size 0x4 (set both sizes or neither)"},
 			{Options{Crop: cropOpt(0, 0, -1, -1)}, "negative Crop size -1x-1"},
 			{Options{Crop: cropOpt(0, 0, -4, 5)}, "negative Crop size -4x5"},
-			{Options{Crop: cropOpt(-1, 0, 5, 5)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(0, -2, 5, 5)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(w-4, 0, 5, 5)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(0, h, 1, 1)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(w, 0, 1, 1)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(0, 0, w+1, 1)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(1, 1, w, h)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(math.MaxInt-1, 0, math.MaxInt, 1)}, "crop rectangle outside of the canvas"},
-			{Options{Crop: cropOpt(1, math.MaxInt, 1, math.MaxInt)}, "crop rectangle outside of the canvas"},
+			// Before the Crop of a still picture, which Decode checks
+			// after the headers.
+			{Options{Crop: cropOpt(w, h, -4, 5)}, "negative Crop size -4x5"},
 			// Limits come first, with the text of GetConfig.
 			{Options{Limits: Limits{MaxPixels: -2}, Scale: image.Rect(0, 0, 10, 0)},
 				"invalid Limits.MaxPixels -2 (want 0 for the default, NoLimit, or a positive bound)"},
@@ -569,6 +569,71 @@ func TestAnimationInvalidOptions(t *testing.T) {
 				}
 			}
 		}
+
+		// Crops past an edge of the canvas: refused for an animation; for
+		// a still picture, Decode's verdict.
+		var refused, accepted int
+		for _, o := range []Options{
+			{Crop: cropOpt(-1, 0, 5, 5)},
+			{Crop: cropOpt(0, -2, 5, 5)},
+			{Crop: cropOpt(w-4, 0, 5, 5)},
+			{Crop: cropOpt(w-1, 0, 2, 10)},
+			{Crop: cropOpt(0, h-1, 3, 2)},
+			{Crop: cropOpt(0, h, 1, 1)},
+			{Crop: cropOpt(w, 0, 1, 1)},
+			{Crop: cropOpt(w+1, 0, 1, 1)},
+			{Crop: cropOpt(0, 0, w+1, 1)},
+			{Crop: cropOpt(1, 1, w, h)},
+			{Crop: cropOpt(math.MaxInt-1, 0, math.MaxInt, 1)},
+			{Crop: cropOpt(1, math.MaxInt, 1, math.MaxInt)},
+			// A limit and a Crop past the edge: Decode reports the limit
+			// first.
+			{Crop: cropOpt(w, 0, 1, 1), Limits: Limits{MaxPixels: 1}},
+		} {
+			var want image.Image
+			var wantErr error
+			if f.HasAnimation {
+				wantErr = status.InvalidParam("crop rectangle outside of the canvas")
+				if o.Limits != (Limits{}) {
+					continue
+				}
+			} else {
+				want, wantErr = newDec(t, data, &o).Decode()
+			}
+			if wantErr != nil {
+				refused++
+			} else {
+				accepted++
+			}
+			for _, ctor := range animCtors {
+				msg := fmt.Sprintf("%s %+v %s", name, o, ctor.name)
+				a, err := ctor.make(data, &o)
+				if wantErr != nil {
+					if a != nil || err == nil || err.Error() != wantErr.Error() || status.CodeOf(err) != status.CodeOf(wantErr) {
+						t.Fatalf("%s: %v, want %v", msg, err, wantErr)
+					}
+					if o.Limits == (Limits{}) && status.CodeOf(err) != utils.Vp8StatusInvalidParam {
+						t.Fatalf("%s: %v, want VP8_STATUS_INVALID_PARAM", msg, err)
+					}
+					if errors.Is(err, ErrLimitExceeded) != (o.Limits != (Limits{})) {
+						t.Fatalf("%s: %v, a limit error: %v", msg, err, errors.Is(err, ErrLimitExceeded))
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s: %v; Decode accepts the crop", msg, err)
+				}
+				img, _, err := a.Next()
+				if p := want.(*image.NRGBA); err != nil || img.Rect != p.Rect || !bytes.Equal(img.Pix, p.Pix) {
+					t.Fatalf("%s: %v, or not Decode's image", msg, err)
+				}
+			}
+		}
+		lossy := !f.HasAnimation && f.Format == utils.FormatLossy
+		if refused == 0 || lossy != (accepted > 0) {
+			t.Fatalf("%s: %d crops refused, %d accepted", name, refused, accepted)
+		}
+
 		// Accepted: the whole canvas as Crop, a corner without sizes, and
 		// Scale.Min.
 		for _, o := range []Options{
@@ -588,6 +653,28 @@ func TestAnimationInvalidOptions(t *testing.T) {
 					t.Fatalf("%s %+v %s: %v, or not Decode's image", name, o, ctor.name, err)
 				}
 			}
+		}
+	}
+
+	// The crop of the review: Decode rounds the corner 99 of the lossy
+	// picture 100 pixels wide down to 98, where 2 pixels fit.
+	lossy := readFile(t, "100x150_lossy.webp")
+	o := Options{Crop: cropOpt(99, 0, 2, 10)}
+	want := decode(t, lossy, &o)
+	if want.Rect != image.Rect(0, 0, 2, 10) {
+		t.Fatalf("Decode gives %v", want.Rect)
+	}
+	for _, ctor := range animCtors {
+		a, err := ctor.make(lossy, &o)
+		if err != nil {
+			t.Fatalf("%s: %v", ctor.name, err)
+		}
+		if info := a.Info(); info.Width != 2 || info.Height != 10 {
+			t.Fatalf("%s: Info %+v", ctor.name, info)
+		}
+		img, _, err := a.Next()
+		if err != nil || img.Rect != want.Rect || !bytes.Equal(img.Pix, want.Pix) {
+			t.Fatalf("%s: %v, or not Decode's image", ctor.name, err)
 		}
 	}
 }

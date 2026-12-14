@@ -64,14 +64,19 @@ const animFuzzFrames = 3
 //   - NewAnimationDecoder over a stream of small reads gives the same
 //     errors, Info, Metadata and frames;
 //   - when Animation accepts the file, Decode with the same options gives
-//     the first frame, or fails with the code of its error (K3).
+//     the first frame, or fails with the code of its error (K3); when it
+//     refuses a still picture, Decode refuses it with the same error (the
+//     options here never have an incomplete Crop or Scale, which only
+//     Animation refuses).
 //
 // The seeds are the files of the package's tests (the animated fixtures
 // also with options), the rows of the demuxer's verdict table
 // (internal/container/testdata/demux), the 84-byte and 844-byte bombs
 // (refused by MaxPixels under these limits), the canvas of the largest
 // size the limits accept, with 2 frames and with 5 frames that cover it
-// (refused by MaxTotalPixels), and the variants of the poster tests.
+// (refused by MaxTotalPixels), the variants of the poster tests, and a
+// lossy still picture 13 pixels wide with a Crop of 1x1 at (13, 0), past
+// its edge until Decode rounds the corner down to 12.
 func FuzzAnimDecode(f *testing.F) {
 	variants := 0
 	for _, g := range []struct {
@@ -118,6 +123,14 @@ func FuzzAnimDecode(f *testing.F) {
 	for _, v := range posterVariants(f) {
 		f.Add(v.data, uint8(0), uint16(0), uint16(0))
 	}
+	gray := image.NewNRGBA(image.Rect(0, 0, 13, 9))
+	for i := range gray.Pix {
+		gray.Pix[i] = byte(i * 7)
+		if i%4 == 3 {
+			gray.Pix[i] = 255
+		}
+	}
+	f.Add(riffFile(posterFrameChunks(f, gray, false)), uint8(0), uint16(0x000d), uint16(0))
 	f.Fuzz(func(t *testing.T, data []byte, flags uint8, crop, scale uint16) {
 		o := &Options{
 			BypassFiltering:        flags&1 != 0,
@@ -148,6 +161,11 @@ func FuzzAnimDecode(f *testing.F) {
 			t.Fatalf("over NewDecoderBytes: %s\nover a stream: %s", got, want)
 		}
 		if err != nil {
+			if d != nil && !d.GetFeatures().HasAnimation {
+				if _, derr := newDec(t, data, o).Decode(); derr == nil || derr.Error() != err.Error() {
+					t.Fatalf("Animation refuses the still picture with %v, Decode: %v", err, derr)
+				}
+			}
 			return
 		}
 		img, derr := newDec(t, data, o).Decode()

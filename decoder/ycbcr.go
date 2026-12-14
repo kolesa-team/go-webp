@@ -25,7 +25,6 @@ import (
 	"image"
 
 	"github.com/kolesa-team/go-webp/v2/internal/container"
-	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
 )
@@ -96,12 +95,9 @@ func (d *Decoder) decodeYUV(withAlpha bool) (*ycbcrSink, error) {
 		return nil, status.InvalidParam("scaling is not supported for Y'CbCr output")
 	}
 	w, h := parsed.Width, parsed.Height
-	crop := image.Rect(0, 0, w, h)
-	if c.UseCropping {
-		crop = pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
-		if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
-			return nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
+	crop, err := d.lossyCrop(w, h)
+	if err != nil {
+		return nil, err
 	}
 	s := &ycbcrSink{
 		w: crop.Dx(), h: crop.Dy(),

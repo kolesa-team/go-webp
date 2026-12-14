@@ -192,13 +192,15 @@ func NewAnimationDecoder(r io.Reader, options *Options) (*AnimationDecoder, erro
 // picture is accepted as one frame and gets exactly Decode's checks.
 // Animation decodes no pixels and allocates no canvas. It fails with
 // VP8_STATUS_INVALID_PARAM if exactly one Scale size or exactly one Crop size
-// is set, a size is negative, Crop is not inside the canvas, or a field of
-// Limits is negative other than NoLimit, for still pictures too. It fails
-// with VP8_STATUS_OUT_OF_MEMORY, as Decode does, if the canvas or the output
-// exceeds the allocation cap; on 32-bit targets and wasm also if the canvas,
-// the output of Scale or Flip and the working memory of the frames exceed it
-// together, which in their address space of 4 GiB could otherwise end Next
-// in a fatal out of memory.
+// is set, a size is negative, or a field of Limits is negative other than
+// NoLimit, for still pictures too, and if Crop is not inside the canvas of
+// an animation; the Crop of a still picture gets Decode's check (after its
+// headers and MaxPixels, the corner of a lossy picture rounded down to
+// even). It fails with VP8_STATUS_OUT_OF_MEMORY, as Decode does, if the
+// canvas or the output exceeds the allocation cap; on 32-bit targets and
+// wasm also if the canvas, the output of Scale or Flip and the working
+// memory of the frames exceed it together, which in their address space of
+// 4 GiB could otherwise end Next in a fatal out of memory.
 //
 // The first ICCP, EXIF and XMP chunks are copied now, so the
 // AnimationDecoder's Metadata never reads the input. Like the decode calls,
@@ -221,8 +223,15 @@ func (d *Decoder) Animation(options *Options) (*AnimationDecoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkAnimOptions(&o, d.features.Width, d.features.Height); err != nil {
+	if err := checkAnimOptions(&o); err != nil {
 		return nil, err
+	}
+	if d.features.HasAnimation {
+		// A still picture gets Decode's check of Crop instead, in
+		// initStill.
+		if err := checkCanvasCrop(&o, d.features.Width, d.features.Height); err != nil {
+			return nil, err
+		}
 	}
 	// The Decoder of the options, over the same input: its decode is the
 	// frame of a still picture, its limits those of Animation.
@@ -249,10 +258,9 @@ func (d *Decoder) Animation(options *Options) (*AnimationDecoder, error) {
 }
 
 // checkAnimOptions returns the VP8_STATUS_INVALID_PARAM error of Animation
-// for the Crop and Scale of o, on a canvas of w x h pixels: a Scale or a
-// Crop with exactly one size set or a negative size, or a Crop not inside
-// the canvas. The corner of a Crop without sizes is ignored, as by Decode.
-func checkAnimOptions(o *Options, w, h int) error {
+// for the Crop and Scale of o, which Decode ignores: a Scale or a Crop
+// with exactly one size set or a negative size.
+func checkAnimOptions(o *Options) error {
 	sw, sh := o.Scale.Max.X, o.Scale.Max.Y
 	cw, ch := o.Crop.Max.X, o.Crop.Max.Y
 	switch {
@@ -264,7 +272,17 @@ func checkAnimOptions(o *Options, w, h int) error {
 		return status.InvalidParam("negative Crop size " + strconv.Itoa(cw) + "x" + strconv.Itoa(ch))
 	case (cw == 0) != (ch == 0):
 		return status.InvalidParam("incomplete Crop size " + strconv.Itoa(cw) + "x" + strconv.Itoa(ch) + " (set both sizes or neither)")
-	case cw == 0:
+	}
+	return nil
+}
+
+// checkCanvasCrop returns the VP8_STATUS_INVALID_PARAM error of Animation
+// for a Crop of o (checked by checkAnimOptions) that is not inside the
+// w x h canvas of an animation. The corner of a Crop without sizes is
+// ignored, as by Decode.
+func checkCanvasCrop(o *Options, w, h int) error {
+	cw, ch := o.Crop.Max.X, o.Crop.Max.Y
+	if cw == 0 {
 		return nil
 	}
 	if x, y := o.Crop.Min.X, o.Crop.Min.Y; x < 0 || y < 0 || x >= w || y >= h || cw > w-x || ch > h-y {
@@ -288,7 +306,9 @@ func (d *Decoder) outputParams(w, h int) pipeline.Params {
 }
 
 // initStill makes a the decoder of the still picture of sd: Decode's
-// checks before any pixel (container.Parse, MaxPixels, Crop and Scale).
+// checks before any pixel (container.Parse, MaxPixels, Crop and Scale),
+// in its order and with its errors, so that Animation and Decode give a
+// still picture the same verdict.
 func (a *AnimationDecoder) initStill(sd *Decoder) error {
 	parsed, err := container.Parse(sd.data)
 	if err != nil {
@@ -298,6 +318,13 @@ func (a *AnimationDecoder) initStill(sd *Decoder) error {
 		return err
 	}
 	p := sd.outputParams(parsed.Width, parsed.Height)
+	if parsed.VP8L == nil && sd.config.UseCropping {
+		// Decode rounds the corner of the Crop of a lossy picture down
+		// to even (decodeLossy).
+		if p.Crop, err = sd.lossyCrop(parsed.Width, parsed.Height); err != nil {
+			return err
+		}
+	}
 	_, w, h, err := p.Output()
 	if err != nil {
 		return err

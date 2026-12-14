@@ -466,16 +466,30 @@ func (d *Decoder) decodeLossless(parsed *container.Image, cl call) (*image.NRGBA
 	return result(), nil
 }
 
+// lossyCrop returns the area of a lossy w x h still picture that the
+// options of d decode: the whole picture without Crop, or the Crop with
+// its corner rounded down to even coordinates, as libwebp rounds it,
+// which fails with VP8_STATUS_INVALID_PARAM if it is not inside the
+// picture.
+func (d *Decoder) lossyCrop(w, h int) (image.Rectangle, error) {
+	c := d.config
+	if !c.UseCropping {
+		return image.Rect(0, 0, w, h), nil
+	}
+	crop := pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
+	if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
+		return image.Rectangle{}, status.InvalidParam("crop rectangle outside of the frame")
+	}
+	return crop, nil
+}
+
 func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, error) {
 	c := d.config
 	w, h := parsed.Width, parsed.Height
 
-	crop := image.Rect(0, 0, w, h)
-	if c.UseCropping {
-		crop = pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
-		if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
-			return nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
+	crop, err := d.lossyCrop(w, h)
+	if err != nil {
+		return nil, err
 	}
 	cw, ch := crop.Dx(), crop.Dy()
 
