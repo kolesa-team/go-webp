@@ -39,14 +39,15 @@ import (
 // lossy without alpha (framed in place), lossy with alpha (VP8X, ALPH and
 // VP8 through a sliceWriter), lossless (framed in place, from a snapshot,
 // in place for an *image.NRGBA, or row by row for a one-shot encode), for
-// *image.NRGBA, *image.YCbCr and *image.NYCbCrA (from its planes, with
-// and without alpha), *image.Gray16 and *image.CMYK sources, with every
-// alpha compression and filtering, with and without Exact and
-// ThreadLevel. With ThreadLevel, the pictures of at least 64K pixels code
-// their alpha plane alongside the VP8 frame, and those of at least 256K
-// pixels split the lossless encodes among helpers. The lossless encodes of
-// the small pictures are also compared with the one-shot encode of
-// webp.Encode.
+// *image.NRGBA (also sub-images), *image.YCbCr and *image.NYCbCrA (from
+// its planes, with and without alpha), *image.Gray16 and *image.CMYK
+// sources, with every alpha compression and filtering, with and without
+// Exact and ThreadLevel. With ThreadLevel, the pictures of at least 64K
+// pixels code their alpha plane alongside the VP8 frame, and those of at
+// least 256K pixels split the lossless encodes among helpers. The lossless
+// encodes of the small pictures, and of a large *image.RGBA (not with
+// -short), are also compared with the one-shot encode of webp.Encode. A
+// few more cases pin the other options the Encoder hands to the encoders.
 //
 // Every encode is also done with a Metadata that has no chunk, which must
 // write the same bytes: &utils.Metadata{} and, for the small pictures, one
@@ -57,8 +58,11 @@ func TestFileIdentity(t *testing.T) {
 	cases := fileIdentityCases(t)
 	got := make([]string, len(cases))
 	for i, c := range cases {
+		if c.long && testing.Short() {
+			continue // got[i] stays empty
+		}
 		noChunk := []*utils.Metadata{{}}
-		if c.oneShot { // the small pictures
+		if c.oneShot && c.src.Bounds().Dx() < 64 { // the small pictures
 			noChunk = append(noChunk, &utils.Metadata{ICCProfile: []byte{}, EXIF: []byte{}, XMP: make([]byte, 0, 8)})
 		}
 		h := sha256.New()
@@ -102,7 +106,7 @@ func TestFileIdentity(t *testing.T) {
 		t.Fatalf("%d cases, %d reference hashes", len(got), len(fileIdentity))
 	}
 	for i, h := range got {
-		if h != fileIdentity[i] {
+		if h != "" && h != fileIdentity[i] {
 			t.Errorf("%d %s: the encodes hash to %s, want %s", i, cases[i].name, h, fileIdentity[i])
 		}
 	}
@@ -130,6 +134,16 @@ var fileIdentity = []string{
 	"032836e99a8c24dd", // 15 *image.NYCbCrA with alpha 272x256 lossy
 	"b972e5aa2676fc1a", // 16 *image.NRGBA with alpha 520x512 lossy and lossless
 	"a9cc44dccf6d2147", // 17 *image.NYCbCrA with alpha 520x512 lossy and lossless
+	"6e9ec4a0a08f001a", // 18 opaque *image.NRGBA sub-image 41x27 lossy
+	"023ca8f70461b46c", // 19 opaque *image.NRGBA sub-image 41x27 lossless
+	"38cb573d4c1222b2", // 20 *image.NRGBA sub-image with alpha 41x27 lossy
+	"63fc21a3b8be9a67", // 21 *image.NRGBA sub-image with alpha 41x27 lossless
+	"813e5bcbd5c1beba", // 22 *image.YCbCr 4:2:0 41x27 lossy
+	"d08c34cd3e3026cc", // 23 *image.YCbCr 4:2:0 41x27 lossless
+	"4a4dce6c5742864d", // 24 *image.NRGBA sub-image with alpha 80x35, other options
+	"df85c90ad06dba2e", // 25 *image.NRGBA palette sub-image 80x35, LowMemory
+	"181e7aee1f5ea403", // 26 *image.NRGBA palette sub-image 80x35, ImageHint
+	"fc2e3b60607a97b2", // 27 *image.RGBA 520x512 lossless
 }
 
 // fileIdentityCase is a source picture and the options it is encoded with,
@@ -139,6 +153,7 @@ type fileIdentityCase struct {
 	src     image.Image
 	opts    []*Options
 	oneShot bool // also compare with the one-shot encode (lossless)
+	long    bool // skipped with -short
 }
 
 // fileIdentityCases returns the cases of TestFileIdentity.
@@ -254,6 +269,138 @@ func fileIdentityCases(t testing.TB) []fileIdentityCase {
 		add("*image.Gray16"+suffix, gray16, area)
 		add("*image.CMYK"+suffix, cmyk, area)
 	}
+
+	// The cases below were added in v2.3.0, before the payloads moved to
+	// encodePayload; their hashes also come from d5ea480. Sub-images of a
+	// larger picture (Stride above 4*Dx(), at an odd origin), opaque and
+	// with alpha, as an animation's frames are, and a 4:2:0 *image.YCbCr,
+	// the ratio of jpeg.Decode's pictures (the one above is 4:2:2).
+	r := image.Rect(-3, 2, 90, 47)
+	rnd := rand.New(rand.NewSource(99))
+	opaque := image.NewNRGBA(r)
+	rnd.Read(opaque.Pix)
+	nrgba := image.NewNRGBA(r)
+	copy(nrgba.Pix, opaque.Pix)
+	alphaAt := identityAlpha(r, rnd)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			opaque.Pix[opaque.PixOffset(x, y)+3] = 0xff
+			nrgba.Pix[nrgba.PixOffset(x, y)+3] = alphaAt(x, y)
+		}
+	}
+	sr := image.Rect(5, 9, 46, 36) // 41x27
+	add("opaque *image.NRGBA sub-image 41x27", opaque.SubImage(sr), sr.Dx()*sr.Dy())
+	add("*image.NRGBA sub-image with alpha 41x27", nrgba.SubImage(sr), sr.Dx()*sr.Dy())
+	ycc := image.NewYCbCr(image.Rect(-5, 3, 36, 30), image.YCbCrSubsampleRatio420)
+	rnd.Read(ycc.Y)
+	rnd.Read(ycc.Cb)
+	rnd.Read(ycc.Cr)
+	add("*image.YCbCr 4:2:0 41x27", ycc, 41*27)
+
+	// The other options that the Encoder hands to the encoders, on an 80x35
+	// sub-image (near-lossless needs 64 pixels in a dimension): those that
+	// change the conversion of an *image.NRGBA to Y'CbCr, sharp YUV
+	// (UseSharpYuv or Preprocessing 4) and dithering (Preprocessing 2),
+	// with and without Exact, and the other fields of the lossy and the
+	// lossless configurations. Partitions apply for Method >= 3 with
+	// LowMemory only. ImageHint (graph) and LowMemory change the lossless
+	// encodes of some palette pictures only: the seeds and the block sizes
+	// of the two below were picked so that they do. (Preprocessing 1, the
+	// smoothing of the segment map, changes no byte of these pictures, and
+	// the lossy encoder ignores ImageHint.)
+	lossless := func() *Options {
+		o, err := NewLosslessEncoderOptions(PresetDefault, 2)
+		if err != nil {
+			t.Fatalf("NewLosslessEncoderOptions: %v", err)
+		}
+		return o
+	}
+	var otherOpts []*Options
+	for _, set := range []func(o *Options){
+		func(o *Options) { o.UseSharpYuv = true },
+		func(o *Options) { o.UseSharpYuv, o.Exact = true, 1 },
+		func(o *Options) { o.Preprocessing = 4 },
+		func(o *Options) { o.Preprocessing = 2 },
+		func(o *Options) { o.Preprocessing, o.Exact = 2, 1 },
+		func(o *Options) {
+			o.Method, o.Segments, o.SnsStrength = 6, 2, 20
+			o.FilterStrength, o.FilterSharpness, o.FilterType = 40, 3, 0
+			o.Partitions, o.PartitionLimit, o.LowMemory = 2, 90, true
+		},
+		func(o *Options) { o.TargetSize, o.Pass = 1500, 3 },
+		func(o *Options) { o.TargetPsnr, o.Pass = 38, 2 },
+		func(o *Options) {
+			o.Autofilter, o.Preprocessing, o.EmulateJpegSize = true, 1, true
+			o.ImageHint = HintPhoto
+		},
+	} {
+		o := lossy()
+		set(o)
+		otherOpts = append(otherOpts, o)
+	}
+	nearLossless := lossless()
+	nearLossless.NearLossless = 60
+	otherOpts = append(otherOpts, nearLossless)
+	sr = image.Rect(2, 5, 82, 40) // 80x35
+	cases = append(cases, fileIdentityCase{name: "*image.NRGBA sub-image with alpha 80x35, other options", src: nrgba.SubImage(sr), opts: otherOpts})
+
+	palette := func(seed int64, block int) image.Image {
+		rnd := rand.New(rand.NewSource(seed))
+		var colors [16][4]uint8
+		for i := range colors {
+			rnd.Read(colors[i][:])
+		}
+		colors[0][3], colors[1][3] = 0, 0xff
+		pal := image.NewNRGBA(r)
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				c := colors[(x/block+y/block*3+30)%len(colors)]
+				copy(pal.Pix[pal.PixOffset(x, y):], c[:])
+			}
+		}
+		return pal.SubImage(sr)
+	}
+	losslessOf := func(set ...func(o *Options)) []*Options {
+		var opts []*Options
+		for _, f := range set {
+			o := lossless()
+			f(o)
+			opts = append(opts, o)
+		}
+		return opts
+	}
+	cases = append(cases,
+		fileIdentityCase{name: "*image.NRGBA palette sub-image 80x35, LowMemory", src: palette(0, 3), opts: losslessOf(
+			func(o *Options) { o.Quality, o.Method = 100, 6 },
+			func(o *Options) { o.Quality, o.Method, o.LowMemory = 100, 6, true },
+		)},
+		fileIdentityCase{name: "*image.NRGBA palette sub-image 80x35, ImageHint", src: palette(20, 8), opts: losslessOf(
+			func(o *Options) { o.Quality, o.Method = 50, 4 },
+			func(o *Options) { o.Quality, o.Method, o.ImageHint = 50, 4, HintGraph },
+		)})
+
+	// The one-shot lossless encode of a picture of 266240 pixels, whose
+	// match search and histogram remap ThreadLevel splits among helpers:
+	// an opaque *image.RGBA (as png.Decode returns for RGB files), smooth
+	// with some noise, which costs less than noise.
+	r = image.Rect(0, 0, 520, 512)
+	rgba := image.NewRGBA(r)
+	for y := range r.Dy() {
+		for x := range r.Dx() {
+			p := rgba.Pix[rgba.PixOffset(x, y):][:4:4]
+			p[0] = uint8((x + y + rnd.Intn(8)) / 2)
+			p[1] = uint8((2*x + rnd.Intn(8)) / 3)
+			p[2] = uint8((3*y + rnd.Intn(8)) / 4)
+			p[3] = 0xff
+		}
+	}
+	var oneShotOpts []*Options
+	for _, thread := range []bool{false, true} {
+		o := lossless()
+		o.ThreadLevel = thread
+		oneShotOpts = append(oneShotOpts, o)
+	}
+	cases = append(cases, fileIdentityCase{name: "*image.RGBA 520x512 lossless", src: rgba, opts: oneShotOpts, oneShot: true, long: true})
 	return cases
 }
 
