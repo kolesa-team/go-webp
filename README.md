@@ -774,15 +774,24 @@ call. For a service that decodes or encodes untrusted pictures:
   to the `io.EOF` or failing error of `Next`): count it as one call in the
   semaphore for that whole time, weighted by its memory. That is the input
   (once with `NewDecoderBytes`, twice with `NewDecoder` of a
-  `bytes.Reader`, which it copies), 4 bytes per pixel of the canvas (of
-  the `Crop`), 4 per pixel of the output with `Scale` or `Flip`, the
-  working memory of the largest lossless frame or alpha plane (at most
-  about 21 MB at 4096x4096, 212 MB at 16384x16384), 1 byte per pixel of
-  the largest quantized alpha plane with `AlphaDitheringStrength`, a few
-  MB of rows, and about 48 bytes per frame: for a 4096x4096 canvas
-  without `Scale` and `Flip`, about 90 MB besides the input. Only the
-  frame table grows with the number of frames, but the limits bound one
-  request: concurrent ones multiply the total. To decode without a copy
+  `bytes.Reader`, which it copies) and the copies of its first ICCP, EXIF
+  and XMP chunks (up to the input's size again), 4 bytes per pixel of the
+  canvas (of the `Crop`), 4 per pixel of the output with `Scale` or
+  `Flip`, the working memory of the largest lossless frame or alpha
+  plane, 1 byte per pixel of the largest quantized alpha plane with
+  `AlphaDitheringStrength`, a few MB of rows, and about 48 bytes per
+  frame. The lossless working memory is buffers that grow with the area
+  (about 21 MB at 4096x4096, 212 MB at 16384x16384) and Huffman tables
+  that grow with the compressed data, as for a lossless still picture:
+  libwebp's encoder and this library's write at most 2600 groups of codes
+  (some tens of MB), but a crafted frame can have 65536, and one of 1 MB
+  needs about 2 GB of heap (libwebp's `dwebp`, 0.9 GB). So for a
+  4096x4096 canvas without `Scale` and `Flip`, count about 90 MB besides
+  the input, its metadata and the Huffman tables, and weigh a request by
+  its input size too (up to about 2 KB of heap per byte), or bound the
+  input size per pixel of the canvas. Only the frame table grows with the
+  number of frames, but the limits bound one request: concurrent ones
+  multiply the total. To decode without a copy
   and with cancellation, read the body yourself (bounded as above), then
   call `decoder.NewDecoderBytes`, `GetFeatures()`, `Animation(opts)` and
   `NextContext(ctx)` for each frame. Leave the buffer untouched until

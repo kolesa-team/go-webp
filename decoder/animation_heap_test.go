@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"image"
 	"io"
+	"math/bits"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 )
 
 // vp8lLayout returns the VP8L bitstream of a w x h picture with the
@@ -341,5 +343,188 @@ func TestAnimationHeapPeak(t *testing.T) {
 				t.Errorf("heap peak %d bytes (canvas + %d MiB), over %d (canvas + %d MiB)", peak, (int64(peak)-canvas)>>20, limit, (int64(limit)-canvas)>>20)
 			}
 		})
+	}
+}
+
+// vp8lManyGroups returns the VP8L bitstream of a transparent black
+// 1024x1024 picture whose Huffman tables are as large as the format
+// allows for its compressed size, about 1 MB: a colour cache of 2048
+// entries and meta Huffman codes on tiles of 4 pixels, so 65536 groups
+// of codes, each group with an 11-bit green code over the 2048 cache
+// symbols (2328 symbols in all), the largest table there is. Pixel 0 is
+// a literal and every other pixel is copied from its left neighbour, in
+// copies of at most 4096 pixels that each start in the first tile of a
+// row, whose group has a green code of 2 symbols (literal 0, length
+// prefix 23); the groups of the other tiles are read but never used.
+//
+// libwebp 1.6.0's dwebp decodes it with 920 MB of RSS: it allocates the
+// tables of all the groups at once, and touches about half of each.
+func vp8lManyGroups() []byte {
+	const side, tiles = 1024, 1024 / 4
+	var bw bitWriter
+	bw.put(0x2f, 8)
+	bw.put(side-1, 14)
+	bw.put(side-1, 14)
+	bw.put(0, 1) // no alpha hint
+	bw.put(0, 3) // version 0
+	bw.put(0, 1) // no transform
+	bw.put(1, 1) // a colour cache
+	bw.put(11, 4)
+	bw.put(1, 1) // meta Huffman codes
+	bw.put(0, 3) // on tiles of 4 pixels
+
+	// The entropy image, without colour cache: a green and a red code of
+	// 256 symbols of 8 bits, and blue, alpha and distance codes of one
+	// symbol, so that each pixel is a 16-bit group index.
+	bw.put(0, 1)
+	flat8 := func(limit bool) {
+		bw.put(0, 1) // a normal code
+		bw.put(12-4, 4)
+		for i := range 12 { // the code length codes 17, 18, 0, ..., 16, 6, 7, 8
+			bw.put(uint32(min(i/11, 1)), 3) // only 8, of length 1
+		}
+		if limit { // green: 2+254 symbols of its 280
+			bw.put(1, 1)
+			bw.put(3, 3)
+			bw.put(254, 8)
+		} else {
+			bw.put(0, 1)
+		}
+	}
+	one := func() { bw.put(1, 1); bw.put(0, 1); bw.put(0, 1); bw.put(0, 1) } // a simple code: symbol 0
+	flat8(true)
+	flat8(false)
+	one()
+	one()
+	one()
+	for i := range tiles * tiles {
+		// Huffman codes are read from the most significant bit.
+		bw.put(uint32(bits.Reverse8(uint8(i))), 8)
+		bw.put(uint32(bits.Reverse8(uint8(i>>8))), 8)
+	}
+
+	// The groups of the picture: green, red, blue, alpha, distance.
+	flat11 := func() {
+		bw.put(0, 1) // a normal code
+		bw.put(15-4, 4)
+		for i := range 15 { // the code length codes 17, 18, 0, ..., 9, 10, 11
+			bw.put(uint32(min(i/14, 1)), 3) // only 11, of length 1
+		}
+		bw.put(1, 1) // 2+2046 symbols
+		bw.put(5, 3)
+		bw.put(2046, 12)
+	}
+	copies := func() {
+		bw.put(0, 1) // a normal code
+		bw.put(0, 4) // 4 code length codes: 17, 18, 0, 1
+		bw.put(0, 3)
+		bw.put(1, 3) // 18 (11 to 138 zeros), of length 1
+		bw.put(0, 3)
+		bw.put(1, 3) // 1, of length 1
+		bw.put(1, 1) // 2+3 code lengths
+		bw.put(0, 3)
+		bw.put(3, 2)
+		bw.put(0, 1) // symbol 0: 1
+		bw.put(1, 1) // symbols 1 to 138: 0
+		bw.put(127, 7)
+		bw.put(1, 1) // symbols 139 to 267: 0
+		bw.put(118, 7)
+		bw.put(1, 1) // symbols 268 to 278: 0
+		bw.put(0, 7)
+		bw.put(0, 1) // symbol 279 (length prefix 23): 1
+	}
+	two := func() { bw.put(1, 1); bw.put(1, 1); bw.put(0, 1); bw.put(0, 1); bw.put(1, 8) } // symbols 0 and 1
+	for i := range tiles * tiles {
+		if i%tiles == 0 {
+			copies()
+		} else {
+			flat11()
+		}
+		two()
+		two()
+		two()
+		two()
+	}
+
+	bw.put(0, 4) // pixel 0: green, red, blue and alpha 0
+	for n := side*side - 1; n > 0; {
+		l := min(n, 4096) // 3073 to 4096: prefix 23 and 10 extra bits
+		bw.put(1, 1)
+		bw.put(uint32(l-3073), 10)
+		bw.put(1, 1) // distance prefix 1: plane code 2, the left pixel
+		n -= l
+	}
+	return bw.b
+}
+
+// TestAnimationHeapHuffman checks what the README says of the Huffman
+// tables of lossless frames, which no bound of the decoder counts
+// (vp8l.MaxWorkingMemory, checkMemory): they grow with the compressed data,
+// so the 2 frames of vp8lManyGroups, about 1 MB each on a canvas of 4 MB,
+// need about 2 GB of heap at the peak, as many bytes as the frame times
+// about 2000. The tables are kept from frame to frame and freed at io.EOF.
+// If they get smaller, lower the figures of the README, of Animation's
+// godoc and of this test together.
+//
+// It needs a 64-bit heap of 2.5 GB, and runs without -short and without
+// the race detector (about 5 s).
+func TestAnimationHeapHuffman(t *testing.T) {
+	if testing.Short() || raceEnabled || strconv.IntSize != 64 || runtime.GOARCH == "wasm" {
+		t.Skip("needs a heap of 2.5 GB")
+	}
+	frame := vp8lManyGroups()
+	if n := len(frame); n < 1_000_000 || n > 1_100_000 {
+		t.Fatalf("the frame takes %d bytes", n)
+	}
+	if bound := vp8l.MaxWorkingMemory(1024, 1024); bound > 32<<20 {
+		t.Fatalf("vp8l.MaxWorkingMemory: %d", bound)
+	}
+	data := animWholeFrames(1024, false, riffChunk("VP8L", frame), riffChunk("VP8L", frame))
+	live := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	held := func() uint64 {
+		runtime.GC()
+		metrics.Read(live)
+		return live[0].Value.Uint64()
+	}
+	var base, kept uint64
+	var freed int64 // below 0 when f frees what was there before
+	start := time.Now()
+	peak, allocated := heapPeak(func() {
+		base = held()
+		a, err := NewAnimationDecoder(bytes.NewReader(data), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; ; i++ {
+			img, _, err := a.Next()
+			if err == io.EOF {
+				if i != 2 {
+					t.Fatalf("%d frames", i)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatalf("frame %d: %v", i, err)
+			}
+			if bytes.ContainsFunc(img.Pix, func(r rune) bool { return r != 0 }) {
+				t.Fatalf("frame %d is not transparent black", i)
+			}
+			if i == 0 {
+				kept = held() - base
+			}
+		}
+		freed = int64(held()) - int64(base)
+	})
+	t.Logf("%d bytes a frame, 2 frames in %v: heap peak %.1f MB (%.0f bytes per byte of the frame), %.1f MB allocated, %.1f MB held after frame 0, %.1f MB after io.EOF",
+		len(frame), time.Since(start).Round(time.Millisecond), float64(peak)/1e6, float64(peak)/float64(len(frame)),
+		float64(allocated)/1e6, float64(kept)/1e6, float64(freed)/1e6)
+	if peak < 1500e6 || peak > 2500e6 {
+		t.Errorf("heap peak %.1f MB, want 1.5 to 2.5 GB", float64(peak)/1e6)
+	}
+	if kept < 1000e6 {
+		t.Errorf("%.1f MB held after frame 0, want the tables, over 1 GB", float64(kept)/1e6)
+	}
+	if freed > 64<<20 {
+		t.Errorf("%.1f MB held after io.EOF", float64(freed)/1e6)
 	}
 }

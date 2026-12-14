@@ -203,7 +203,11 @@ func NewAnimationDecoder(r io.Reader, options *Options) (*AnimationDecoder, erro
 // canvas or the output exceeds the allocation cap; on 32-bit targets and
 // wasm also if the canvas, the output of Scale or Flip and the working
 // memory of the frames exceed it together, which in their address space of
-// 4 GiB could otherwise end Next in a fatal out of memory.
+// 4 GiB could otherwise end Next in a fatal out of memory. That working
+// memory is the buffers that grow with the size of the frames: the
+// Huffman tables of a lossless frame grow with its compressed data instead
+// (a crafted frame of 1 MB can need about 2 GB), are known only while it
+// is decoded, and are not counted, as by Decode.
 //
 // The first ICCP, EXIF and XMP chunks are copied now, so the
 // AnimationDecoder's Metadata never reads the input. Like the decode calls,
@@ -437,7 +441,10 @@ func (a *AnimationDecoder) checkMemory(dm *container.Demuxed, crop image.Rectang
 // (vp8l.MaxWorkingMemory), and the whole alpha plane that alpha
 // dithering of a quantized plane keeps (dither: AlphaDitheringStrength is
 // set). The rows of the lossy decoder, the ring of alpha rows and the
-// scratch rows of the canvas, a few megabytes at most, are not counted.
+// scratch rows of the canvas, a few megabytes at most, are not counted,
+// nor are the Huffman tables of the lossless decoder: they grow with the
+// compressed data of the frame, up to 65536 groups of codes, not with its
+// size, and are known only while the frame is decoded.
 func frameMemory(f *container.Frame, dither bool) (lossless, plane uint64) {
 	frag := f.Fragment
 	if len(frag) < 9 {
