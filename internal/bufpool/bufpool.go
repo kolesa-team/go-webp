@@ -50,6 +50,10 @@
 //
 // Only objects in a pool or list are accounted: one obtained with Get and
 // never returned is simply garbage collected.
+//
+// Package encoder exposes SetLimit, Limit, Retained and Trim to
+// applications, as SetBufferLimit, BufferLimit, RetainedBuffers and
+// ReleaseBuffers.
 package bufpool
 
 import (
