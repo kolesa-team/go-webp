@@ -1455,6 +1455,68 @@ func TestAnimationEncoderInputTypes(t *testing.T) {
 	}
 }
 
+// TestAnimationEncoderFrameReuse checks that AddFrame reads its frame
+// during the call only, and that the work Encode does for the frames (the
+// still picture of a frame on part of the canvas) reads only the
+// encoder's own memory: the frames are passed in one image, overwritten
+// after each AddFrame as decoder.AnimationDecoder reuses its canvas, and
+// the file must be that of the frames passed in images of their own.
+func TestAnimationEncoderFrameReuse(t *testing.T) {
+	const w, h = 48, 32
+	part := image.NewNRGBA(image.Rect(0, 0, w, h)) // a box on transparent black
+	box := image.Rect(6, 4, 30, 22)
+	draw.Draw(part, box, frameCanvas(w, h, true, 5), box.Min, draw.Src)
+	sprite := spriteSeqFrames(w, h, 4, 8, 1, 1, 3, 2)
+	for _, lossless := range []bool{false, true} {
+		o, _ := NewLossyEncoderOptions(PresetDefault, 75)
+		if lossless {
+			o, _ = NewLosslessEncoderOptions(PresetDefault, 1)
+		}
+		for _, c := range []struct {
+			name    string
+			frames  []*image.NRGBA
+			partial bool // one frame on box: Encode codes the still picture
+		}{
+			{"partial", []*image.NRGBA{part}, true},
+			{"partial merged", []*image.NRGBA{part, part}, true},
+			{"animation", sprite, false},
+		} {
+			name := fmt.Sprintf("%s, lossless=%v", c.name, lossless)
+			in := &animFrames{}
+			for _, f := range c.frames {
+				in.add(f, 40*time.Millisecond)
+			}
+			want, _, _ := encodeAnim(t, w, h, o, nil, in)
+			e, err := NewAnimationEncoder(w, h, o, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := image.NewNRGBA(image.Rect(0, 0, w, h))
+			for _, f := range c.frames {
+				copy(buf.Pix, f.Pix)
+				if err := e.AddFrame(buf, 40*time.Millisecond); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				for i := range buf.Pix {
+					buf.Pix[i] = 0xa5
+				}
+			}
+			if c.partial && (len(e.frames) != 1 || animRectOf(&e.frames[0]) != box) {
+				t.Errorf("%s: %d frames, the first at %v, want one at %v", name, len(e.frames), animRectOf(&e.frames[0]), box)
+			}
+			if got := cloneFile(t, e); !bytes.Equal(got, want) {
+				t.Errorf("%s: other bytes than for frames of their own", name)
+			}
+			e.Release()
+		}
+	}
+}
+
+// animRectOf returns the rectangle of the canvas that f covers.
+func animRectOf(f *container.AnimFrame) image.Rectangle {
+	return image.Rect(int(f.X), int(f.Y), int(f.X+f.Width), int(f.Y+f.Height))
+}
+
 // determinismFrames returns frames of a w x h animation with alpha whose
 // frames change most of the canvas: a background that brightens by 9 a
 // frame, translucent in a band, with a moving opaque square.

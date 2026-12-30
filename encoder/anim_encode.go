@@ -245,10 +245,12 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 // past that (counted as an animation, with its headers and metadata) fails
 // with an error that carries the code VP8_STATUS_OUT_OF_MEMORY.
 //
-// A nil img, a wrong size or an invalid d is reported without changing e,
-// as is a call after Encode. Any other error is sticky: every later
-// AddFrame and Encode call returns it. After Release, AddFrame returns
-// ErrReleased.
+// Some of a frame's encoding may be done by a later AddFrame or by Encode;
+// that work reads only the encoder's own memory, and its errors are
+// returned by that later call. A nil img, a wrong size or an invalid d is
+// reported without changing e, as is a call after Encode. Any other error
+// is sticky: every later AddFrame and Encode call returns it. After
+// Release, AddFrame returns ErrReleased.
 func (e *AnimationEncoder) AddFrame(img image.Image, d time.Duration) error {
 	return e.addFrame(context.Background(), img, d)
 }
