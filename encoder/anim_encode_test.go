@@ -46,6 +46,8 @@ import (
 
 	"github.com/kolesa-team/go-webp/v2/decoder"
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -80,6 +82,7 @@ func encodeAnim(t *testing.T, w, h int, o *Options, a *AnimationOptions, in *ani
 		if err := e.AddFrame(img, in.durs[i]); err != nil {
 			t.Fatalf("AddFrame %d: %v", i, err)
 		}
+		checkAnimSize(t, e)
 		switch len(e.frames) - n {
 		case 1:
 			groups = append(groups, []int{i})
@@ -94,6 +97,29 @@ func encodeAnim(t *testing.T, w, h int, o *Options, a *AnimationOptions, in *ani
 		t.Fatalf("Encode: %v", err)
 	}
 	return buf.Bytes(), e, groups
+}
+
+// checkAnimSize fails t unless e.riff is the RIFF payload of the
+// animation of e's frames, as container.AnimationSize counts it.
+func checkAnimSize(t *testing.T, e *AnimationEncoder) {
+	t.Helper()
+	a := container.Animation{Width: e.width, Height: e.height, LoopCount: e.loopCount, HasAlpha: e.hasAlpha, Frames: e.frames}
+	if n, err := container.AnimationSize(&a, e.meta); err != nil || uint64(n) != e.riff+8 {
+		t.Fatalf("%d frames: AnimationSize = %d, %v; the encoder counts %d bytes", len(e.frames), n, err, e.riff+8)
+	}
+}
+
+// TestAnimRIFFLimit checks the bound of the RIFF payload of an
+// animation: the RIFF size field, and on 32-bit platforms and wasm the
+// allocation cap that package decoder checks too.
+func TestAnimRIFFLimit(t *testing.T) {
+	want := container.MaxRIFFPayload
+	if c := pipeline.AddressSpaceCap(); c != 0 {
+		want = min(want, c)
+	}
+	if animRIFFLimit != want {
+		t.Errorf("animRIFFLimit = %d, want %d", animRIFFLimit, want)
+	}
 }
 
 // decodedAnim is what AnimationDecoder returns for a file.

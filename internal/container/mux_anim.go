@@ -131,26 +131,19 @@ func layoutAnimation(a *Animation, meta *utils.Metadata) (animLayout, error) {
 	if len(a.Frames) == 0 {
 		return animLayout{}, status.InvalidParam("animation without frames")
 	}
-	l := animLayout{
-		flags: animationFlag,
-		riff:  tagSize + chunkHeaderSize + vp8xChunkSize + chunkHeaderSize + animChunkSize,
-	}
+	l := animLayout{flags: animationFlag, riff: AnimationHeaderSize(meta)}
 	if a.HasAlpha {
 		l.flags |= alphaFlag
 	}
-	// Each term is 2^63 + 8 bytes at most, and the sum stops at 2^64 - 1
-	// (satAdd), far past the limit: lengths that add up past 2^64 cannot
-	// wrap it around to a size that fits.
-	add := func(p []byte, flag byte) {
-		if len(p) > 0 {
-			l.flags |= flag
-			l.riff = satAdd(l.riff, chunkDiskSize(len(p)))
-		}
-	}
 	if meta != nil {
-		add(meta.ICCProfile, iccpFlag)
-		add(meta.EXIF, exifFlag)
-		add(meta.XMP, xmpFlag)
+		for _, c := range [...]struct {
+			p    []byte
+			flag byte
+		}{{meta.ICCProfile, iccpFlag}, {meta.EXIF, exifFlag}, {meta.XMP, xmpFlag}} {
+			if len(c.p) > 0 {
+				l.flags |= c.flag
+			}
+		}
 	}
 	for i := range a.Frames {
 		f := &a.Frames[i]
@@ -161,9 +154,7 @@ func layoutAnimation(a *Animation, meta *utils.Metadata) (animLayout, error) {
 		if alpha {
 			l.flags |= alphaFlag
 		}
-		l.riff = satAdd(l.riff, chunkHeaderSize+anmfHeaderSize)
-		add(f.ALPH, 0)
-		add(f.Image, 0)
+		l.riff = satAdd(l.riff, AnimFrameChunkSize(f))
 	}
 	if l.riff > maxRIFFPayload {
 		return animLayout{}, status.InvalidParam("payload too large")
@@ -221,6 +212,48 @@ func checkAnimFrame(a *Animation, f *AnimFrame, n int) (alpha bool, err error) {
 
 func frameError(n int, msg string) error {
 	return status.InvalidParam("frame " + strconv.Itoa(n) + ": " + msg)
+}
+
+// MaxRIFFPayload is the largest RIFF payload of a file, the size that the
+// 32-bit size field of its RIFF chunk holds (libwebp's MAX_CHUNK_PAYLOAD):
+// a file has 8 bytes more.
+const MaxRIFFPayload = maxRIFFPayload
+
+// AnimationHeaderSize returns the bytes of the RIFF payload of the files
+// that WriteAnimation writes with the metadata chunks of meta (nil means
+// none) but for their frames: the form type, the VP8X and ANIM chunks and
+// the metadata chunks. With AnimFrameChunkSize, it lets a writer of frames
+// keep the size of its file as it goes: the RIFF payload of a valid
+// animation is AnimationHeaderSize plus the AnimFrameChunkSize of each
+// frame, and AnimationSize is 8 bytes more.
+//
+// The sizes are added up to math.MaxUint64 at most (each term is 2^63 + 8
+// bytes at most), far past MaxRIFFPayload: lengths that add up past 2^64
+// cannot wrap the sum around to a size that fits.
+func AnimationHeaderSize(meta *utils.Metadata) uint64 {
+	n := uint64(tagSize + chunkHeaderSize + vp8xChunkSize + chunkHeaderSize + animChunkSize)
+	if meta != nil {
+		n = satAdd(n, chunkSize(meta.ICCProfile))
+		n = satAdd(n, chunkSize(meta.EXIF))
+		n = satAdd(n, chunkSize(meta.XMP))
+	}
+	return n
+}
+
+// AnimFrameChunkSize returns the bytes of the ANMF chunk that
+// WriteAnimation writes for f: its chunk header, the frame header and the
+// ALPH (if not empty) and image chunks, padded (see AnimationHeaderSize).
+func AnimFrameChunkSize(f *AnimFrame) uint64 {
+	return satAdd(satAdd(chunkHeaderSize+anmfHeaderSize, chunkSize(f.ALPH)), chunkSize(f.Image))
+}
+
+// chunkSize returns the bytes of a chunk of payload p in a file: none if p
+// is empty, which writes no chunk.
+func chunkSize(p []byte) uint64 {
+	if len(p) == 0 {
+		return 0
+	}
+	return chunkDiskSize(len(p))
 }
 
 // satAdd returns a + b, or math.MaxUint64 if that overflows.
@@ -303,10 +336,7 @@ func WriteAnimation(ctx context.Context, w io.Writer, a *Animation, meta *utils.
 	for i := range a.Frames {
 		f := &a.Frames[i]
 		b = aw.header(chunkHeaderSize + anmfHeaderSize)
-		size := anmfHeaderSize + chunkDiskSize(len(f.Image))
-		if len(f.ALPH) > 0 {
-			size += chunkDiskSize(len(f.ALPH))
-		}
+		size := AnimFrameChunkSize(f) - chunkHeaderSize
 		copy(b, "ANMF")
 		// The layout has checked the size against the RIFF limit.
 		binary.LittleEndian.PutUint32(b[4:], uint32(size))

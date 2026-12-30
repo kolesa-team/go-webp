@@ -236,6 +236,13 @@ func checkWriteAnimation(a *Animation, meta *utils.Metadata) error {
 	if serr != nil || n != int64(len(data)) {
 		return fmt.Errorf("AnimationSize = %d, %v; want %d", n, serr, len(data))
 	}
+	sum := AnimationHeaderSize(meta)
+	for i := range a.Frames {
+		sum += AnimFrameChunkSize(&a.Frames[i])
+	}
+	if sum+chunkHeaderSize != uint64(len(data)) {
+		return fmt.Errorf("AnimationHeaderSize and AnimFrameChunkSize add up to %d bytes of RIFF payload, want %d", sum, len(data)-chunkHeaderSize)
+	}
 	var payloads [][]byte
 	if meta != nil {
 		payloads = append(payloads, meta.ICCProfile)

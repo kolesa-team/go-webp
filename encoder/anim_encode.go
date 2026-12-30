@@ -27,6 +27,8 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math/bits"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -38,6 +40,28 @@ import (
 // maxFrameDuration is the longest duration of an ANMF frame: its field
 // has 24 bits of milliseconds.
 const maxFrameDuration = 1<<24 - 1 // ms
+
+// animRIFFLimit bounds the RIFF payload of an AnimationEncoder's
+// animation, which AddFrame checks before it keeps each frame: the 32-bit
+// size of the RIFF chunk (container.MaxRIFFPayload, about 4 GiB) and,
+// where the address space is at most 4 GiB (32-bit targets, and wasm,
+// whose heap is a 32-bit linear memory although its int has 64 bits),
+// libwebp's allocation cap there, 2 GiB - 64 KiB (WEBP_MAX_ALLOCABLE_MEMORY,
+// the cap of package decoder too): the encoded frames are all held until
+// Release. It is a variable so that the tests can lower it.
+var animRIFFLimit = func() uint64 {
+	if bits.UintSize == 32 || runtime.GOARCH == "wasm" {
+		return min(container.MaxRIFFPayload, 1<<31-1<<16)
+	}
+	return container.MaxRIFFPayload
+}()
+
+// errAnimTooLarge returns the error of the frame of the n-th AddFrame
+// (from 0) that would take the animation past animRIFFLimit.
+func errAnimTooLarge(n int) error {
+	return fmt.Errorf("encoder: frame %d: %w", n, status.New(utils.Vp8StatusOutOfMemory,
+		"animation too large (its file would exceed "+strconv.FormatUint(animRIFFLimit+8, 10)+" bytes)"))
+}
 
 // AnimationOptions configures an AnimationEncoder (since v2.3.0). A nil
 // *AnimationOptions is the zero value: plays forever, transparent
@@ -59,10 +83,11 @@ type AnimationOptions struct {
 //
 // Between its calls an AnimationEncoder holds a copy of what the
 // animation shows so far, 4 bytes per pixel of the canvas, the encoded
-// frames (about the size of the file Encode writes) and its copy of
-// Options.Metadata; and, once a frame other than an *image.NRGBA has been
-// added, a second canvas of 4 bytes per pixel into which such frames are
-// converted. After Encode it holds the same until Release, and, when the
+// frames (about the size of the file Encode writes, so at most about 4
+// GiB, or 2 GiB on 32-bit platforms and wasm: see AddFrame) and its copy
+// of Options.Metadata; and, once a frame other than an *image.NRGBA has
+// been added, a second canvas of 4 bytes per pixel into which such frames
+// are converted. After Encode it holds the same until Release, and, when the
 // frames reduced to one that does not cover the canvas, the still picture
 // that Encode coded. The two canvases come from the pools of
 // SetBufferLimit and go back to them with Release (they are not counted by
@@ -94,7 +119,11 @@ type AnimationEncoder struct {
 	conv    *image.NRGBA
 	convPix []byte
 
-	frames   []container.AnimFrame
+	frames []container.AnimFrame
+	// riff is the RIFF payload of the animation of frames:
+	// container.AnimationHeaderSize of meta, and the AnimFrameChunkSize of
+	// each frame, at most animRIFFLimit.
+	riff     uint64
 	hasAlpha bool // an input pixel had an alpha below 0xff
 	added    int  // AddFrame calls that added a frame (or merged it)
 	// The running total of the durations added, in whole milliseconds and
@@ -128,6 +157,13 @@ var errAddAfterEncode = status.InvalidParam("AddFrame called after Encode")
 // for Encoder (see Config.ThreadLevel): with ThreadLevel and without
 // LowMemory, a lossy frame with transparency may hold two lossless working
 // sets for its alpha plane.
+//
+// The encoder has no configurable limits: AddFrame refuses only a frame
+// that would take the file past what WebP or the address space allows
+// (see AddFrame), and counts the encoded frames only. On 32-bit platforms
+// and wasm, the canvases and the working memory of a frame's encode next
+// to nearly 2 GiB of encoded frames may still exhaust the address space,
+// which Go reports as a fatal error that recover does not catch.
 //
 // NewAnimationEncoder copies the bytes of options.Metadata, as NewEncoder
 // does; the chunks are written with the animation, or with the still
@@ -169,6 +205,7 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 		}
 		e.meta = copyMetadata(meta)
 	}
+	e.riff = container.AnimationHeaderSize(e.meta)
 	e.ref, e.refPix = pooledNRGBA(width, height)
 	// A pooled buffer is not cleared: the reference starts transparent
 	// black, as libwebp's prev_canvas.
@@ -201,6 +238,12 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 // is 0. Frame boundaries are rounded to whole milliseconds on the running
 // total, so 30 frames of time.Second/30 last one second. d must be in
 // [0, 16777215ms]; longer merged frames are split as libwebp does.
+//
+// The file must fit in the 32-bit size of its RIFF header, about 4 GiB,
+// and on 32-bit platforms and wasm in 2 GiB - 64 KiB, since the encoded
+// frames are all held until Release: a frame that would take the file
+// past that (counted as an animation, with its headers and metadata) fails
+// with an error that carries the code VP8_STATUS_OUT_OF_MEMORY.
 //
 // A nil img, a wrong size or an invalid d is reported without changing e,
 // as is a call after Encode. Any other error is sticky: every later
@@ -301,7 +344,9 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 	if rect.empty() {
 		// Nothing changes: the previous frame lasts longer, and the
 		// reference stays.
-		e.merge(dur)
+		if err := e.merge(dur); err != nil {
+			return e.fail(err)
+		}
 	} else {
 		var cands [1]candidate
 		sub := src.SubImage(rect.bounds().Add(src.Rect.Min)).(*image.NRGBA)
@@ -314,7 +359,7 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 		}
 		cands[0] = candidate{rect: rect, lossless: e.config.Lossless, p: p}
 		best := &cands[pickBest(cands[:])]
-		e.frames = append(e.frames, container.AnimFrame{
+		f := container.AnimFrame{
 			X:        int32(best.rect.x),
 			Y:        int32(best.rect.y),
 			Width:    int32(best.rect.w),
@@ -323,7 +368,12 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 			Lossless: best.lossless,
 			Image:    best.p.image(),
 			ALPH:     best.p.alph,
-		})
+		}
+		riff, ok := e.sizeWith(&f)
+		if !ok {
+			return e.fail(errAnimTooLarge(e.added))
+		}
+		e.frames, e.riff = append(e.frames, f), riff
 		if first {
 			// The whole source. Outside the rectangle it has alpha 0
 			// (lossless: transparent black; lossy: any colors, similar to
@@ -419,18 +469,31 @@ var (
 // last frame keeps its duration and a 1x1 transparent frame blended at
 // (0, 0) lasts dur instead. It is lossless for a lossless configuration,
 // lossy (with an ALPH chunk) otherwise, as libwebp chooses without
-// allow_mixed.
-func (e *AnimationEncoder) merge(dur int64) {
+// allow_mixed. merge changes nothing and returns an error if that frame
+// would take the animation past animRIFFLimit.
+func (e *AnimationEncoder) merge(dur int64) error {
 	last := &e.frames[len(e.frames)-1]
 	if int64(last.Duration)+dur <= maxFrameDuration {
 		last.Duration += int32(dur)
-		return
+		return nil
 	}
 	f := container.AnimFrame{Width: 1, Height: 1, Duration: int32(dur), Blend: true, Image: fillerVP8, ALPH: fillerALPH}
 	if e.config.Lossless {
 		f.Lossless, f.Image, f.ALPH = true, fillerVP8L, nil
 	}
-	e.frames = append(e.frames, f)
+	riff, ok := e.sizeWith(&f)
+	if !ok {
+		return errAnimTooLarge(e.added)
+	}
+	e.frames, e.riff = append(e.frames, f), riff
+	return nil
+}
+
+// sizeWith returns the RIFF payload of the animation once f is added to
+// its frames, and whether it is within animRIFFLimit.
+func (e *AnimationEncoder) sizeWith(f *container.AnimFrame) (uint64, bool) {
+	n := container.AnimFrameChunkSize(f) // up to math.MaxUint64
+	return e.riff + n, e.riff <= animRIFFLimit && n <= animRIFFLimit-e.riff
 }
 
 // encode is Encode with cancellation by ctx: checked before any work, by

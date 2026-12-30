@@ -124,6 +124,14 @@ func TestWriteAnimationRIFFLimit(t *testing.T) {
 		}
 		desc := fmt.Sprintf("canvas %dx%d loop %d, frames %v, metadata %d/%d/%d", a.Width, a.Height, a.LoopCount, sizes,
 			len(c.m.ICCProfile), len(c.m.EXIF), len(c.m.XMP))
+		// The terms add up as AnimationSize, saturated.
+		sum := AnimationHeaderSize(&c.m)
+		for i := range a.Frames {
+			sum = satAdd(sum, AnimFrameChunkSize(&a.Frames[i]))
+		}
+		if c.want == "" && sum != maxRIFFPayload || c.want == tooLarge && sum <= maxRIFFPayload {
+			t.Errorf("%s: AnimationHeaderSize and AnimFrameChunkSize add up to %d, limit %d", desc, sum, maxRIFFPayload)
+		}
 		n, err := AnimationSize(a, &c.m)
 		if c.want == "" {
 			if err != nil || uint64(n) != maxRIFFPayload+chunkHeaderSize {
