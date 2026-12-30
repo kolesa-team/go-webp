@@ -31,10 +31,10 @@ import (
 
 // driftClip returns n frames of a slow fade with a moving sprite, for
 // TestAnimationEncoderDriftLong: the background of the corpus (translucent
-// in a band if alpha) fades out, its colors scaled from 1 down to 1/2
-// over 2n frames (by less than half a level a frame for n = 300), and a
-// 24 x 24 gradient square, opaque or of alpha 200, bounces across it by
-// (3, 2) a frame.
+// in a band if alpha) fades out, frame i scaling its colors by
+// (2n - i) / 2n, from 1 down to about 1/2 (by less than half a level a
+// frame for n = 300), and a 24 x 24 gradient square, opaque or of alpha
+// 200, bounces across it by (3, 2) a frame.
 func driftClip(t testing.TB, w, h, n int, alpha bool) []*image.NRGBA {
 	bg := corpusBackground(t, w, h)
 	spriteA := byte(255)
