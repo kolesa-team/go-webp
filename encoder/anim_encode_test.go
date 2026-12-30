@@ -1120,8 +1120,10 @@ func TestNewAnimationEncoderErrors(t *testing.T) {
 
 // TestAnimationEncoderErrors checks the errors of AddFrame and Encode:
 // invalid arguments, a call out of order and a failed Write change nothing
-// and are not sticky; a codec error fails the encoder for good; Release
-// is safe on nil and idempotent, and makes every call return ErrReleased.
+// and are not sticky, but an Encode that fails to write, the first one
+// included, still makes the frames final; a codec error fails the encoder
+// for good; Release is safe on nil and idempotent, and makes every call
+// return ErrReleased.
 func TestAnimationEncoderErrors(t *testing.T) {
 	fs := spriteSeqFrames(32, 24, 3, 8, 1, 1, 3, 2)
 	o, _ := NewLossyEncoderOptions(PresetDefault, 75)
@@ -1157,12 +1159,26 @@ func TestAnimationEncoderErrors(t *testing.T) {
 	if err := e.AddFrame(fs[1], 0); err != nil {
 		t.Fatal(err)
 	}
-	want := cloneFile(t, e)
+	// The file of these two frames, from another encoder.
+	two := &animFrames{}
+	two.add(fs[0], 16777215*time.Millisecond)
+	two.add(fs[1], 0)
+	want, _, _ := encodeAnim(t, 32, 24, o, nil, two)
+	// The first Encode fails to write; the frames are final all the same.
 	if err := e.Encode(errWriter{}); !errors.Is(err, errWrite) {
 		t.Errorf("Encode to a failing writer: %v", err)
 	}
+	if err := e.AddFrame(fs[2], 0); err != errAddAfterEncode {
+		t.Errorf("AddFrame after a failed Encode: %v, want %v", err, errAddAfterEncode)
+	}
 	if got := cloneFile(t, e); !bytes.Equal(got, want) {
 		t.Error("Encode after a failed Write: other bytes")
+	}
+	if err := e.Encode(errWriter{}); !errors.Is(err, errWrite) {
+		t.Errorf("Encode to a failing writer again: %v", err)
+	}
+	if got := cloneFile(t, e); !bytes.Equal(got, want) {
+		t.Error("Encode after another failed Write: other bytes")
 	}
 	wantInvalidParam(t, "AddFrame after Encode", e.AddFrame(fs[2], 0))
 	if got := cloneFile(t, e); !bytes.Equal(got, want) {
@@ -1253,7 +1269,9 @@ func (c *atCounter) At(x, y int) color.Color {
 // will be: done before any work, it changes nothing; done during the
 // conversion of a frame, between the searches of the changed rectangle or
 // in the frame's encode, it fails the encoder; during the encode of the
-// still picture of Encode, it changes nothing either. Each poll is checked
+// still picture of Encode, it changes nothing either. An Encode cancelled
+// before any work leaves the frames open to AddFrame; one cancelled later
+// leaves them final, as any Encode past that check. Each poll is checked
 // where it is: the conversion stops within the 16 rows after the poll that
 // sees ctx done, and neither it nor the poll between the two searches
 // (lossy) lets the frame's encode start.
@@ -1351,6 +1369,44 @@ func TestAnimationEncoderCancel(t *testing.T) {
 			}
 			if got, want := cloneFile(t, e), encoderFile(t, img, o); !bytes.Equal(got, want) {
 				t.Errorf("lossless=%v: other bytes after the cancels", lossless)
+			}
+			e.Release()
+		}
+
+		// Encode of an animation: cancelled before any work, it leaves the
+		// frames open, and a later Encode writes the frame added after it
+		// too; past that check (WriteAnimation's), the frames are final.
+		in.add(fs[2], time.Second)
+		want3, _, _ := encodeAnim(t, 64, 48, o, nil, in)
+		for _, n := range []int{0, 1} {
+			e, err := NewAnimationEncoder(64, 48, o, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range fs[:2] {
+				if err := e.AddFrame(f, time.Second); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var buf bytes.Buffer
+			if err := e.encode(newCountdown(n), &buf); err != context.Canceled || buf.Len() != 0 {
+				t.Errorf("lossless=%v, animation, %d checks: %v, %d bytes written", lossless, n, err, buf.Len())
+			}
+			err = e.AddFrame(fs[2], time.Second)
+			if n == 0 {
+				if err != nil {
+					t.Errorf("lossless=%v: AddFrame after a cancel before work: %v", lossless, err)
+				}
+				if got := cloneFile(t, e); !bytes.Equal(got, want3) {
+					t.Errorf("lossless=%v: other bytes than those of the 3 frames", lossless)
+				}
+			} else {
+				if err != errAddAfterEncode {
+					t.Errorf("lossless=%v: AddFrame after a cancel in WriteAnimation: %v, want %v", lossless, err, errAddAfterEncode)
+				}
+				if got := cloneFile(t, e); !bytes.Equal(got, want) {
+					t.Errorf("lossless=%v: other bytes than those of the 2 frames", lossless)
+				}
 			}
 			e.Release()
 		}
