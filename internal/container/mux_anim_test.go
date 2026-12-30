@@ -709,14 +709,21 @@ func splitFragment(b []byte) (alph, img []byte, lossless bool) {
 }
 
 // remuxOf returns the description of the animation data, if Demux takes
-// it, as WriteAnimation takes it: the canvas, loop count, background and
-// the frames that Demux gives, the alpha flag (HasAlpha), and the
-// metadata that MetadataChunks gives. It returns nil for still images.
+// it, as WriteAnimation takes it (remuxDescription). It returns nil for
+// still images.
 func remuxOf(data []byte) (*Animation, *utils.Metadata) {
 	d, err := Demux(data, nil)
 	if err != nil || !d.HasAnimation() {
 		return nil, nil
 	}
+	return remuxDescription(&d, data)
+}
+
+// remuxDescription returns the description of the animation data, which
+// Demux takes as d, as WriteAnimation takes it: the canvas, loop count,
+// background and the frames of d, the alpha flag (HasAlpha), and the
+// metadata that MetadataChunks gives.
+func remuxDescription(d *Demuxed, data []byte) (*Animation, *utils.Metadata) {
 	bg := d.Background
 	a := &Animation{
 		Width: d.CanvasWidth, Height: d.CanvasHeight, LoopCount: d.LoopCount,
@@ -763,18 +770,46 @@ func remuxRefusal(a *Animation) string {
 	return ""
 }
 
+// remuxFlags returns the VP8X flags of the remux of data, an animation
+// that Demux takes as d: the animation flag; the alpha flag if data has
+// it or a frame of d has alpha; and the flag of each metadata chunk that
+// MetadataChunks gives with a payload, the chunks the remux holds. So the
+// remux can gain the alpha flag, never lose it, and it loses a metadata
+// flag without its chunk, or with an empty one (as it loses a metadata
+// chunk without its flag, which MetadataChunks does not give).
+func remuxFlags(d *Demuxed, data []byte) byte {
+	flags := d.Flags & (animationFlag | alphaFlag)
+	for _, f := range d.Frames {
+		if f.HasAlpha {
+			flags |= alphaFlag
+		}
+	}
+	icc, exif, xmp := MetadataChunks(data)
+	for _, c := range []struct {
+		p    []byte
+		flag byte
+	}{{icc, iccpFlag}, {exif, exifFlag}, {xmp, xmpFlag}} {
+		if len(c.p) > 0 {
+			flags |= c.flag
+		}
+	}
+	return flags
+}
+
 // checkRemux checks mux∘demux on data: if Demux takes data as an
 // animation, WriteAnimation takes what Demux and MetadataChunks report,
 // or refuses it, before any write, with the error remuxRefusal gives; it
-// writes a file that demuxes to it, with the frames, background, loop
-// count and metadata of data; and the remux of that file is that file.
-// The alpha flag is set on the remux if data has it, or a frame has
-// alpha.
+// writes a file that demuxes to it, with the canvas, frames, background,
+// loop count and metadata of data; and the remux of that file is that
+// file. The VP8X flags of the remux are not always those of data but
+// those of remuxFlags: the alpha flag is set if data has it or a frame
+// has alpha, and a metadata flag only for a metadata chunk written.
 func checkRemux(data []byte) error {
-	a, m := remuxOf(data)
-	if a == nil {
+	d, err := Demux(data, nil)
+	if err != nil || !d.HasAnimation() {
 		return nil
 	}
+	a, m := remuxDescription(&d, data)
 	var buf bytes.Buffer
 	if err := WriteAnimation(context.Background(), &buf, a, m); err != nil {
 		want := remuxRefusal(a)
@@ -791,6 +826,10 @@ func checkRemux(data []byte) error {
 	}
 	if err := checkMuxDemux(a, m, buf.Bytes()); err != nil {
 		return fmt.Errorf("remux: %v", err)
+	}
+	// checkMuxDemux has found the flags of muxAnimFlags on the remux.
+	if got, want := muxAnimFlags(a, m), remuxFlags(&d, data); got != want {
+		return fmt.Errorf("remux: flags %#x from %#x, want %#x", got, d.Flags, want)
 	}
 	a2, m2 := remuxOf(buf.Bytes())
 	var again bytes.Buffer
@@ -932,4 +971,73 @@ func TestWriteAnimationRemux(t *testing.T) {
 		t.Errorf("%d fixtures remuxed, want 15 at least", same)
 	}
 	t.Logf("%d animations among the inputs; %d fixtures remuxed byte for byte", n, same)
+}
+
+// TestWriteAnimationRemuxFlags checks the VP8X flags of remuxes
+// (remuxFlags): the remux keeps the alpha flag and gains it from frames
+// with alpha, and keeps a metadata flag only with its chunk, which must
+// not be empty.
+func TestWriteAnimationRemuxFlags(t *testing.T) {
+	const anim, alpha, icc, exif, xmp = animationFlag, alphaFlag, iccpFlag, exifFlag, xmpFlag
+	// 4×4 animations of a 1×1 lossy frame without alpha (dmxF has
+	// alpha: its VP8L header has the alpha bit).
+	opaque := anmfOf(0, 0, 1, 1, 100, 0, dmxV1)
+	file := func(flags byte, chunks ...[]byte) []byte {
+		return riffOf(append([][]byte{vp8xOf(flags, 4, 4), animOf(0, 0)}, chunks...)...)
+	}
+	fixture := readFixture(t, "anim.webp")
+	withFlag := func(flag byte) []byte {
+		b := bytes.Clone(fixture)
+		b[riffHeaderSize+chunkHeaderSize] |= flag
+		return b
+	}
+	craft, err := os.ReadFile(filepath.Join(animFixtureDir, "craft_vp8x_alpha_flag_off.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name        string
+		data        []byte
+		flags, want byte
+	}{
+		{"opaque", file(anim, opaque), anim, anim},
+		{"alpha flag without alpha", file(anim|alpha, opaque), anim | alpha, anim | alpha},
+		{"alpha without the flag", file(anim, opaque, dmxF(0, 0)), anim, anim | alpha},
+		{"lossy alpha without the flag", file(anim, dmxFL()), anim, anim | alpha},
+		{"EXIF flag without EXIF", file(anim|exif, opaque), anim | exif, anim},
+		{"EXIF flag with empty EXIF", file(anim|exif, opaque, metaChunk("EXIF", nil)), anim | exif, anim},
+		{"EXIF flag with EXIF", file(anim|exif, opaque, metaChunk("EXIF", []byte("ex"))), anim | exif, anim | exif},
+		{"XMP without the flag", file(anim, opaque, metaChunk("XMP ", []byte("x"))), anim, anim},
+		{"ICC flag without ICCP", file(anim|icc, opaque), anim | icc, anim},
+		{"ICC flag with empty ICCP", riffOf(vp8xOf(anim|icc, 4, 4), metaChunk("ICCP", nil), animOf(0, 0), opaque), anim | icc, anim},
+		{"every flag, no chunks", file(anim|alpha|icc|exif|xmp, opaque), anim | alpha | icc | exif | xmp, anim | alpha},
+		{"every flag, every chunk", riffOf(vp8xOf(anim|icc|exif|xmp, 4, 4), metaChunk("ICCP", []byte("i")), animOf(0, 0), opaque,
+			metaChunk("EXIF", []byte("e")), metaChunk("XMP ", []byte("x"))), anim | icc | exif | xmp, anim | icc | exif | xmp},
+		{"anim.webp", fixture, anim | alpha, anim | alpha},
+		{"anim.webp, EXIF flag", withFlag(exif), anim | alpha | exif, anim | alpha},
+		{"anim.webp, ICC flag", withFlag(icc), anim | alpha | icc, anim | alpha},
+		{"anim.webp, XMP flag", withFlag(xmp), anim | alpha | xmp, anim | alpha},
+		{"craft_vp8x_alpha_flag_off.webp", craft, anim, anim | alpha},
+	} {
+		d, err := Demux(c.data, nil)
+		if err != nil || d.Flags != c.flags {
+			t.Errorf("%s: Demux: flags %#x, %v; want %#x", c.name, d.Flags, err, c.flags)
+			continue
+		}
+		if got := remuxFlags(&d, c.data); got != c.want {
+			t.Errorf("%s: remuxFlags %#x, want %#x", c.name, got, c.want)
+		}
+		a, m := remuxOf(c.data)
+		var buf bytes.Buffer
+		if err := WriteAnimation(context.Background(), &buf, a, m); err != nil {
+			t.Errorf("%s: WriteAnimation: %v", c.name, err)
+			continue
+		}
+		if r, err := Demux(buf.Bytes(), nil); err != nil || r.Flags != c.want {
+			t.Errorf("%s: the remux has flags %#x, %v; want %#x", c.name, r.Flags, err, c.want)
+		}
+		if err := checkRemux(c.data); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
 }
