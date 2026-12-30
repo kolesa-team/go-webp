@@ -174,9 +174,18 @@ func staticSplitCases(tb testing.TB) []staticEncodeCase {
 // helpers: a lossy frame is coded as a wavefront with at least one helper
 // after an analysis in two bands or more (of minBandMBs = 192 macroblocks
 // in internal/vp8enc), a lossless encode has the 1<<18 pixels or more
-// (minParallelPixels in internal/vp8lenc) of its parallel stages.
+// (minParallelPixels in internal/vp8lenc) of its parallel stages. The
+// wavefront helpers are counted at GOMAXPROCS 8, except on wasm, where
+// GOMAXPROCS is always 1 and a wavefront has no helper.
 func TestStaticSplitCases(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(8))
+	wavefront := runtime.GOMAXPROCS(0) >= 2
+	if !wavefront {
+		if runtime.GOARCH != "wasm" {
+			t.Fatalf("GOMAXPROCS = %d after GOMAXPROCS(8)", runtime.GOMAXPROCS(0))
+		}
+		t.Log("wasm runs on one thread: GOMAXPROCS is always 1, so the wavefront helpers are not counted")
+	}
 	for _, c := range staticSplitCases(t) {
 		b := c.src.Bounds()
 		if !c.threads || !c.o.ThreadLevel {
@@ -197,6 +206,9 @@ func TestStaticSplitCases(t *testing.T) {
 		}
 		if mbs := ((b.Dx() + 15) >> 4) * ((b.Dy() + 15) >> 4); mbs/192 < 2 {
 			t.Errorf("%s: %d macroblocks, one analysis band", c.name, mbs)
+		}
+		if !wavefront {
+			continue
 		}
 		if n := vp8enc.WavefrontHelpers(b.Dx(), b.Dy(), &vp8enc.Config{Method: cfg.Method, ThreadLevel: true}); n < 1 {
 			t.Errorf("%s: vp8enc.WavefrontHelpers = %d, want 1 or more", c.name, n)
