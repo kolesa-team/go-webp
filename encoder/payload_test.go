@@ -28,6 +28,7 @@ import (
 	"image"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -199,42 +200,118 @@ func testEncodeFrameSubImage(t *testing.T, canvasW, canvasH int, rect image.Rect
 	}
 }
 
-// checkFramePayload checks the payloads of encodeFrame: no headroom, the
-// chunk's signature, ALPH exactly when a lossy picture has alpha, and no
-// spare capacity beyond one byte (VP8) or the rounding of an allocation
-// (VP8L, ALPH).
+// checkFramePayload checks the payloads of encodeFrame (see
+// framePayloadError).
 func checkFramePayload(t *testing.T, name string, p payload, lossless, alpha bool) {
 	t.Helper()
+	if err := framePayloadError(p, lossless, alpha); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+}
+
+// framePayloadError checks the payloads of encodeFrame: no headroom, the
+// chunk's signature, ALPH exactly when a lossy picture has alpha, and the
+// spare capacity encodeFrame leaves: for VP8L no more than a copy of the
+// payload would have (the size class of its length) or one byte, for VP8
+// exactly one byte, for ALPH none.
+func framePayloadError(p payload, lossless, alpha bool) error {
 	if p.headroom != 0 {
-		t.Fatalf("%s: headroom %d, want 0", name, p.headroom)
+		return fmt.Errorf("headroom %d, want 0", p.headroom)
 	}
 	img := p.image()
 	if lossless {
 		if len(img) < 5 || img[0] != 0x2f {
-			t.Fatalf("%s: the payload does not start with the VP8L signature", name)
+			return errors.New("the payload does not start with the VP8L signature")
 		}
 		if got := img[4]&0x10 != 0; got != alpha {
-			t.Fatalf("%s: VP8L alpha bit %v, want %v", name, got, alpha)
+			return fmt.Errorf("VP8L alpha bit %v, want %v", got, alpha)
 		}
 		if p.alph != nil {
-			t.Fatalf("%s: a lossless frame has an ALPH payload", name)
+			return errors.New("a lossless frame has an ALPH payload")
 		}
-		if slack := cap(img) - len(img); slack > max(16, len(img)/8) {
-			t.Fatalf("%s: the VP8L payload keeps %d bytes of spare capacity (%d bytes long)", name, slack, len(img))
+		// encodeFrame copies the buffer when it has more than one spare
+		// byte; the copy's capacity is the allocator's rounding of the
+		// length, up to 8 KiB above 32 KiB.
+		if want := max(cap(slices.Clone(img)), len(img)+1); cap(img) > want {
+			return fmt.Errorf("the VP8L payload has capacity %d for %d bytes, more than a copy of it (%d)", cap(img), len(img), want)
 		}
-		return
+		return nil
 	}
 	if len(img) < 10 || img[3] != 0x9d || img[4] != 0x01 || img[5] != 0x2a {
-		t.Fatalf("%s: the payload does not start with a VP8 key frame", name)
+		return errors.New("the payload does not start with a VP8 key frame")
 	}
 	if cap(img) != len(img)+1 {
-		t.Fatalf("%s: the VP8 payload has capacity %d for %d bytes, want one spare byte", name, cap(img), len(img))
+		return fmt.Errorf("the VP8 payload has capacity %d for %d bytes, want one spare byte", cap(img), len(img))
 	}
 	if (p.alph != nil) != alpha {
-		t.Fatalf("%s: ALPH payload %v, want %v", name, p.alph != nil, alpha)
+		return fmt.Errorf("ALPH payload %v, want %v", p.alph != nil, alpha)
 	}
 	if cap(p.alph) != len(p.alph) {
-		t.Fatalf("%s: the ALPH payload has capacity %d for %d bytes", name, cap(p.alph), len(p.alph))
+		return fmt.Errorf("the ALPH payload has capacity %d for %d bytes", cap(p.alph), len(p.alph))
+	}
+	return nil
+}
+
+// TestFramePayloadCapacity checks the bound framePayloadError puts on the
+// spare capacity of a VP8L frame payload, which the tests of row 4.3 apply
+// to frames of every size: a payload trimmed as encodeFrame trims it, or
+// kept with one spare byte, passes at every length, including those where
+// the allocator rounds up by more than an eighth (just above a size class,
+// and above 32 KiB, where it rounds to 8 KiB), and the untrimmed buffer of
+// the lossless encoder fails.
+func TestFramePayloadCapacity(t *testing.T) {
+	vp8l := func(n, c int) payload {
+		b := make([]byte, n, c)
+		b[0], b[4] = 0x2f, 0
+		return payload{buf: b}
+	}
+	lengths := []int{
+		5, 4096, 21843, 24577, 28673, 32768, 32769, 33000, 35076, 36000,
+		40961, 43281, 50000, 57400, 59096, 65537, 1 << 20,
+	}
+	for n := 5; n < 70000; n += 997 {
+		lengths = append(lengths, n)
+	}
+	for _, n := range lengths {
+		// encodeFrame's trim, and the buffer it keeps.
+		if err := framePayloadError(payload{buf: slices.Clone(vp8l(n, 2*n).buf)}, true, false); err != nil {
+			t.Errorf("trimmed to %d bytes: %v", n, err)
+		}
+		if err := framePayloadError(vp8l(n, n+1), true, false); err != nil {
+			t.Errorf("%d bytes with one spare: %v", n, err)
+		}
+		// The encoder's buffer, sized from an estimate.
+		trimmed := cap(slices.Clone(vp8l(n, n).buf))
+		if err := framePayloadError(vp8l(n, max(trimmed, n+1)+1), true, false); err == nil {
+			t.Errorf("%d bytes, capacity %d: no error", n, max(trimmed, n+1)+1)
+		}
+	}
+
+	// A frame whose trimmed payload keeps more than an eighth of its
+	// length: the 180x150 rectangle at the origin of frameCanvas(300, 290,
+	// false, 1), 21843 bytes in a buffer of 32768, trimmed to 24576.
+	o, err := NewLosslessEncoderOptions(PresetDefault, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := o.GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := frameCanvas(300, 290, false, 1).SubImage(image.Rect(0, 0, 180, 150)).(*image.NRGBA)
+	p, err := encodeFrame(sub, c, nil)
+	if err != nil {
+		t.Fatalf("encodeFrame: %v", err)
+	}
+	checkFramePayload(t, "180x150 frame", p, true, false)
+	// The same payload before the trim.
+	raw, err := encodePayload(&payloadSource{img: sub, bounds: sub.Rect}, c, nil, 0)
+	if err != nil {
+		t.Fatalf("encodePayload: %v", err)
+	}
+	t.Logf("180x150 frame: %d bytes, capacity %d, %d trimmed", len(raw.buf), cap(raw.buf), cap(p.buf))
+	if err := framePayloadError(raw, true, false); err == nil {
+		t.Errorf("180x150 frame: no error before the trim (%d bytes, capacity %d)", len(raw.buf), cap(raw.buf))
 	}
 }
 
