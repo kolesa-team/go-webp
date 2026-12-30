@@ -1525,6 +1525,20 @@ func TestAnimationEncoderHeld(t *testing.T) {
 		metrics.Read(sample)
 		return int64(sample[0].Value.Uint64())
 	}
+	// above returns the live heap over base, measured up to twice more
+	// while it is over bound, at its lowest. Now and then (a few runs in a
+	// thousand, on an M5 Pro shared with other work) a measurement finds
+	// one or two canvases more than the next one does, with no other
+	// goroutine running. A collection never finds less than is reachable,
+	// so the lowest hides nothing the encoder holds; base is the lowest of
+	// three too, lest an inflated one hide a leak.
+	above := func(base, bound int64) int64 {
+		got := live() - base
+		for k := 0; got > bound && k < 2; k++ {
+			got = min(got, live()-base)
+		}
+		return got
+	}
 	defer debug.SetGCPercent(debug.SetGCPercent(100))
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
 	bg := corpusBackground(t, w, h)
@@ -1538,7 +1552,7 @@ func TestAnimationEncoderHeld(t *testing.T) {
 			o, _ = NewLosslessEncoderOptions(PresetDefault, 1)
 		}
 		o.Metadata = meta
-		base := live()
+		base := min(live(), live(), live())
 		e, err := NewAnimationEncoder(w, h, o, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1555,12 +1569,12 @@ func TestAnimationEncoderHeld(t *testing.T) {
 				payloads += int64(cap(f.Image) + cap(f.ALPH))
 			}
 			bound := 2*4*w*h + payloads + int64(len(meta.EXIF)) + int64(cap(e.frames))*int64(unsafe.Sizeof(e.frames[0])) + slack
-			if got := live() - base; got > bound {
+			if got := above(base, bound); got > bound {
 				t.Fatalf("lossless=%v, after %d frames: %d KiB live, want at most %d KiB", lossless, i+2, got>>10, bound>>10)
 			}
 		}
 		e.Release()
-		if got := live() - base; got > slack {
+		if got := above(base, slack); got > slack {
 			t.Errorf("lossless=%v: %d KiB still live after Release", lossless, got>>10)
 		}
 		runtime.KeepAlive(e)
