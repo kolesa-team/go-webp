@@ -723,13 +723,41 @@ func remuxOf(data []byte) (*Animation, *utils.Metadata) {
 	return a, &m
 }
 
+// remuxRefusal returns the error, without its status, that WriteAnimation
+// must return for a, the description of an animation that Demux takes
+// (remuxOf), or "" if it must take a. libwebp's demuxer takes two kinds
+// of lossy frame that its muxer or its decoder refuses, and so does Demux;
+// WriteAnimation refuses both:
+//   - an empty ALPH chunk, which decoders reject;
+//   - a 9-byte VP8 payload, whose padding byte completes the 10-byte frame
+//     header: the demuxer reads the header from the padded chunk
+//     (demux.c:233-236, webp_dec.c:375), libwebp's muxer from the payload
+//     alone (muxread.c:94), and VP8GetInfo refuses fewer than 10 bytes
+//     (vp8_dec.c:120). A VP8L header is 5 bytes: a padding byte cannot
+//     complete it, as a 4-byte payload has none.
+//
+// The first such frame gives the error, and within a frame the ALPH check
+// comes first, as in checkAnimFrame.
+func remuxRefusal(a *Animation) string {
+	for i, f := range a.Frames {
+		switch {
+		case f.Lossless:
+		case f.ALPH != nil && len(f.ALPH) == 0:
+			return fmt.Sprintf("frame %d: empty ALPH payload", i+1)
+		case len(f.Image) < vp8FrameHeaderSize:
+			return fmt.Sprintf("frame %d: invalid VP8 frame header", i+1)
+		}
+	}
+	return ""
+}
+
 // checkRemux checks mux∘demux on data: if Demux takes data as an
-// animation, WriteAnimation takes what Demux and MetadataChunks report
-// (but a frame with an empty ALPH chunk, which libwebp's demuxer takes and
-// its decoder rejects); it writes a file that demuxes to it, with the
-// frames, background, loop count and metadata of data; and the remux of
-// that file is that file. The alpha flag is set on the remux if data has
-// it, or a frame has alpha.
+// animation, WriteAnimation takes what Demux and MetadataChunks report,
+// or refuses it, before any write, with the error remuxRefusal gives; it
+// writes a file that demuxes to it, with the frames, background, loop
+// count and metadata of data; and the remux of that file is that file.
+// The alpha flag is set on the remux if data has it, or a frame has
+// alpha.
 func checkRemux(data []byte) error {
 	a, m := remuxOf(data)
 	if a == nil {
@@ -737,15 +765,17 @@ func checkRemux(data []byte) error {
 	}
 	var buf bytes.Buffer
 	if err := WriteAnimation(context.Background(), &buf, a, m); err != nil {
-		for i, f := range a.Frames {
-			if f.ALPH != nil && len(f.ALPH) == 0 {
-				if want := fmt.Sprintf("VP8_STATUS_INVALID_PARAM: frame %d: empty ALPH payload", i+1); err.Error() != want {
-					return fmt.Errorf("remux: %v, want %q", err, want)
-				}
-				return nil
-			}
+		want := remuxRefusal(a)
+		if want == "" {
+			return fmt.Errorf("remux: %v", err)
 		}
-		return fmt.Errorf("remux: %v", err)
+		if want = "VP8_STATUS_INVALID_PARAM: " + want; err.Error() != want || buf.Len() != 0 {
+			return fmt.Errorf("remux: %v after %d bytes, want %q before any", err, buf.Len(), want)
+		}
+		return nil
+	}
+	if want := remuxRefusal(a); want != "" {
+		return fmt.Errorf("remux: WriteAnimation takes the animation, want %q", want)
 	}
 	if err := checkMuxDemux(a, m, buf.Bytes()); err != nil {
 		return fmt.Errorf("remux: %v", err)
@@ -756,6 +786,85 @@ func checkRemux(data []byte) error {
 		return fmt.Errorf("the remux of the remux differs: %v\n%x\n%x", err, again.Bytes(), buf.Bytes())
 	}
 	return nil
+}
+
+// remuxRefusalCase is an animation that Demux takes and WriteAnimation,
+// given what Demux reports of it, refuses with err (remuxRefusal).
+type remuxRefusalCase struct {
+	name string
+	data []byte
+	err  string
+}
+
+// remuxRefusals returns animations of the two kinds of frame that
+// remuxRefusal names, on dmxAnim's 4×4 canvas, two frames each. They are
+// among demuxInputs, so the demuxer's sweep and fuzzer and
+// TestWriteAnimationRemux run checkRemux on them.
+func remuxRefusals() []remuxRefusalCase {
+	// A 4×4 VP8 payload of 9 bytes: its padding byte, 0, is the high
+	// byte of the frame's height.
+	vp8x9 := chunkSized("VP8 ", 9, vp8Of(4, 4)...)
+	alph0 := metaChunk("ALPH", nil)
+	return []remuxRefusalCase{
+		{"vp8_9_bytes", dmxAnim(anmfOf(0, 0, 4, 4, 100, 0, vp8x9), dmxF(0, 0)), "frame 1: invalid VP8 frame header"},
+		{"vp8_9_bytes_alph", dmxAnim(dmxF(0, 0), anmfOf(0, 0, 4, 4, 100, 0, dmxA1, vp8x9)), "frame 2: invalid VP8 frame header"},
+		{"alph_empty", dmxAnim(dmxF(0, 0), anmfOf(0, 0, 1, 1, 50, 2, alph0, dmxV1)), "frame 2: empty ALPH payload"},
+		{"alph_empty_vp8_9_bytes", dmxAnim(anmfOf(0, 0, 4, 4, 100, 0, alph0, vp8x9), anmfOf(0, 0, 1, 1, 50, 2, alph0, dmxV1)), "frame 1: empty ALPH payload"},
+		{"vp8_9_bytes_then_alph_empty", dmxAnim(anmfOf(0, 0, 4, 4, 100, 0, vp8x9), anmfOf(0, 0, 1, 1, 50, 2, alph0, dmxV1)), "frame 1: invalid VP8 frame header"},
+	}
+}
+
+// TestWriteAnimationRemuxRefusals checks the animations of remuxRefusals:
+// Demux takes them, as libwebp's demuxer does (TestInteropRemuxRefusals),
+// WriteAnimation refuses what Demux reports of them with the expected
+// error and writes nothing, and checkRemux passes them. remuxRefusal
+// names that error, and no other: none for frames the writer takes, a
+// short VP8L payload among them.
+func TestWriteAnimationRemuxRefusals(t *testing.T) {
+	for _, c := range remuxRefusals() {
+		d, err := Demux(c.data, nil)
+		if err != nil || d.FrameCount != 2 {
+			t.Errorf("%s: Demux: %d frames, %v; want 2", c.name, d.FrameCount, err)
+			continue
+		}
+		if err := checkDemux(c.data); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		a, m := remuxOf(c.data)
+		var w countWriter
+		if err := WriteAnimation(context.Background(), &w, a, m); code(err) != utils.Vp8StatusInvalidParam || err.Error() != "VP8_STATUS_INVALID_PARAM: "+c.err || w.writes != 0 {
+			t.Errorf("%s: WriteAnimation: %v after %d writes, want %q before any", c.name, err, w.writes, c.err)
+		}
+		if got := remuxRefusal(a); got != c.err {
+			t.Errorf("%s: remuxRefusal %q, want %q", c.name, got, c.err)
+		}
+		if err := checkRemux(c.data); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	// remuxRefusal of edits of muxAnimBase, and WriteAnimation's error.
+	for _, tt := range []struct {
+		name        string
+		edit        func(f1, f2 *AnimFrame)
+		want, write string
+	}{
+		{"base", func(f1, f2 *AnimFrame) {}, "", ""},
+		{"VP8 of 10 bytes", func(f1, f2 *AnimFrame) { f2.Image = vp8Of(4, 5) }, "", ""},
+		{"VP8 of 9 bytes", func(f1, f2 *AnimFrame) { f2.Image = vp8Of(4, 5)[:9] }, "frame 2: invalid VP8 frame header", "frame 2: invalid VP8 frame header"},
+		{"VP8 of 9 bytes, empty ALPH", func(f1, f2 *AnimFrame) { f2.Image, f2.ALPH = vp8Of(4, 5)[:9], []byte{} }, "frame 2: empty ALPH payload", "frame 2: empty ALPH payload"},
+		// Demux never reports one: a VP8L header is 5 bytes.
+		{"VP8L of 4 bytes", func(f1, f2 *AnimFrame) { f1.Image = f1.Image[:4] }, "", "frame 1: invalid VP8L header"},
+	} {
+		a := muxAnimBase()
+		tt.edit(&a.Frames[0], &a.Frames[1])
+		if got := remuxRefusal(a); got != tt.want {
+			t.Errorf("remuxRefusal of %s: %q, want %q", tt.name, got, tt.want)
+		}
+		err := WriteAnimation(context.Background(), io.Discard, a, nil)
+		if want := "VP8_STATUS_INVALID_PARAM: " + tt.write; tt.write == "" && err != nil || tt.write != "" && (err == nil || err.Error() != want) {
+			t.Errorf("WriteAnimation of %s: %v, want %q", tt.name, err, tt.write)
+		}
+	}
 }
 
 // TestWriteAnimationRemux checks mux∘demux on the animations among the

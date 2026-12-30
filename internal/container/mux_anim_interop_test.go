@@ -574,6 +574,51 @@ func TestInteropWriteAnimationRemux(t *testing.T) {
 	t.Logf("%d fixtures remuxed; changed: %s", remuxed, strings.Join(changed, ", "))
 }
 
+// TestInteropRemuxRefusals checks the animations of remuxRefusals, which
+// Demux takes and WriteAnimation refuses to remux, against libwebp 1.6.0.
+// Its demuxer takes each one as Demux does (anim_raw reports the same
+// canvas, flags and frames), and webpinfo finds no error in the container.
+// Its muxer (webpmux -info) refuses those with a 9-byte VP8 payload, as
+// WriteAnimation does, and takes the others, whose fault is an empty ALPH
+// chunk. Its decoder fails on the frame that WriteAnimation refuses, so
+// the refusal loses no frame that libwebp decodes.
+func TestInteropRemuxRefusals(t *testing.T) {
+	bin := demuxAnimRaw(t)
+	webpmux := muxTool(t, "WEBPMUX", "webpmux")
+	webpinfo := muxTool(t, "WEBPINFO", "webpinfo")
+	dir := t.TempDir()
+	short := 0
+	for _, c := range remuxRefusals() {
+		want := libwebpDemux(t, bin, c.data)
+		if got := demuxLines(c.data); want == nil || strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: Demux:\n%s\nlibwebp 1.6.0:\n%s", c.name, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		if w := webpinfoWarnings(t, webpinfo, dir, c.data, false); len(w) != 0 {
+			t.Errorf("%s: webpinfo warnings %q", c.name, w)
+		}
+		a, _ := remuxOf(c.data)
+		vp8x9 := slices.ContainsFunc(a.Frames, func(f AnimFrame) bool { return !f.Lossless && len(f.Image) == vp8FrameHeaderSize-1 })
+		info, err := exec.Command(webpmux, "-info", filepath.Join(dir, "webpinfo.webp")).CombinedOutput()
+		if refused := strings.Contains(string(info), "Failed to create mux object"); refused != vp8x9 || refused != (err != nil) {
+			t.Errorf("%s: webpmux -info: %v\n%s\nwant it to refuse the file: %v", c.name, err, info, vp8x9)
+		}
+		if vp8x9 {
+			short++
+		}
+		var n int
+		if _, err := fmt.Sscanf(c.err, "frame %d:", &n); err != nil {
+			t.Fatalf("%s: %q: %v", c.name, c.err, err)
+		}
+		lines, _ := animRaw(t, bin, dir, c.data)
+		if last := lines[len(lines)-1]; last != fmt.Sprintf("getnext_error %d", n-1) {
+			t.Errorf("%s: anim_raw ends with %q, want the decoder to fail on frame %d (getnext_error %d)", c.name, last, n, n-1)
+		}
+	}
+	if n := len(remuxRefusals()); short != 4 || n-short != 1 {
+		t.Errorf("%d of %d animations with a 9-byte VP8 payload, want 4 of 5", short, n)
+	}
+}
+
 // TestInteropWriteAnimationLimits checks the animations of
 // TestWriteAnimation, canvases and offsets at the limits included, with
 // webpinfo and webpmux -info, which do not decode them: webpinfo finds no

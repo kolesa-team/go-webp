@@ -601,11 +601,15 @@ func b2i(b bool) int {
 }
 
 // demuxInputs returns the inputs the reference checks run on: the verdict
-// table, the fixtures of this package and the animated ones of the
-// decoder.
+// table, the animations that WriteAnimation refuses to remux
+// (remuxRefusals), the fixtures of this package and the animated ones of
+// the decoder.
 func demuxInputs(t testing.TB) [][]byte {
 	var inputs [][]byte
 	for _, c := range demuxCases() {
+		inputs = append(inputs, c.data)
+	}
+	for _, c := range remuxRefusals() {
 		inputs = append(inputs, c.data)
 	}
 	for _, glob := range []string{"testdata/*.webp", filepath.Join(animFixtureDir, "*.webp")} {
