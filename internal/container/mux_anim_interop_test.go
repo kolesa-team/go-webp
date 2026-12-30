@@ -338,28 +338,46 @@ func animRaw(t *testing.T, bin, dir string, data []byte) ([]string, [][]byte) {
 	return lines, canvases
 }
 
-// webpinfoWarnings runs webpinfo -diag on data, which must find no error,
-// and returns its warnings.
-func webpinfoWarnings(t *testing.T, webpinfo, dir string, data []byte) []string {
+// webpinfoWarnings runs webpinfo on data, which must find no error, and
+// returns its warnings. webpinfo runs twice: with -quiet -diag, it must
+// exit with 0 and print nothing but the warnings, on stderr; with -diag,
+// and -bitstream_info if bitstream is set (to parse the headers of the
+// frames' ALPH, VP8 and VP8L chunks too), it must print "No error
+// detected.", the same warnings, and their number.
+func webpinfoWarnings(t *testing.T, webpinfo, dir string, data []byte, bitstream bool) []string {
 	t.Helper()
 	in := filepath.Join(dir, "webpinfo.webp")
 	if err := os.WriteFile(in, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(webpinfo, "-diag", in)
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil || !strings.Contains(stdout.String(), "\nNo error detected.\n") {
-		t.Fatalf("webpinfo: %v\n%s\n%s", err, stdout.Bytes(), stderr.Bytes())
+	run := func(args ...string) (stdout, stderr string, err error) {
+		var o, e bytes.Buffer
+		cmd := exec.Command(webpinfo, append(args, in)...)
+		cmd.Stdout, cmd.Stderr = &o, &e
+		err = cmd.Run()
+		return o.String(), e.String(), err
+	}
+	stdout, stderr, err := run("-quiet", "-diag")
+	if err != nil || stdout != "" {
+		t.Fatalf("webpinfo -quiet -diag: %v\n%s\n%s", err, stdout, stderr)
 	}
 	var warnings []string
-	for _, line := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
 		if line != "" {
 			warnings = append(warnings, line)
 		}
 	}
-	if n := len(warnings); n > 0 && !strings.Contains(stdout.String(), fmt.Sprintf("\nThere were %d warning(s).\n", n)) {
-		t.Fatalf("webpinfo: %d warnings on stderr, but\n%s", n, stdout.Bytes())
+	args := []string{"-diag"}
+	if bitstream {
+		args = append(args, "-bitstream_info")
+	}
+	stdout, stderr2, err := run(args...)
+	if err != nil || !strings.Contains(stdout, "\nNo error detected.\n") || stderr2 != stderr {
+		t.Fatalf("webpinfo %s: %v\n%s\n%s", strings.Join(args, " "), err, stdout, stderr2)
+	}
+	if n := len(warnings); n > 0 && !strings.Contains(stdout, fmt.Sprintf("\nThere were %d warning(s).\n", n)) ||
+		n == 0 && strings.Contains(stdout, " warning(s).") {
+		t.Fatalf("webpinfo: %d warnings on stderr, but\n%s", n, stdout)
 	}
 	return warnings
 }
@@ -407,7 +425,7 @@ func TestInteropWriteAnimation(t *testing.T) {
 			want = []string{"Warning: Alpha flag is set with no alpha data present."}
 			forced++
 		}
-		if got := webpinfoWarnings(t, webpinfo, dir, data); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		if got := webpinfoWarnings(t, webpinfo, dir, data, true); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("%s: webpinfo warnings %q, want %q", name, got, want)
 		}
 
@@ -455,7 +473,7 @@ func TestInteropWriteAnimation(t *testing.T) {
 		if err := WriteAnimation(context.Background(), &buf, &big, nil); err != nil {
 			t.Fatal(err)
 		}
-		if got := webpinfoWarnings(t, webpinfo, dir, buf.Bytes()); len(got) != len(want) {
+		if got := webpinfoWarnings(t, webpinfo, dir, buf.Bytes(), true); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("%s on a %dx%d canvas: webpinfo warnings %q, want %q", name, big.Width, big.Height, got, want)
 		}
 		lines, bigCanvases := animRaw(t, animRawBin, dir, buf.Bytes())
@@ -526,7 +544,7 @@ func TestInteropWriteAnimationRemux(t *testing.T) {
 			t.Errorf("%s: %v", m.name, err)
 			continue
 		}
-		if w := webpinfoWarnings(t, webpinfo, dir, buf.Bytes()); len(w) != 0 {
+		if w := webpinfoWarnings(t, webpinfo, dir, buf.Bytes(), true); len(w) != 0 {
 			t.Errorf("%s: webpinfo warnings %q", m.name, w)
 		}
 		lines, canvases := animRaw(t, animRawBin, dir, buf.Bytes())
@@ -580,7 +598,7 @@ func TestInteropWriteAnimationLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			name := fmt.Sprintf("animation %d (%dx%d, %d frames)", i, a.Width, a.Height, len(a.Frames))
-			if got := webpinfoWarnings(t, webpinfo, dir, buf.Bytes()); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			if got := webpinfoWarnings(t, webpinfo, dir, buf.Bytes(), false); strings.Join(got, "\n") != strings.Join(want, "\n") {
 				t.Errorf("%s: webpinfo warnings %q, want %q", name, got, want)
 			}
 			info, err := exec.Command(webpmux, "-info", filepath.Join(dir, "webpinfo.webp")).CombinedOutput()
