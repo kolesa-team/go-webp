@@ -426,6 +426,33 @@ func TestMemoryLimit(t *testing.T) {
 	}
 }
 
+// TestMemoryLimitOnGC checks that garbage collections, too, have the
+// default budget follow a lower Go memory limit after limitRefresh, and
+// empty the pools when they hold more than the new budget, without any
+// further call.
+func TestMemoryLimitOnGC(t *testing.T) {
+	fresh(t, -1, time.Hour)
+	prevML := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(prevML)
+	debug.SetMemoryLimit(64 << 20)
+	SetLimit(-1)
+	var p Pool[byte]
+	p.Put(make([]byte, 6<<20))
+	if Limit() != 8<<20 || Retained() != 6<<20 {
+		t.Fatalf("with a 64 MiB memory limit: Limit = %d, Retained = %d", Limit(), Retained())
+	}
+	debug.SetMemoryLimit(32 << 20)
+	limitAt.Store(now() - limitRefresh)
+	deadline := time.Now().Add(10 * time.Second)
+	for Limit() != 4<<20 || Retained() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("after collections in 10 s: Limit = %d, Retained = %d", Limit(), Retained())
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // The tests below cover a Put during which the budget is lowered. A Put
 // first reserves the object's bytes under the budget it read (reserve),
 // then adds the object with the lock of its pool or list held, where it
