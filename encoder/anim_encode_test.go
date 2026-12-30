@@ -1091,8 +1091,11 @@ func TestNewAnimationEncoderErrors(t *testing.T) {
 		a    *AnimationOptions
 	}{
 		{"width 0", 0, 10, nil, nil},
+		{"width 16384", 16384, 10, nil, nil},
+		{"height 0", 10, 0, nil, nil},
 		{"height 16384", 10, 16384, nil, nil},
 		{"negative", -1, 10, nil, nil},
+		{"negative height", 10, -1, nil, nil},
 		{"TargetSize", 10, 10, target, nil},
 		{"TargetPsnr", 10, 10, psnr, nil},
 		{"Method", 10, 10, bad, nil},
