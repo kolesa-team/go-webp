@@ -350,7 +350,9 @@ func muxAnimTests() []*Animation {
 	wide := &Animation{Width: 1 << 24, Height: 1, Frames: []AnimFrame{{X: 1<<24 - 2, Width: 1, Height: 1, Lossless: true, Image: dmxVP8L1}}}
 	tall := &Animation{Width: 3, Height: 1 << 24, Frames: []AnimFrame{{Y: 1<<24 - 4, Width: 3, Height: 4, Image: vp8Of(3, 4)}}}
 	area := &Animation{Width: 1 << 24, Height: 255, Frames: []AnimFrame{{X: 1<<24 - 16384, Y: 254, Width: 16384, Height: 1, Lossless: true, Image: vp8lOf(16384, 1, false)}}}
-	return []*Animation{one, muxAnimBase(), mixed, opaque, forced, wide, tall, area}
+	// The largest area, 2^32 - 1 pixels (65537 × 65535).
+	maxArea := &Animation{Width: 65537, Height: 65535, Frames: []AnimFrame{{X: 65536, Y: 65534, Width: 1, Height: 1, Image: dmxVP81}}}
+	return []*Animation{one, muxAnimBase(), mixed, opaque, forced, wide, tall, area, maxArea}
 }
 
 // TestWriteAnimation checks the files WriteAnimation writes against
@@ -477,6 +479,9 @@ func TestWriteAnimationInvalid(t *testing.T) {
 		{"canvas width 0", func(a *Animation, f1, f2 *AnimFrame) { a.Width = 0 }, "invalid canvas dimensions"},
 		{"canvas height 0", func(a *Animation, f1, f2 *AnimFrame) { a.Height = 0 }, "invalid canvas dimensions"},
 		{"canvas width -1", func(a *Animation, f1, f2 *AnimFrame) { a.Width = -1 }, "invalid canvas dimensions"},
+		{"canvas 1×1", func(a *Animation, f1, f2 *AnimFrame) {
+			a.Width, a.Height, a.Frames = 1, 1, []AnimFrame{{Width: 1, Height: 1, Lossless: true, Image: dmxVP8L1}}
+		}, ""},
 		{"canvas width 2^24", func(a *Animation, f1, f2 *AnimFrame) { a.Width = 1 << 24 }, ""},
 		{"canvas width 2^24+1", func(a *Animation, f1, f2 *AnimFrame) { a.Width = 1<<24 + 1 }, "invalid canvas dimensions"},
 		{"canvas height 2^24", func(a *Animation, f1, f2 *AnimFrame) { a.Height = 1 << 24 }, ""},
@@ -486,6 +491,9 @@ func TestWriteAnimationInvalid(t *testing.T) {
 		{"canvas 2^24×256", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 1<<24, 256 }, "canvas too large"},
 		{"canvas 65536×65535", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 65536, 65535 }, ""},
 		{"canvas 65536×65536", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 65536, 65536 }, "canvas too large"},
+		// The area at its boundary: 2^32 - 1 and 2^32 + 1 pixels.
+		{"canvas 65537×65535", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 65537, 65535 }, ""},
+		{"canvas 641×6700417", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 641, 6700417 }, "canvas too large"},
 		{"canvas 2^24×2^24", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height = 1<<24, 1<<24 }, "canvas too large"},
 		{"loop 0", func(a *Animation, f1, f2 *AnimFrame) { a.LoopCount = 0 }, ""},
 		{"loop 65535", func(a *Animation, f1, f2 *AnimFrame) { a.LoopCount = 65535 }, ""},
