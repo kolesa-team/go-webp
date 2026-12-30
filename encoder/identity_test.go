@@ -150,6 +150,8 @@ var fileIdentity = []string{
 	"215f8251fff1b6fd", // 29 *image.YCbCr 4:2:0 704x480 lossy
 	"76ee8d578aa85747", // 30 opaque *image.NYCbCrA 704x480 lossy
 	"158d32129dd6c0ff", // 31 *image.NYCbCrA with alpha 520x512 lossless
+	"1a7aad97126b46b1", // 32 *image.NRGBA with alpha 272x256, Preprocessing 1
+	"0cce9ed72089200b", // 33 *image.NYCbCrA with alpha 272x256, Preprocessing 1
 }
 
 // fileIdentityCase is a source picture and the options it is encoded with,
@@ -311,9 +313,10 @@ func fileIdentityCases(t testing.TB) []fileIdentityCase {
 	// lossless configurations. Partitions apply for Method >= 3 with
 	// LowMemory only. ImageHint (graph) and LowMemory change the lossless
 	// encodes of some palette pictures only: the seeds and the block sizes
-	// of the two below were picked so that they do. (Preprocessing 1, the
-	// smoothing of the segment map, changes no byte of these pictures, and
-	// the lossy encoder ignores ImageHint.)
+	// of the two below were picked so that they do. (Preprocessing 1, bit 0,
+	// the smoothing of the segment map, changes no byte of this picture:
+	// cases 32 and 33 pin it at 272x256. The lossy encoder ignores
+	// ImageHint.)
 	lossless := func() *Options {
 		o, err := NewLosslessEncoderOptions(PresetDefault, 2)
 		if err != nil {
@@ -462,6 +465,32 @@ func fileIdentityCases(t testing.TB) []fileIdentityCase {
 		}
 	}
 	cases = append(cases, fileIdentityCase{name: "*image.NYCbCrA with alpha 520x512 lossless", src: alphaA, opts: losslessThreads, oneShot: true, long: true})
+
+	// Preprocessing 1 (bit 0, the smoothing of the segment map), the one
+	// bit that reaches the encoder through the vp8enc configuration only
+	// (bits 1 and 2 also change the conversion of an *image.NRGBA:
+	// dithering and sharp YUV). It changes no byte of the 80x35 picture
+	// above but does change those of the 272x256 pictures with alpha, an
+	// *image.NRGBA converted to Y'CbCr and an *image.NYCbCrA coded from
+	// its planes, with and without ThreadLevel.
+	var smooth []*Options
+	for _, thread := range []bool{false, true} {
+		o := lossy()
+		o.Preprocessing, o.ThreadLevel = 1, thread
+		smooth = append(smooth, o)
+	}
+	srcOf := func(name string) image.Image {
+		for _, c := range cases {
+			if c.name == name {
+				return c.src
+			}
+		}
+		t.Fatalf("no case %q", name)
+		return nil
+	}
+	cases = append(cases,
+		fileIdentityCase{name: "*image.NRGBA with alpha 272x256, Preprocessing 1", src: srcOf("*image.NRGBA with alpha 272x256 lossy"), opts: smooth},
+		fileIdentityCase{name: "*image.NYCbCrA with alpha 272x256, Preprocessing 1", src: srcOf("*image.NYCbCrA with alpha 272x256 lossy"), opts: smooth})
 	return cases
 }
 
