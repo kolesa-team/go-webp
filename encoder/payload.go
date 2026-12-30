@@ -218,8 +218,9 @@ func encodeLossyPayload(src *payloadSource, c *Config, interrupt func() bool, he
 // The payloads are kept until the animation is written, so they take no
 // more memory than their length (plus the rounding of the allocation):
 // the buffer of the lossless encoder, sized from an estimate, is copied
-// when it has spare capacity. The VP8 payload has one byte of it (room
-// for a padding byte), and the ALPH payload none.
+// (a reslice would keep it alive) unless its spare capacity is a single
+// byte, room for a padding byte. The VP8 payload has that one byte too,
+// and the ALPH payload none.
 func encodeFrame(img *image.NRGBA, c *Config, interrupt func() bool) (payload, error) {
 	if !validDimensions(img.Rect) {
 		return payload{}, fmt.Errorf("bad dimension %dx%d", img.Rect.Dx(), img.Rect.Dy())

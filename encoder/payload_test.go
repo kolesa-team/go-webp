@@ -227,9 +227,10 @@ func checkFramePayload(t *testing.T, name string, p payload, lossless, alpha boo
 
 // framePayloadError checks the payloads of encodeFrame: no headroom, the
 // chunk's signature, ALPH exactly when a lossy picture has alpha, and the
-// spare capacity encodeFrame leaves: for VP8L no more than a copy of the
-// payload would have (the size class of its length) or one byte, for VP8
-// exactly one byte, for ALPH none.
+// spare capacity encodeFrame leaves: for VP8L either exactly one byte (the
+// lossless encoder's buffer, kept) or exactly what a copy of the payload
+// has (the size class of its length), for VP8 exactly one byte, for ALPH
+// none.
 func framePayloadError(p payload, lossless, alpha bool) error {
 	if p.headroom != 0 {
 		return fmt.Errorf("headroom %d, want 0", p.headroom)
@@ -245,11 +246,16 @@ func framePayloadError(p payload, lossless, alpha bool) error {
 		if p.alph != nil {
 			return errors.New("a lossless frame has an ALPH payload")
 		}
-		// encodeFrame copies the buffer when it has more than one spare
-		// byte; the copy's capacity is the allocator's rounding of the
-		// length, up to 8 KiB above 32 KiB.
-		if want := max(cap(slices.Clone(img)), len(img)+1); cap(img) > want {
-			return fmt.Errorf("the VP8L payload has capacity %d for %d bytes, more than a copy of it (%d)", cap(img), len(img), want)
+		// The lossless encoder leaves at least one spare byte, and
+		// encodeFrame keeps its buffer only when it has exactly one: it
+		// copies the others, and the copy's capacity is the allocator's
+		// rounding of the length, up to 8 KiB above 32 KiB. Any other
+		// capacity is a buffer neither kept nor copied, such as a reslice
+		// to the length, which keeps the encoder's whole array (sized
+		// from an estimate) alive. Only a reslice whose length is a size
+		// class looks like a copy here.
+		if c, copied := cap(img), cap(slices.Clone(img)); c != len(img)+1 && c != copied {
+			return fmt.Errorf("the VP8L payload has capacity %d for %d bytes, neither a copy's (%d) nor one spare byte", c, len(img), copied)
 		}
 		return nil
 	}
@@ -268,13 +274,14 @@ func framePayloadError(p payload, lossless, alpha bool) error {
 	return nil
 }
 
-// TestFramePayloadCapacity checks the bound framePayloadError puts on the
-// spare capacity of a VP8L frame payload, which the tests of row 4.3 apply
-// to frames of every size: a payload trimmed as encodeFrame trims it, or
-// kept with one spare byte, passes at every length, including those where
-// the allocator rounds up by more than an eighth (just above a size class,
-// and above 32 KiB, where it rounds to 8 KiB), and the untrimmed buffer of
-// the lossless encoder fails.
+// TestFramePayloadCapacity checks the capacities framePayloadError allows
+// a VP8L frame payload, which the tests of row 4.3 apply to frames of
+// every size: a payload trimmed as encodeFrame trims it, or kept with one
+// spare byte, passes at every length, including those where the allocator
+// rounds up by more than an eighth (just above a size class, and above
+// 32 KiB, where it rounds to 8 KiB); the untrimmed buffer of the lossless
+// encoder fails, and so does a buffer neither kept nor copied: resliced to
+// its length, or kept with two spare bytes.
 func TestFramePayloadCapacity(t *testing.T) {
 	vp8l := func(n, c int) payload {
 		b := make([]byte, n, c)
@@ -300,6 +307,17 @@ func TestFramePayloadCapacity(t *testing.T) {
 		trimmed := cap(slices.Clone(vp8l(n, n).buf))
 		if err := framePayloadError(vp8l(n, max(trimmed, n+1)+1), true, false); err == nil {
 			t.Errorf("%d bytes, capacity %d: no error", n, max(trimmed, n+1)+1)
+		}
+		// Neither kept nor copied: resliced to the length (whatever
+		// array it keeps alive), or kept with two spare bytes. Unless a
+		// copy would have the same capacity.
+		for _, c := range []int{n, n + 2} {
+			if c == trimmed {
+				continue
+			}
+			if err := framePayloadError(vp8l(n, c), true, false); err == nil {
+				t.Errorf("%d bytes, capacity %d (a copy's is %d): no error", n, c, trimmed)
+			}
 		}
 	}
 
@@ -328,6 +346,12 @@ func TestFramePayloadCapacity(t *testing.T) {
 	t.Logf("180x150 frame: %d bytes, capacity %d, %d trimmed", len(raw.buf), cap(raw.buf), cap(p.buf))
 	if err := framePayloadError(raw, true, false); err == nil {
 		t.Errorf("180x150 frame: no error before the trim (%d bytes, capacity %d)", len(raw.buf), cap(raw.buf))
+	}
+	// The same buffer resliced to its length instead of copied.
+	resliced := raw
+	resliced.buf = raw.buf[:len(raw.buf):len(raw.buf)]
+	if err := framePayloadError(resliced, true, false); err == nil {
+		t.Errorf("180x150 frame: no error for the buffer resliced to its %d bytes", len(raw.buf))
 	}
 }
 
