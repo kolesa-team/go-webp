@@ -23,6 +23,7 @@ package encoder
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -412,11 +413,13 @@ func TestEncodeFrameErrors(t *testing.T) {
 // reads its picture only until it returns (an animation's AddFrame lets
 // the caller reuse the frame once it has returned), when the alpha plane
 // is coded on a helper goroutine (ThreadLevel): on success, on a failure
-// or a panic of the VP8 frame, on cancellation and on a panic of the
-// helper. The helper reads the whole picture again some time after it has
-// been told to stop, and records whether encodeFrame has returned by then;
-// right after it returns, the test overwrites the canvas, which the race
-// detector reports if the helper is still reading it.
+// or a panic of the VP8 frame, on cancellation (while the frame is coded,
+// or once it is, when the helper must see the caller's interrupt itself)
+// and on a panic of the helper. The helper reads the whole picture again
+// some time after it has been told to stop, and records whether
+// encodeFrame has returned by then; right after it returns, the test
+// overwrites the canvas, which the race detector reports if the helper is
+// still reading it.
 func TestEncodeFrameNoLateRead(t *testing.T) {
 	checkNoLeak(t)
 	defer restoreHooks()
@@ -435,7 +438,10 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 		// vp8 codes the frame once the alpha helper has started.
 		vp8         func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, cancel *atomic.Bool) ([]byte, error)
 		alphaPanics bool
-		check       func(err error, recovered any) error
+		// mustStop: the helper must be told to stop before encodeFrame
+		// returns (it waits 10 s for that, not 200 ms).
+		mustStop bool
+		check    func(err error, recovered any) error
 	}{
 		{
 			name: "success",
@@ -475,6 +481,24 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 			},
 		},
 		{
+			// The frame is coded when the encode is canceled: only the
+			// caller's interrupt, polled by the helper, can stop the
+			// alpha plane before it is coded in full.
+			name: "canceled after the frame",
+			vp8: func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int, cancel *atomic.Bool) ([]byte, error) {
+				b, err := vp8enc.EncodeWithHeadroom(pic, cfg, headroom)
+				cancel.Store(true)
+				return b, err
+			},
+			mustStop: true,
+			check: func(err error, v any) error {
+				if !interrupted(err) || v != nil {
+					return fmt.Errorf("error %v, panic %v, want an interruption", err, v)
+				}
+				return nil
+			},
+		},
+		{
 			name: "vp8 panic",
 			vp8: func(*vp8enc.Picture, *vp8enc.Config, int, *atomic.Bool) ([]byte, error) {
 				panic("vp8 boom")
@@ -503,7 +527,7 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			canvas := frameCanvas(300, 290, true, 3)
 			sub := canvas.SubImage(frameRect).(*image.NRGBA)
-			var cancel, returned, late atomic.Bool
+			var cancel, returned, late, told atomic.Bool
 			started, helperDone := make(chan struct{}), make(chan struct{})
 			alphaEncode = func(src alphaSource, c *Config, interrupt func() bool, gates alphaGates) (b []byte, err error) {
 				defer close(helperDone)
@@ -514,10 +538,17 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 				if tc.name == "success" || tc.alphaPanics {
 					b, err = encodeAlpha(src, c, interrupt, gates)
 				} else {
-					// Until told to stop, or for 200 ms if encodeFrame
-					// returns without telling it.
-					for deadline := time.Now().Add(200 * time.Millisecond); !interrupt() && time.Now().Before(deadline); {
-						time.Sleep(time.Millisecond)
+					// Until told to stop, or for 200 ms (10 s if it must
+					// be told) if encodeFrame returns without telling it.
+					wait := 200 * time.Millisecond
+					if tc.mustStop {
+						wait = 10 * time.Second
+					}
+					for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+						if interrupt() {
+							told.Store(true)
+							break
+						}
 					}
 					err = errAlphaInterrupted
 				}
@@ -567,6 +598,12 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 			if e := tc.check(err, v); e != nil {
 				t.Fatal(e)
 			}
+			if n := workers.InUse(); n != 0 {
+				t.Fatalf("workers.InUse() = %d after encodeFrame returned, want 0", n)
+			}
+			if tc.mustStop && !told.Load() {
+				t.Fatal("the alpha helper was not told to stop: it does not poll the caller's interrupt")
+			}
 			select {
 			case <-helperDone:
 			case <-time.After(10 * time.Second):
@@ -576,6 +613,58 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 				t.Fatal("the alpha helper read the picture after encodeFrame returned")
 			}
 		})
+	}
+}
+
+// TestEncodeContextCancelAfterFrame is the "canceled after the frame" case
+// of TestEncodeFrameNoLateRead for the Encoder: once the VP8 frame of a
+// lossy picture with alpha is coded, the alpha plane coded on a helper
+// (ThreadLevel) is all that is left, and only the context, which the
+// helper polls, can stop it. EncodeContext must then return
+// context.Canceled without waiting for the whole plane, write nothing and
+// leave no helper behind.
+func TestEncodeContextCancelAfterFrame(t *testing.T) {
+	checkNoLeak(t)
+	defer restoreHooks()
+	e := lossyAlphaEncoder(t, true)
+	defer e.Release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	var told atomic.Bool
+	alphaEncode = func(_ alphaSource, _ *Config, interrupt func() bool, _ alphaGates) ([]byte, error) {
+		if !onHelperGoroutine() {
+			t.Error("the alpha plane is not coded on a helper")
+		}
+		close(started)
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if interrupt() {
+				told.Store(true)
+				break
+			}
+		}
+		return nil, errAlphaInterrupted
+	}
+	vp8Encode = func(pic *vp8enc.Picture, cfg *vp8enc.Config, headroom int) ([]byte, error) {
+		<-started
+		b, err := vp8enc.EncodeWithHeadroom(pic, cfg, headroom)
+		cancel()
+		return b, err
+	}
+	var cw countWriter
+	withBudget(t, "1", func() {
+		if err := e.EncodeContext(ctx, &cw); err != context.Canceled {
+			t.Fatalf("EncodeContext = %v, want exactly %v", err, context.Canceled)
+		}
+	})
+	if !told.Load() {
+		t.Fatal("the alpha helper was not told to stop: it does not poll the context")
+	}
+	if cw.calls != 0 {
+		t.Fatalf("%d Write calls, want 0", cw.calls)
+	}
+	if n := workers.InUse(); n != 0 {
+		t.Fatalf("workers.InUse() = %d after EncodeContext returned, want 0", n)
 	}
 }
 
