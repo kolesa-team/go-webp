@@ -368,13 +368,51 @@ func TestListTrimOnGC(t *testing.T) {
 	}
 }
 
+// holdGCHook keeps the GC hook (onGC) from running until the test ends. A
+// finalizer of its own blocks the goroutine that runs the finalizers: a
+// single goroutine runs all the finalizers of a program, one after the
+// other (runtime.SetFinalizer), so once that finalizer has started, no run
+// of onGC is in progress, and none starts until the test ends. The
+// collections go on; the run of onGC they make due waits, with the other
+// finalizers of the test binary.
+func holdGCHook(t *testing.T) {
+	t.Helper()
+	held, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) }) // also if the finalizer runs late
+	runtime.SetFinalizer(new(gcSentinel), func(*gcSentinel) {
+		close(held)
+		<-release
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-held:
+			return
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no finalizer ran in 10 s")
+		}
+	}
+}
+
 // TestMemoryLimit checks that the default budget follows the Go memory
-// limit (an eighth of it, when lower than DefaultLimit), read again after
-// limitRefresh, and that an explicit limit does not.
+// limit (an eighth of it, when lower than DefaultLimit), read again by Put
+// after limitRefresh, and that an explicit limit does not.
+//
+// The GC hook reads the memory limit again too (TestMemoryLimitOnGC), so
+// the test holds it. Before, the test failed in about 0.5% of its runs:
+// the hook had made the refresh just before the Put that follows the
+// 32 MiB limit, and stored the new budget but not yet trimmed, so the Put
+// found the 6 MiB still counted and dropped its byte (as a Put may during
+// a lowering). The collection that the test now runs before that Put has
+// the hook make the refresh in nearly every run, unless the hook is held.
 func TestMemoryLimit(t *testing.T) {
 	fresh(t, -1, time.Hour)
 	prevML := debug.SetMemoryLimit(-1)
 	defer debug.SetMemoryLimit(prevML)
+	holdGCHook(t)
 	if prevML == math.MaxInt64 && Limit() != DefaultLimit {
 		t.Fatalf("Limit = %d without a memory limit, want %d", Limit(), int64(DefaultLimit))
 	}
@@ -395,9 +433,12 @@ func TestMemoryLimit(t *testing.T) {
 		t.Fatal("memory limit read again before limitRefresh")
 	}
 	limitAt.Store(now() - limitRefresh)
+	runtime.GC()
+	time.Sleep(time.Millisecond) // time for the hook to run, were it not held
+	at := now()
 	p.Put(make([]byte, 1))
-	if Limit() != 4<<20 || Retained() != 1 {
-		t.Fatalf("after the refresh: Limit = %d, Retained = %d", Limit(), Retained())
+	if l, r, by := Limit(), Retained(), limitAt.Load(); l != 4<<20 || r != 1 || by < at {
+		t.Fatalf("after the refresh: Limit = %d, Retained = %d, made by the Put: %v", l, r, by >= at)
 	}
 	// A high memory limit does not raise the budget above DefaultLimit.
 	debug.SetMemoryLimit(1 << 40)
