@@ -43,7 +43,8 @@ import (
 const maxDimension = 16383
 
 // ErrReleased is returned by Encode and EncodeContext when they are called
-// after Release.
+// after Release, and, since v2.3.0, by AddFrame and Encode of an
+// AnimationEncoder after its Release.
 var ErrReleased = errors.New("encoder: Encode called after Release")
 
 // Encoder stores information to encode image
