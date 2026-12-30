@@ -59,8 +59,10 @@ func animBenchFrames(b *testing.B, w, h, n int, kind string) []*image.NRGBA {
 // Encode and Release: lossless (level 6, img2webp's -lossless) or lossy
 // (quality 75), sprite or fade (animBenchFrames), 480x320 or 1024x768,
 // with ThreadLevel off or on. It reports the frames kept in the file and
-// the time per frame added.
+// the time per frame added. ANIM_BENCH_DIFF names the kernel of the lossy
+// row compare (animBenchDiff).
 func BenchmarkAnimationEncoder(b *testing.B) {
+	defer animBenchDiff(b)()
 	const n = 10
 	lossless, _ := NewLosslessEncoderOptions(PresetDefault, 6)
 	lossy, _ := NewLossyEncoderOptions(PresetDefault, 75)
@@ -112,8 +114,10 @@ func BenchmarkAnimationEncoder(b *testing.B) {
 // most fade frames merge), 480x320 and 1024x768, ThreadLevel off. It
 // reports the frames kept and the time per frame added. Lossless fade is
 // left out: each of its frames is a full-canvas encode, which
-// BenchmarkAnimationEncoder times.
+// BenchmarkAnimationEncoder times. ANIM_BENCH_DIFF names the kernel of
+// the lossy row compare (animBenchDiff).
 func BenchmarkAnimationEncoderSteady(b *testing.B) {
+	defer animBenchDiff(b)()
 	const n = 40
 	lossless, _ := NewLosslessEncoderOptions(PresetDefault, 6)
 	lossy, _ := NewLossyEncoderOptions(PresetDefault, 75)
@@ -163,8 +167,10 @@ func BenchmarkAnimationEncoderSteady(b *testing.B) {
 // canvas, and the lossy one scans it all to find nothing, so the frame
 // merges), a lossless frame equal to the previous one (a copy: the whole
 // canvas is compared) and lossless and lossy frames that change every
-// pixel (the first and last rows decide).
+// pixel (the first and last rows decide). ANIM_BENCH_DIFF names the
+// kernel of the lossy row compare (animBenchDiff).
 func BenchmarkChangedRect(b *testing.B) {
+	defer animBenchDiff(b)()
 	for _, size := range [][2]int{{480, 320}, {1024, 768}} {
 		w, h := size[0], size[1]
 		sprite := animBenchFrames(b, w, h, 2, "sprite")

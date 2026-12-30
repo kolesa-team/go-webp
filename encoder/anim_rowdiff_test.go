@@ -22,6 +22,8 @@
 package encoder
 
 import (
+	"os"
+	"slices"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/rowdiff"
@@ -66,4 +68,21 @@ func TestAnimRowDiffKernels(t *testing.T) {
 			}
 		})
 	}
+}
+
+// animBenchDiff sets the kernel of rowdiff.Lossy for the encoder's
+// benchmarks to the one ANIM_BENCH_DIFF names (one of rowdiff.Kernels:
+// go, and neon, sse41, avx2 or avx512 as the CPU has them; the default
+// when unset), so that runs of one binary with "go" and without compare a
+// SIMD kernel with the Go one under the same benchmark names. It returns
+// the function that restores the kernel.
+func animBenchDiff(b *testing.B) (restore func()) {
+	k := os.Getenv("ANIM_BENCH_DIFF")
+	if k == "" {
+		return func() {}
+	}
+	if !slices.Contains(rowdiff.Kernels(), k) {
+		b.Fatalf("ANIM_BENCH_DIFF=%s: not one of %v", k, rowdiff.Kernels())
+	}
+	return rowdiff.SetKernelForTest(k)
 }
