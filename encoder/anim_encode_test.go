@@ -633,6 +633,92 @@ func TestAnimationEncoderStill(t *testing.T) {
 	}
 }
 
+// TestAnimationEncoderMetadataCopy checks that NewAnimationEncoder copies
+// the bytes of Metadata, as NewEncoder does (TestMetadataCopy): changing the
+// caller's Metadata, its bytes or its Options once NewAnimationEncoder has
+// returned changes nothing, and the copies do not alias them. The files,
+// an animation and a still picture, carry the chunks as they were given
+// (AnimationDecoder.Metadata).
+func TestAnimationEncoderMetadataCopy(t *testing.T) {
+	fs := spriteSeqFrames(32, 24, 2, 8, 1, 1, 3, 2)
+	given := utils.Metadata{ICCProfile: []byte("icc profile"), EXIF: []byte("Exif\x00\x00MM exif data"), XMP: []byte("<xmp/>")}
+	clone := func() *utils.Metadata {
+		return &utils.Metadata{ICCProfile: bytes.Clone(given.ICCProfile), EXIF: bytes.Clone(given.EXIF), XMP: bytes.Clone(given.XMP)}
+	}
+	for _, lossless := range []bool{false, true} {
+		for _, n := range []int{1, 2} { // a still picture, an animation
+			name := fmt.Sprintf("lossless=%v frames=%d", lossless, n)
+			encode := func(o *Options, edit func()) []byte {
+				e, err := NewAnimationEncoder(32, 24, o, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer e.Release()
+				if edit != nil {
+					edit()
+				}
+				for _, f := range fs[:n] {
+					if err := e.AddFrame(f, 100*time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+				}
+				data := cloneFile(t, e)
+				if again := cloneFile(t, e); !bytes.Equal(again, data) {
+					t.Errorf("%s: Encode again gives other bytes", name)
+				}
+				return data
+			}
+			o := lossyOrLossless(t, lossless)
+			o.Metadata = clone()
+			want := encode(o, nil)
+			if isAnimated(t, want) != (n > 1) {
+				t.Fatalf("%s: animated %v", name, n > 1)
+			}
+			if got := decodeAnim(t, want).meta; !bytes.Equal(got.ICCProfile, given.ICCProfile) || !bytes.Equal(got.EXIF, given.EXIF) ||
+				!bytes.Equal(got.XMP, given.XMP) {
+				t.Errorf("%s: the file has the metadata %q, want %q", name, got, given)
+			}
+
+			m := clone()
+			o = lossyOrLossless(t, lossless)
+			o.Metadata = m
+			got := encode(o, func() {
+				for _, p := range [][]byte{m.ICCProfile, m.EXIF, m.XMP} {
+					for i := range p {
+						p[i] = 'X'
+					}
+				}
+				m.EXIF, m.XMP = nil, []byte("other")
+				o.Metadata = &utils.Metadata{ICCProfile: []byte("other")}
+			})
+			if !bytes.Equal(got, want) {
+				t.Errorf("%s: the caller's changes to Metadata after NewAnimationEncoder change the file", name)
+			}
+		}
+	}
+
+	// The copy does not alias the caller's bytes.
+	m := clone()
+	o := lossyOrLossless(t, false)
+	o.Metadata = m
+	e, err := NewAnimationEncoder(32, 24, o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Release()
+	overlap := func(a, b []byte) bool {
+		pa, pb := uintptr(unsafe.Pointer(unsafe.SliceData(a))), uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+		return pa < pb+uintptr(cap(b)) && pb < pa+uintptr(cap(a))
+	}
+	for _, p := range [][]byte{e.meta.ICCProfile, e.meta.EXIF, e.meta.XMP} {
+		for _, q := range [][]byte{m.ICCProfile, m.EXIF, m.XMP} {
+			if overlap(p, q) {
+				t.Fatal("the AnimationEncoder's copy of Metadata aliases the caller's bytes")
+			}
+		}
+	}
+}
+
 // TestAnimationEncoderDurations checks the durations of the frames: the
 // boundaries are the running total rounded to the millisecond, so 30
 // frames of a thirtieth of a second last one second; a frame that changes

@@ -121,6 +121,29 @@ func webpinfoOutput(t *testing.T, bin string, data []byte) []string {
 	return warnings
 }
 
+// webpmuxMetadata returns the ICC profile, EXIF and XMP chunks that
+// webpmux -get extracts from data, which has the three of them.
+func webpmuxMetadata(t *testing.T, bin string, data []byte) utils.Metadata {
+	t.Helper()
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.webp")
+	if err := os.WriteFile(in, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	get := func(what string) []byte {
+		out := filepath.Join(dir, what)
+		if msg, err := exec.Command(bin, "-get", what, in, "-o", out).CombinedOutput(); err != nil {
+			t.Fatalf("webpmux -get %s: %v\n%s", what, err, msg)
+		}
+		b, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	return utils.Metadata{ICCProfile: get("icc"), EXIF: get("exif"), XMP: get("xmp")}
+}
+
 // interopAnimCase is an animation to encode and check with libwebp.
 type interopAnimCase struct {
 	name string
@@ -195,10 +218,12 @@ func interopAnimCases(t *testing.T) []interopAnimCase {
 // loop count, the background and the frames written, ends them at the
 // rounded schedule, and composes the canvases that AnimationDecoder
 // composes, which are the input frames for lossless (bit for bit with
-// Exact, their visible pixels without).
+// Exact, their visible pixels without); webpmux -get finds the metadata
+// chunks as they were given, and so does AnimationDecoder.
 func TestInteropAnimationEncoder(t *testing.T) {
 	animRaw := interopTool(t, "ANIM_RAW", "anim_raw", "decoder 1.6.0 demux 1.6.0")
 	webpinfo := interopTool(t, "WEBPINFO", "webpinfo", "WebP Decoder version: 1.6.0")
+	webpmux := interopTool(t, "WEBPMUX", "webpmux", "1.6.0")
 	for _, c := range interopAnimCases(t) {
 		t.Run(c.name, func(t *testing.T) {
 			data, e, groups := encodeAnim(t, c.w, c.h, c.o, c.a, c.in)
@@ -224,6 +249,13 @@ func TestInteropAnimationEncoder(t *testing.T) {
 			for k, cv := range canvases {
 				if !bytes.Equal(cv, out.frames[k].Pix) {
 					t.Fatalf("canvas %d: anim_raw and AnimationDecoder differ", k)
+				}
+			}
+			if m := c.o.Metadata; m != nil {
+				for _, got := range []utils.Metadata{webpmuxMetadata(t, webpmux, data), out.meta} {
+					if !bytes.Equal(got.ICCProfile, m.ICCProfile) || !bytes.Equal(got.EXIF, m.EXIF) || !bytes.Equal(got.XMP, m.XMP) {
+						t.Errorf("metadata %q, want %q", got, *m)
+					}
 				}
 			}
 			var opt AnimationOptions
