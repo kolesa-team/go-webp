@@ -90,7 +90,10 @@ func stillOf(t *testing.T, p payload, w, h int, lossless bool) []byte {
 // are those of v2.1.0, see TestFileIdentity), which decode to the
 // sub-image (exactly for lossless, within the codec's tolerance for
 // lossy), with and without alpha and ThreadLevel (whose alpha plane is
-// then coded on a helper), and are kept at their length.
+// then coded on a helper), and are kept at their length. Without -short,
+// a larger frame has ThreadLevel also code its VP8 frame as a wavefront
+// (1056 macroblocks at method 4) and split its lossless encodes among
+// helpers (256K pixels or more).
 func TestEncodeFrameSubImage(t *testing.T) {
 	checkNoLeak(t)
 	defer restoreHooks()
@@ -101,10 +104,28 @@ func TestEncodeFrameSubImage(t *testing.T) {
 		}
 		return encodeAlpha(src, c, interrupt, gates)
 	}
-	w, h := frameRect.Dx(), frameRect.Dy()
+	for _, g := range []struct {
+		canvasW, canvasH int
+		rect             image.Rectangle
+		budget           string
+	}{
+		{300, 290, frameRect, "1"},
+		{600, 560, image.Rect(13, 7, 541, 519), "8"}, // 528x512
+	} {
+		if testing.Short() && g.canvasW > 300 {
+			continue
+		}
+		testEncodeFrameSubImage(t, g.canvasW, g.canvasH, g.rect, g.budget, &onHelper)
+	}
+}
+
+// testEncodeFrameSubImage is TestEncodeFrameSubImage for the rect of a
+// canvasW x canvasH canvas, coded with the helper budget.
+func testEncodeFrameSubImage(t *testing.T, canvasW, canvasH int, rect image.Rectangle, budget string, onHelper *atomic.Bool) {
+	w, h := rect.Dx(), rect.Dy()
 	for _, alpha := range []bool{false, true} {
-		canvas := frameCanvas(300, 290, alpha, 1)
-		sub := canvas.SubImage(frameRect).(*image.NRGBA)
+		canvas := frameCanvas(canvasW, canvasH, alpha, 1)
+		sub := canvas.SubImage(rect).(*image.NRGBA)
 		if sub.Stride == 4*w {
 			t.Fatal("the sub-image must have a stride above 4*Dx()")
 		}
@@ -122,7 +143,7 @@ func TestEncodeFrameSubImage(t *testing.T) {
 						// Exact.
 						continue
 					}
-					name := fmt.Sprintf("alpha %v lossless %v exact %d threads %v", alpha, lossless, exact, threads)
+					name := fmt.Sprintf("%dx%d alpha %v lossless %v exact %d threads %v", w, h, alpha, lossless, exact, threads)
 					var o *Options
 					var err error
 					if lossless {
@@ -140,7 +161,7 @@ func TestEncodeFrameSubImage(t *testing.T) {
 					}
 					onHelper.Store(false)
 					var p payload
-					withBudget(t, "1", func() {
+					withBudget(t, budget, func() {
 						if p, err = encodeFrame(sub, c, nil); err != nil {
 							t.Fatalf("%s: encodeFrame: %v", name, err)
 						}
@@ -219,8 +240,10 @@ func checkFramePayload(t *testing.T, name string, p payload, lossless, alpha boo
 
 // checkDecodedFrame compares the decoded frame got with the source want:
 // exactly for lossless (but for the colors of transparent pixels, unless
-// exact), the alpha exactly and the colors within 30 dB of PSNR (over the
-// pixels that are not transparent) for lossy.
+// exact), the alpha exactly and the colors at a PSNR of at least 28 dB
+// (over the pixels that are not transparent) for lossy. (The frames of
+// the tests come out at 30 to 39 dB, one read with the stride of a
+// picture of its own width at 13 dB.)
 func checkDecodedFrame(t *testing.T, name string, got, want *image.NRGBA, lossless, exact bool) {
 	t.Helper()
 	w, h := want.Rect.Dx(), want.Rect.Dy()
@@ -260,8 +283,8 @@ func checkDecodedFrame(t *testing.T, name string, got, want *image.NRGBA, lossle
 	if lossless {
 		return
 	}
-	if psnr := 10 * math.Log10(255*255*n/max(sse, 1)); psnr < 30 {
-		t.Fatalf("%s: PSNR %.2f dB, want at least 30", name, psnr)
+	if psnr := 10 * math.Log10(255*255*n/max(sse, 1)); psnr < 28 {
+		t.Fatalf("%s: PSNR %.2f dB, want at least 28", name, psnr)
 	}
 }
 
