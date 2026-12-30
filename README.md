@@ -807,10 +807,11 @@ call. For a service that decodes or encodes untrusted pictures:
   measurements of 15 concurrent decodes `GOMEMLIMIT` alone cost 7-33%
   more CPU; together with `DecodeInto` it cost nothing measurable.
 - Between calls the encoders keep reusable buffers (the lossy and lossless
-  working sets, snapshots of released `Encoder`s, alpha planes) under one
-  process-wide budget: 256 MiB (64 MiB on 32-bit platforms), or an eighth of
-  the Go memory limit (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is
-  lower, re-read at most once a second. Buffers unused for 15 s are dropped
+  working sets, snapshots of released `Encoder`s, canvases of released
+  `AnimationEncoder`s, alpha planes) under one process-wide budget: 256 MiB
+  (64 MiB on 32-bit platforms), or an eighth of the Go memory limit
+  (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is lower, re-read at
+  most once a second. Buffers unused for 15 s are dropped
   at the next garbage collection, which the runtime forces at least every
   two minutes. A single large encode may keep its whole working set for that
   long (about 200 MB after a 12 MP lossless encode): that is what makes
