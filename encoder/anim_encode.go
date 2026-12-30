@@ -248,11 +248,26 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 // Some of a frame's encoding may be done by a later AddFrame or by Encode;
 // that work reads only the encoder's own memory, and its errors are
 // returned by that later call. A nil img, a wrong size or an invalid d is
-// reported without changing e, as is a call after Encode. Any other error
-// is sticky: every later AddFrame and Encode call returns it. After
-// Release, AddFrame returns ErrReleased.
+// reported without changing e, as is a call after Encode. Any other error,
+// a cancellation of AddFrameContext included, is sticky: every later
+// AddFrame, AddFrameContext, Encode and EncodeContext call returns it.
+// After Release, AddFrame returns ErrReleased.
 func (e *AnimationEncoder) AddFrame(img image.Image, d time.Duration) error {
 	return e.addFrame(context.Background(), img, d)
+}
+
+// AddFrameContext is AddFrame, but gives up when ctx is done and returns
+// ctx.Err() (not wrapped), as Encoder.EncodeContext does (since v2.3.0).
+// ctx is checked before any work, every 16 rows while the frame is
+// converted, between the scans that compare it with the previous one, and
+// by the encoders as in Encoder.EncodeContext. If ctx is done before any
+// work, e is unchanged; otherwise e is failed. Its errors are sticky as
+// those of AddFrame, cancellation included: after a cancellation, every
+// later AddFrame, AddFrameContext, Encode and EncodeContext call returns
+// ctx.Err() as it was then. The frame is no longer read once
+// AddFrameContext has returned, also when it was cancelled.
+func (e *AnimationEncoder) AddFrameContext(ctx context.Context, img image.Image, d time.Duration) error {
+	return e.addFrame(ctx, img, d)
 }
 
 // Encode finishes the animation and writes the WebP file to w (since
@@ -262,15 +277,49 @@ func (e *AnimationEncoder) AddFrame(img image.Image, d time.Duration) error {
 // is written if encoding fails. At least one frame must have been added.
 // When the frames reduce to one, a still picture is written, without the
 // durations and the loop count (an option to keep the animated container
-// may be added). Encode may be called again and writes the same bytes;
-// after the first Encode, AddFrame returns an error. After Release,
+// may be added). Encode may be called again and writes the same bytes,
+// also after a failed Write; after the first Encode, AddFrame and
+// AddFrameContext return an error, which does not fail e. After Release,
 // Encode returns ErrReleased.
 func (e *AnimationEncoder) Encode(w io.Writer) error {
 	return e.encode(context.Background(), w)
 }
 
+// EncodeContext is Encode with cancellation (since v2.3.0); nothing is
+// written unless ctx is still not done once the file is complete. ctx is
+// checked before any work, by the encoders of the still picture that
+// Encode codes when the frames reduce to one that does not cover the
+// canvas (as in Encoder.EncodeContext), and before the first Write. A
+// cancellation returns ctx.Err() (not wrapped) and does not fail e, as a
+// failed Write does not: Encode and EncodeContext may be called again and
+// write the same bytes. Cancelled before any work, EncodeContext also
+// leaves the frames open to AddFrame; past that check they are final.
+func (e *AnimationEncoder) EncodeContext(ctx context.Context, w io.Writer) error {
+	return e.encode(ctx, w)
+}
+
+// Size returns the number of bytes Encode would write now (since v2.3.0):
+// the container headers and the frames encoded so far, as an animation
+// (with the metadata, and before the first frame the headers alone). When
+// the frames reduce to one, Encode writes a still picture of a different
+// size. A service can use it to stop at its own budget, for example once
+// the output reaches the size of the original. Size counts only frames
+// already encoded: a frame whose encoding AddFrame has deferred is counted
+// by the call that encodes it. The encoder has no configurable limits;
+// Size is at most the bound of AddFrame, about 4 GiB (2 GiB on 32-bit
+// platforms and wasm). An error that fails e changes nothing that Size
+// counts, so Size then reports the frames kept before it. After Release,
+// Size returns 0.
+func (e *AnimationEncoder) Size() int64 {
+	if e.released {
+		return 0
+	}
+	return int64(e.riff) + 8
+}
+
 // Release hands the canvases back to internal pools and drops the encoded
-// data (since v2.3.0); AddFrame and Encode then return ErrReleased. The
+// data (since v2.3.0); AddFrame, AddFrameContext, Encode and EncodeContext
+// then return ErrReleased, and Size returns 0. The
 // pools keep the canvases within the budget set by SetBufferLimit only,
 // and ReleaseBuffers drops them. It is idempotent and safe on a nil
 // *AnimationEncoder, but must not run concurrently with another method.
