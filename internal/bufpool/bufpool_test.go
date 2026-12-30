@@ -929,3 +929,64 @@ func TestTrimAfterGOMAXPROCSDecrease(t *testing.T) {
 		}
 	}
 }
+
+// TestPoison checks SetPoisonForTest: Get fills the buffers it returns,
+// new and reused, of integers, floating-point numbers and arrays of them
+// with 0xAA bytes, and leaves those of other types alone; off, a new
+// buffer is zero and a reused one keeps its contents.
+func TestPoison(t *testing.T) {
+	fresh(t, 1<<20, time.Hour)
+	defer SetPoisonForTest(SetPoisonForTest(true))
+	var bytesPool Pool[byte]
+	var u32 Pool[uint32]
+	var f64 Pool[float64]
+	var arr Pool[[3]int16]
+	var bools Pool[bool]
+	type pair struct{ a, b int32 }
+	var structs Pool[pair]
+	all := func(p []byte, v byte) bool {
+		for _, c := range p {
+			if c != v {
+				return false
+			}
+		}
+		return true
+	}
+	for round := range 2 { // new, then reused
+		b := bytesPool.Get(100)
+		if !all(b, 0xaa) {
+			t.Errorf("round %d: []byte not poisoned", round)
+		}
+		w := u32.Get(9)
+		if w[0] != 0xaaaaaaaa || w[8] != 0xaaaaaaaa {
+			t.Errorf("round %d: []uint32 %x", round, w)
+		}
+		if f := f64.Get(2); math.Float64bits(f[1]) != 0xaaaaaaaaaaaaaaaa {
+			t.Errorf("round %d: []float64 %v", round, f)
+		}
+		if a := arr.Get(4); a[3][2] != -0x5556 {
+			t.Errorf("round %d: [][3]int16 %v", round, a)
+		}
+		bs := bools.Get(5)
+		if slices.Contains(bs, true) {
+			t.Errorf("round %d: []bool poisoned: %v", round, bs)
+		}
+		if s := structs.Get(3); s[2] != (pair{}) {
+			t.Errorf("round %d: []pair poisoned: %v", round, s)
+		}
+		b[0] = 1
+		bytesPool.Put(b)
+		u32.Put(w)
+	}
+	if bytesPool.Get(0) != nil {
+		t.Error("Get(0) with the poison")
+	}
+	SetPoisonForTest(false)
+	b := bytesPool.Get(100)
+	if b[0] != 1 || !all(b[1:], 0xaa) {
+		t.Errorf("reused []byte without the poison: %v", b[:4])
+	}
+	if !all(bytesPool.Get(4000), 0) {
+		t.Error("a new []byte without the poison is not zero")
+	}
+}
