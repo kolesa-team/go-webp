@@ -154,12 +154,13 @@ func muxFuzzChange(r *muxFuzzReader, a *Animation) {
 		f.Width += int32(v%3) - 1
 		f.Height += int32(v/3%3) - 1
 	case 23:
-		f.X += int32(v & 1)
-		f.Y += int32(v >> 1 & 1)
+		// Odd offsets, -1 included (the generated ones are even, >= 0).
+		f.X += int32(v&1) - int32(v>>5&1)
+		f.Y += int32(v>>1&1) - int32(v>>2&1)
 	case 24:
 		f.X = []int32{-2, int32(a.Width-int(f.Width)+2) &^ 1, 1 << 30, math.MaxInt32 - 1}[v%4]
 	case 25:
-		f.Y = []int32{-2, int32(a.Height-int(f.Height)+2) &^ 1, math.MinInt32, 1 << 24}[v%4]
+		f.Y = []int32{-2, int32(a.Height-int(f.Height)+2) &^ 1, math.MinInt32, 1 << 24, math.MaxInt32 - 1}[v%5]
 	case 26:
 		f.Duration = []int32{-1, 1 << 24, 1<<24 + int32(v), math.MaxInt32}[v%4]
 	case 27:

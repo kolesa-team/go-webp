@@ -541,6 +541,8 @@ func TestWriteAnimationInvalid(t *testing.T) {
 		{"x 1", func(a *Animation, f1, f2 *AnimFrame) { f1.X = 1 }, "frame 1: odd frame offset"},
 		{"y 3", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = 3 }, "frame 2: odd frame offset"},
 		{"x -1", func(a *Animation, f1, f2 *AnimFrame) { f1.X = -1 }, "frame 1: odd frame offset"},
+		{"y 1", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = 1 }, "frame 2: odd frame offset"},
+		{"y -1", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = -1 }, "frame 2: odd frame offset"},
 		{"x -2", func(a *Animation, f1, f2 *AnimFrame) { f1.X = -2 }, "frame 1: frame outside the canvas"},
 		{"y -2", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = -2 }, "frame 2: frame outside the canvas"},
 		{"x + w = canvas", func(a *Animation, f1, f2 *AnimFrame) { a.Width, f2.X = 10, 6 }, ""},
@@ -550,6 +552,9 @@ func TestWriteAnimationInvalid(t *testing.T) {
 		{"x 2^30", func(a *Animation, f1, f2 *AnimFrame) { f1.X = 1 << 30 }, "frame 1: frame outside the canvas"},
 		{"x MaxInt32-1", func(a *Animation, f1, f2 *AnimFrame) { f1.X = math.MaxInt32 - 1 }, "frame 1: frame outside the canvas"},
 		{"y MinInt32", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = math.MinInt32 }, "frame 2: frame outside the canvas"},
+		{"y 2^30", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = 1 << 30 }, "frame 2: frame outside the canvas"},
+		// y + h overflows int32, as x + w does for "x MaxInt32-1".
+		{"y MaxInt32-1", func(a *Animation, f1, f2 *AnimFrame) { f2.Y = math.MaxInt32 - 1 }, "frame 2: frame outside the canvas"},
 		{"x 2^24-2", func(a *Animation, f1, f2 *AnimFrame) { a.Width, f2.X = 1<<24, 1<<24-4 }, ""},
 		{"x 2^24", func(a *Animation, f1, f2 *AnimFrame) { a.Width, f2.X = 1<<24, 1<<24 }, "frame 2: frame outside the canvas"},
 		{"duration 0", func(a *Animation, f1, f2 *AnimFrame) { f1.Duration = 0 }, ""},
