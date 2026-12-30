@@ -340,10 +340,10 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 		return e.fail(ctx.Err())
 	}
 	ms, frac, dur := e.advance(d)
-	hasAlpha := e.hasAlpha || hasTransparency(src)
+	hasAlpha := e.hasAlpha
 	if rect.empty() {
 		// Nothing changes: the previous frame lasts longer, and the
-		// reference stays.
+		// reference stays. So do the alphas (see below).
 		if err := e.merge(dur); err != nil {
 			return e.fail(err)
 		}
@@ -374,6 +374,15 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 			return e.fail(errAnimTooLarge(e.added))
 		}
 		e.frames, e.riff = append(e.frames, f), riff
+		// Outside the rectangle the pixels are equal or similar to the
+		// reference, so their alphas are its own (similar pixels have
+		// equal alphas): those of earlier frames, already counted, or on
+		// the first frame those of transparent black. Only the rectangle
+		// is scanned. (A candidate that disposes the previous frame to
+		// the background, not ported, has its rectangle searched against
+		// another canvas: the scan would then cover the lossless
+		// rectangle searched against the reference.)
+		hasAlpha = hasAlpha || first && rect != animRect{w: e.width, h: e.height} || hasTransparency(sub)
 		if first {
 			// The whole source. Outside the rectangle it has alpha 0
 			// (lossless: transparent black; lossy: any colors, similar to

@@ -745,6 +745,115 @@ func TestAnimationEncoderMetadataCopy(t *testing.T) {
 	}
 }
 
+// TestAnimationEncoderHasAlpha checks the VP8X alpha flag of the
+// animations (K9: set once an input pixel had an alpha below 255), which
+// AddFrame keeps in e.hasAlpha from a scan of the kept rectangles only:
+// random sequences of small frames, lossless and lossy at random
+// qualities, that start opaque, transparent black, transparent under
+// colors, with random alphas, or transparent with an opaque box (whose
+// rectangle leaves out the transparent pixels), and then change the colors
+// of random rectangles (often within the lossy tolerance), the alpha of a
+// pixel by one, or nothing.
+func TestAnimationEncoderHasAlpha(t *testing.T) {
+	rng := rand.New(rand.NewPCG(9, 9))
+	transparent := func(f *image.NRGBA) bool {
+		for i := 3; i < len(f.Pix); i += 4 {
+			if f.Pix[i] != 0xff {
+				return true
+			}
+		}
+		return false
+	}
+	starts := []string{"opaque", "transparent black", "transparent colors", "random alphas", "opaque box"}
+	for seq := range 40 {
+		lossless := seq%2 == 0
+		var o *Options
+		if lossless {
+			o, _ = NewLosslessEncoderOptions(PresetDefault, 0)
+		} else {
+			o, _ = NewLossyEncoderOptions(PresetDefault, float32(rng.IntN(101)))
+		}
+		start := starts[seq/2%len(starts)]
+		w, h := 4+rng.IntN(13), 4+rng.IntN(9)
+		name := fmt.Sprintf("seq %d (%s, lossless=%v, q=%v, %dx%d)", seq, start, lossless, o.Quality, w, h)
+		f := image.NewNRGBA(image.Rect(0, 0, w, h))
+		switch start {
+		case "opaque":
+			for i := range f.Pix {
+				f.Pix[i] = byte(rng.IntN(256)) | byte(i%4/3*0xff)
+			}
+		case "transparent colors":
+			for i := range f.Pix {
+				f.Pix[i] = byte(rng.IntN(256)) &^ byte(i%4/3*0xff)
+			}
+		case "random alphas":
+			for i := range f.Pix {
+				f.Pix[i] = byte(rng.IntN(256))
+				if i%4 == 3 {
+					f.Pix[i] = []byte{0, 1, 128, 254, 255, 255}[rng.IntN(6)]
+				}
+			}
+		case "opaque box":
+			// At even offsets, so that the rectangle is the box.
+			for y := 2; y < h-1; y++ {
+				for x := 2; x < w-1; x++ {
+					copy(f.Pix[f.PixOffset(x, y):], []byte{byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256)), 0xff})
+				}
+			}
+		}
+		e, err := NewAnimationEncoder(w, h, o, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := false
+		for i := range 10 {
+			if i > 0 {
+				x0, y0 := rng.IntN(w), rng.IntN(h)
+				x1, y1 := x0+1+rng.IntN(w-x0), y0+1+rng.IntN(h-y0)
+				switch rng.IntN(4) {
+				case 0: // colors, by a little
+					d := byte(rng.IntN(4))
+					for y := y0; y < y1; y++ {
+						for x := x0; x < x1; x++ {
+							p := f.Pix[f.PixOffset(x, y):]
+							p[0], p[1], p[2] = p[0]+d, p[1]-d, p[2]+d
+						}
+					}
+				case 1: // colors, opaque
+					for y := y0; y < y1; y++ {
+						for x := x0; x < x1; x++ {
+							copy(f.Pix[f.PixOffset(x, y):], []byte{byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256)), 0xff})
+						}
+					}
+				case 2: // the alpha of one pixel, by one
+					if a := &f.Pix[f.PixOffset(x0, y0)+3]; *a == 0xff {
+						*a--
+					} else {
+						*a++
+					}
+				}
+			}
+			want = want || transparent(f)
+			if err := e.AddFrame(f, 40*time.Millisecond); err != nil {
+				t.Fatalf("%s, frame %d: %v", name, i, err)
+			}
+			if e.hasAlpha != want {
+				t.Fatalf("%s, frame %d (%d kept): hasAlpha %v, want %v", name, i, len(e.frames), e.hasAlpha, want)
+			}
+		}
+		var buf bytes.Buffer
+		if err := e.Encode(&buf); err != nil {
+			t.Fatal(err)
+		}
+		e.Release()
+		if d, err := decoder.NewDecoderBytes(buf.Bytes(), nil); err != nil {
+			t.Fatal(err)
+		} else if ft := d.GetFeatures(); ft.HasAnimation && ft.HasAlpha != want {
+			t.Errorf("%s: the file's alpha flag is %v, want %v", name, ft.HasAlpha, want)
+		}
+	}
+}
+
 // TestAnimationEncoderDurations checks the durations of the frames: the
 // boundaries are the running total rounded to the millisecond, so 30
 // frames of a thirtieth of a second last one second; a frame that changes
