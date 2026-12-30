@@ -254,14 +254,15 @@ func (e *AnimationEncoder) AddFrame(img image.Image, d time.Duration) error {
 }
 
 // Encode finishes the animation and writes the WebP file to w (since
-// v2.3.0). It writes only once the whole file is ready, in several Write
-// calls (headers and frame payloads); nothing is written if encoding
-// fails. At least one frame must have been added. When the frames reduce
-// to one, a still picture is written, without the durations and the
-// loop count (an option to keep the animated container may be added).
-// Encode may be called again and writes the same bytes; after the first
-// Encode, AddFrame returns an error. After Release, Encode returns
-// ErrReleased.
+// v2.3.0). It writes only once every part of the file is coded, in
+// several Write calls: the headers, and the payloads the encoder holds,
+// which are not copied (the file is not put together in memory); nothing
+// is written if encoding fails. At least one frame must have been added.
+// When the frames reduce to one, a still picture is written, without the
+// durations and the loop count (an option to keep the animated container
+// may be added). Encode may be called again and writes the same bytes;
+// after the first Encode, AddFrame returns an error. After Release,
+// Encode returns ErrReleased.
 func (e *AnimationEncoder) Encode(w io.Writer) error {
 	return e.encode(context.Background(), w)
 }

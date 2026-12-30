@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"image"
 	"image/color"
 	"image/draw"
@@ -40,6 +41,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -1503,10 +1505,176 @@ func TestAnimationEncoderBuffers(t *testing.T) {
 	}
 }
 
+// heldShapes are the shapes of animation whose holdings
+// TestAnimationEncoderEncodeInPlace and TestAnimationEncoderHeld check
+// (see heldFrames).
+var heldShapes = []string{"animation", "covering", "partial"}
+
+// heldFrames returns the frames of shape: for "animation", frames; for
+// "covering", the first of them alone, which must cover the canvas; for
+// "partial", the box of the first one on transparent black, alone, whose
+// still picture Encode codes again from the reference. The first frame is
+// an *image.RGBA, so that the encoder holds its conversion canvas too.
+func heldFrames(shape string, frames []*image.NRGBA, box image.Rectangle) []image.Image {
+	first := image.NewRGBA(frames[0].Rect)
+	r := first.Rect
+	if shape == "partial" {
+		r = box
+	}
+	draw.Draw(first, r, frames[0], r.Min, draw.Src)
+	imgs := []image.Image{first}
+	if shape == "animation" {
+		for _, f := range frames[1:] {
+			imgs = append(imgs, f)
+		}
+	}
+	return imgs
+}
+
+// maxHeaderRun bounds the Write calls of Encode that are not payloads:
+// the longest run of headers between two payloads is 76 bytes, at the
+// start of an animation (container's animHeaderRun).
+const maxHeaderRun = 128
+
+// writeLog is a writer that records the slice of each Write call (not a
+// copy: it tells a payload written in place) and hashes the bytes.
+type writeLog struct {
+	writes [][]byte
+	sum    hash.Hash
+}
+
+func (l *writeLog) Write(p []byte) (int, error) {
+	l.writes = append(l.writes, p)
+	l.sum.Write(p)
+	return len(p), nil
+}
+
+// checkInPlace checks that the Write calls of l were each non-empty
+// slice of payloads once, as it is, and runs of headers of at most
+// maxHeaderRun bytes: that the file was not put together before it was
+// written.
+func (l *writeLog) checkInPlace(t *testing.T, name string, payloads [][]byte) {
+	t.Helper()
+	seen := make([]int, len(payloads))
+	for _, p := range l.writes {
+		k := slices.IndexFunc(payloads, func(q []byte) bool {
+			return len(q) == len(p) && len(q) > 0 && unsafe.SliceData(q) == unsafe.SliceData(p)
+		})
+		switch {
+		case k >= 0:
+			seen[k]++
+		case len(p) > maxHeaderRun:
+			t.Errorf("%s: a Write of %d bytes that is no payload of the encoder", name, len(p))
+		}
+	}
+	for k, q := range payloads {
+		if len(q) > 0 && seen[k] != 1 {
+			t.Errorf("%s: payload %d (%d bytes) written in place %d times, want once", name, k, len(q), seen[k])
+		}
+	}
+}
+
+// TestAnimationEncoderEncodeInPlace checks what Encode adds to what an
+// AnimationEncoder holds, and what Release drops, for an animation, a
+// frame that covers the canvas and one on part of it (heldFrames), lossy
+// and lossless, with metadata. The still picture is coded for the frame
+// on part of the canvas only, and once, by the first of two Encode
+// calls. Each Encode writes the payloads the encoder holds (those of the
+// frames, or of that still picture, and of the metadata) in place, each
+// once, and only runs of headers between them. Release drops the
+// canvases, the frames, the still picture and the metadata.
+// TestAnimationEncoderHeld measures the same holdings.
+func TestAnimationEncoderEncodeInPlace(t *testing.T) {
+	const w, h = 64, 48
+	var frames []*image.NRGBA
+	for i := range 4 {
+		f := frameCanvas(w, h, true, int64(i))
+		for p := 0; p < len(f.Pix); p += 4 {
+			f.Pix[p] += byte(40 * i) // past the lossy tolerance
+		}
+		frames = append(frames, f)
+	}
+	box := image.Rect(8, 6, 40, 30)
+	meta := &utils.Metadata{ICCProfile: []byte("icc profile"), EXIF: bytes.Repeat([]byte("exif"), 100), XMP: []byte("<xmp/>")}
+	defer func(f func(*image.NRGBA, *Config, func() bool) (payload, error)) { animEncodeFrame = f }(animEncodeFrame)
+	encodes := 0
+	animEncodeFrame = func(img *image.NRGBA, c *Config, interrupt func() bool) (payload, error) {
+		encodes++
+		return encodeFrame(img, c, interrupt)
+	}
+	for _, lossless := range []bool{false, true} {
+		for _, shape := range heldShapes {
+			name := fmt.Sprintf("%s, lossless=%v", shape, lossless)
+			o, _ := NewLossyEncoderOptions(PresetDefault, 75)
+			if lossless {
+				o, _ = NewLosslessEncoderOptions(PresetDefault, 1)
+			}
+			o.Metadata = meta
+			e, err := NewAnimationEncoder(w, h, o, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, img := range heldFrames(shape, frames, box) {
+				if err := e.AddFrame(img, 40*time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+			}
+			partial := shape == "partial"
+			f := e.frames[0]
+			covers := f.X == 0 && f.Y == 0 && int(f.Width) == w && int(f.Height) == h
+			if (len(e.frames) > 1) != (shape == "animation") || shape != "animation" && covers == partial {
+				t.Fatalf("%s: %d frames, the first %dx%d at (%d, %d)", name, len(e.frames), f.Width, f.Height, f.X, f.Y)
+			}
+			var first []byte
+			for k := range 2 {
+				encodes = 0
+				l := writeLog{sum: sha256.New()}
+				if err := e.Encode(&l); err != nil {
+					t.Fatalf("%s: Encode: %v", name, err)
+				}
+				want := 0
+				if partial && k == 0 {
+					want = 1
+				}
+				if encodes != want {
+					t.Errorf("%s: Encode %d coded %d pictures, want %d", name, k+1, encodes, want)
+				}
+				if e.stillSet != partial {
+					t.Errorf("%s: Encode %d: a still picture held: %v", name, k+1, e.stillSet)
+				}
+				var payloads [][]byte
+				if partial {
+					payloads = append(payloads, e.still.image(), e.still.alph)
+				} else {
+					for _, f := range e.frames {
+						payloads = append(payloads, f.Image, f.ALPH)
+					}
+				}
+				payloads = append(payloads, e.meta.ICCProfile, e.meta.EXIF, e.meta.XMP)
+				l.checkInPlace(t, fmt.Sprintf("%s, Encode %d", name, k+1), payloads)
+				if sum := l.sum.Sum(nil); k == 0 {
+					first = sum
+				} else if !bytes.Equal(sum, first) {
+					t.Errorf("%s: Encode again wrote other bytes", name)
+				}
+			}
+			e.Release()
+			if e.ref != nil || e.refPix != nil || e.conv != nil || e.convPix != nil || e.frames != nil ||
+				e.meta != nil || e.stillSet || e.still.buf != nil || e.still.alph != nil {
+				t.Errorf("%s: Release kept the canvases, the frames, the metadata or the still picture", name)
+			}
+		}
+	}
+}
+
 // TestAnimationEncoderHeld checks what an AnimationEncoder documents it
-// holds between AddFrame calls: the two canvases of 4 bytes per pixel, the
-// encoded frames and the metadata, and nothing more that grows with the
-// frames; after Release, nothing.
+// holds, by the live heap: between AddFrame calls, the two canvases of 4
+// bytes per pixel, the encoded frames and the metadata, and nothing more
+// that grows with the frames; during and after two Encode calls the same,
+// and the still picture for a frame on part of the canvas, but no copy of
+// the file; after Release, nothing. It runs the shapes of heldFrames, with
+// an EXIF chunk larger than the slack, so that a copy of the file or one
+// of the metadata kept after Release shows.
 func TestAnimationEncoderHeld(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector's allocations")
@@ -1543,42 +1711,84 @@ func TestAnimationEncoderHeld(t *testing.T) {
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
 	bg := corpusBackground(t, w, h)
 	frames := spriteFadeFrames(bg, n, true)
-	rgba := image.NewRGBA(bg.Rect) // the first frame, opaque, as another type
-	copy(rgba.Pix, frames[0].Pix)
-	meta := &utils.Metadata{EXIF: make([]byte, 100<<10)}
+	box := image.Rect(64, 48, 448, 336)
+	shapes := map[string][]image.Image{}
+	for _, shape := range heldShapes {
+		shapes[shape] = heldFrames(shape, frames, box)
+	}
+	meta := &utils.Metadata{EXIF: make([]byte, 512<<10)}
 	for _, lossless := range []bool{false, true} {
-		o, _ := NewLossyEncoderOptions(PresetDefault, 75)
-		if lossless {
-			o, _ = NewLosslessEncoderOptions(PresetDefault, 1)
-		}
-		o.Metadata = meta
-		base := min(live(), live(), live())
-		e, err := NewAnimationEncoder(w, h, o, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.AddFrame(rgba, 50*time.Millisecond); err != nil {
-			t.Fatal(err)
-		}
-		for i, f := range frames[1:] {
-			if err := e.AddFrame(f, 50*time.Millisecond); err != nil {
+		for _, shape := range heldShapes {
+			name := fmt.Sprintf("%s, lossless=%v", shape, lossless)
+			o, _ := NewLossyEncoderOptions(PresetDefault, 75)
+			if lossless {
+				o, _ = NewLosslessEncoderOptions(PresetDefault, 1)
+			}
+			o.Metadata = meta
+			partial := shape == "partial"
+			base := min(live(), live(), live())
+			e, err := NewAnimationEncoder(w, h, o, nil)
+			if err != nil {
 				t.Fatal(err)
 			}
-			var payloads int64
-			for _, f := range e.frames {
-				payloads += int64(cap(f.Image) + cap(f.ALPH))
+			// bound is what e documents it holds, and the slack.
+			bound := func() int64 {
+				n := int64(2*4*w*h) + int64(len(meta.EXIF)) + int64(cap(e.frames))*int64(unsafe.Sizeof(container.AnimFrame{}))
+				for _, f := range e.frames {
+					n += int64(cap(f.Image) + cap(f.ALPH))
+				}
+				if partial {
+					n += int64(cap(e.still.buf) + cap(e.still.alph))
+				}
+				return n + slack
 			}
-			bound := 2*4*w*h + payloads + int64(len(meta.EXIF)) + int64(cap(e.frames))*int64(unsafe.Sizeof(e.frames[0])) + slack
-			if got := above(base, bound); got > bound {
-				t.Fatalf("lossless=%v, after %d frames: %d KiB live, want at most %d KiB", lossless, i+2, got>>10, bound>>10)
+			for i, img := range shapes[shape] {
+				if err := e.AddFrame(img, 50*time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+				if got, b := above(base, bound()), bound(); got > b {
+					t.Fatalf("%s, after %d frames: %d KiB live, want at most %d KiB", name, i+1, got>>10, b>>10)
+				}
 			}
+			// The first Encode measures at its first Write, once the still
+			// picture is coded and before the file is written.
+			during := int64(-1)
+			fw := &firstWrite{f: func() { during = above(base, bound()) }}
+			for k, out := range []io.Writer{fw, io.Discard} {
+				if err := e.Encode(out); err != nil {
+					t.Fatal(err)
+				}
+				if got, b := above(base, bound()), bound(); got > b {
+					t.Errorf("%s, after Encode %d: %d KiB live, want at most %d KiB", name, k+1, got>>10, b>>10)
+				}
+			}
+			if b := bound(); during < 0 || during > b {
+				t.Errorf("%s, at the first Write of Encode: %d KiB live, want at most %d KiB", name, during>>10, b>>10)
+			}
+			if e.stillSet != partial {
+				t.Errorf("%s: a still picture held: %v", name, e.stillSet)
+			}
+			e.Release()
+			if got := above(base, slack); got > slack {
+				t.Errorf("%s: %d KiB still live after Release", name, got>>10)
+			}
+			runtime.KeepAlive(e)
 		}
-		e.Release()
-		if got := above(base, slack); got > slack {
-			t.Errorf("lossless=%v: %d KiB still live after Release", lossless, got>>10)
-		}
-		runtime.KeepAlive(e)
 	}
+}
+
+// firstWrite is a writer that calls f before its first Write.
+type firstWrite struct {
+	f    func()
+	done bool
+}
+
+func (w *firstWrite) Write(p []byte) (int, error) {
+	if !w.done {
+		w.done = true
+		w.f()
+	}
+	return len(p), nil
 }
 
 // animIdentityCase is an animation whose file TestAnimationEncoderIdentity
