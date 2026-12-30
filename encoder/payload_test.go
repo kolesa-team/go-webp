@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"math/rand"
 	"slices"
@@ -94,7 +95,8 @@ func stillOf(t *testing.T, p payload, w, h int, lossless bool) []byte {
 // then coded on a helper), and are kept at their length. Without -short,
 // a larger frame has ThreadLevel also code its VP8 frame as a wavefront
 // (1056 macroblocks at method 4) and split its lossless encodes among
-// helpers (256K pixels or more).
+// helpers (256K pixels or more), which the test checks start; none starts
+// without ThreadLevel.
 func TestEncodeFrameSubImage(t *testing.T) {
 	checkNoLeak(t)
 	defer restoreHooks()
@@ -162,14 +164,27 @@ func testEncodeFrameSubImage(t *testing.T, canvasW, canvasH int, rect image.Rect
 					}
 					onHelper.Store(false)
 					var p payload
+					var started int64
 					withBudget(t, budget, func() {
+						before := workers.Started()
 						if p, err = encodeFrame(sub, c, nil); err != nil {
 							t.Fatalf("%s: encodeFrame: %v", name, err)
 						}
+						started = workers.Started() - before
 					})
 					wantHelper := alpha && !lossless && threads
 					if got := onHelper.Load(); got != wantHelper {
 						t.Fatalf("%s: alpha coded on a helper = %v, want %v", name, got, wantHelper)
+					}
+					// No helper starts without ThreadLevel, and the
+					// lossless encoder gets it: its parallel stages take
+					// helpers from 1<<18 pixels, from the budget alone
+					// (whatever GOMAXPROCS is).
+					switch {
+					case !threads && started != 0:
+						t.Fatalf("%s: %d helper goroutines started without ThreadLevel", name, started)
+					case threads && lossless && w*h >= 1<<18 && started == 0:
+						t.Fatalf("%s: no helper goroutine started for a lossless frame of %d pixels with ThreadLevel", name, w*h)
 					}
 					checkFramePayload(t, name, p, lossless, alpha)
 
@@ -561,5 +576,52 @@ func TestEncodeFrameNoLateRead(t *testing.T) {
 				t.Fatal("the alpha helper read the picture after encodeFrame returned")
 			}
 		})
+	}
+}
+
+// TestStaticLosslessHelpers checks that the Encoder passes ThreadLevel to
+// the lossless encoder, whose parallel stages take helpers from 1<<18
+// pixels: the lossless cases of staticSplitCases (an *image.NRGBA in place
+// and a one-shot encode) start helper goroutines with it, given a budget,
+// and none without. The identity tests cannot tell: the helpers do not
+// change the bytes. The budget is set explicitly: the lossless stages take
+// their helpers from it alone, whatever GOMAXPROCS is (1 on wasm).
+func TestStaticLosslessHelpers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("lossless encodes of 520x512 pictures")
+	}
+	checkNoLeak(t)
+	n := 0
+	for _, c := range staticSplitCases(t) {
+		if !c.o.Lossless {
+			continue
+		}
+		n++
+		for _, threads := range []bool{false, true} {
+			o := *c.o
+			o.ThreadLevel = threads
+			var started int64
+			withBudget(t, "8", func() {
+				e, err := NewEncoder(c.src, &o)
+				if err != nil {
+					t.Fatalf("%s: NewEncoder: %v", c.name, err)
+				}
+				defer e.Release()
+				before := workers.Started()
+				if err := e.Encode(io.Discard); err != nil {
+					t.Fatalf("%s: Encode: %v", c.name, err)
+				}
+				started = workers.Started() - before
+			})
+			t.Logf("%s, ThreadLevel %v: %d helper goroutines", c.name, threads, started)
+			if threads && started == 0 {
+				t.Errorf("%s: no helper goroutine started with ThreadLevel", c.name)
+			} else if !threads && started != 0 {
+				t.Errorf("%s: %d helper goroutines started without ThreadLevel", c.name, started)
+			}
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d lossless split cases, want 2", n)
 	}
 }
