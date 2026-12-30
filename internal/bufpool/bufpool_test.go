@@ -27,6 +27,7 @@ import (
 	"math/rand"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -422,6 +423,367 @@ func TestMemoryLimit(t *testing.T) {
 	SetLimit(-1)
 	if Limit() != 8<<20 {
 		t.Fatalf("default not restored: Limit = %d", Limit())
+	}
+}
+
+// The tests below cover a Put during which the budget is lowered. A Put
+// first reserves the object's bytes under the budget it read (reserve),
+// then adds the object with the lock of its pool or list held, where it
+// checks the budget again. TestLoweredDuringPut runs a lowering between the
+// two steps, or before or after the Put; TestLowerLimitDuringPuts and
+// TestFirstPutDuringLowering let them race.
+
+// lowSize is the size of the object put in TestLoweredDuringPut: within
+// the budget before each lowering, above it after.
+const lowSize = 6 << 20
+
+// budgetChange is a way to lower the budget below lowSize from at least
+// lowSize, and to raise it back.
+type budgetChange struct {
+	name                string
+	setup, lower, raise func(t *testing.T)
+}
+
+func setLimitTo(n int64) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Helper()
+		SetLimit(n)
+		if Limit() != n {
+			t.Fatalf("Limit = %d after SetLimit(%d)", Limit(), n)
+		}
+	}
+}
+
+// memoryLimitTo sets the Go memory limit to n and has the default budget
+// follow it at once, as the next Put or garbage collection would after
+// limitRefresh.
+func memoryLimitTo(n int64) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Helper()
+		debug.SetMemoryLimit(n)
+		limitAt.Store(now() - limitRefresh)
+		refreshLimit(now())
+		// The GC hook may be making the refresh instead: wait for it.
+		limitMu.Lock()
+		limitMu.Unlock()
+		if Limit() != n/memLimitShare {
+			t.Fatalf("Limit = %d with a memory limit of %d", Limit(), n)
+		}
+	}
+}
+
+func budgetChanges() []budgetChange {
+	explicit := func(t *testing.T) { fresh(t, DefaultLimit, time.Hour) }
+	// The default budget, an eighth of a memory limit of 64 MiB (8 MiB),
+	// then of 32 MiB (4 MiB).
+	byDefault := func(t *testing.T) {
+		fresh(t, -1, time.Hour)
+		prev := debug.SetMemoryLimit(-1)
+		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's
+		memoryLimitTo(64 << 20)(t)
+	}
+	return []budgetChange{
+		{"SetLimit(0)", explicit, setLimitTo(0), setLimitTo(DefaultLimit)},
+		{"SetLimit(1MiB)", explicit, setLimitTo(1 << 20), setLimitTo(DefaultLimit)},
+		{"memory limit", byDefault, memoryLimitTo(32 << 20), memoryLimitTo(64 << 20)},
+	}
+}
+
+// reserved runs put, a call to Put, with step run between the reservation
+// and the check under the lock (if the reservation is made: it reports
+// whether step ran).
+func reserved(step, put func()) (ran bool) {
+	testHookReserved = func() {
+		testHookReserved = nil
+		ran = true
+		step()
+	}
+	defer func() { testHookReserved = nil }()
+	put()
+	return ran
+}
+
+// registered reports whether trimAll trims t.
+func registered(t trimmer) bool {
+	registry.Lock()
+	defer registry.Unlock()
+	return slices.Contains(registry.pools, t)
+}
+
+// TestLoweredDuringPut lowers the budget during, after and before Puts to
+// new pools and lists. When the lowering (with its trim) comes between the
+// reservation and the add, the Put must drop the object and undo the
+// reservation exactly: before the check under the lock, it kept its object
+// above the new budget until the next trim. When the Put comes first, the
+// lowering's trim must find the object, so the Put must have registered
+// its pool; and it must do so before the check, even if the check fails
+// (registered after the add, an object could escape a trim that ran in
+// between, see TestFirstPutDuringLowering). A lowering undone before the
+// add must not make the Put drop the object.
+func TestLoweredDuringPut(t *testing.T) {
+	big := make([]byte, lowSize)
+	for _, c := range budgetChanges() {
+		t.Run(c.name+"/pool", func(t *testing.T) {
+			forgetNewPools(t)
+			c.setup(t)
+			kept := func(p *Pool[byte]) bool { return &p.Get(lowSize)[0] == &big[0] }
+
+			var p Pool[byte]
+			if !reserved(func() { c.lower(t) }, func() { p.Put(big) }) {
+				t.Fatal("Put refused an object within the budget")
+			}
+			if r := Retained(); r != 0 {
+				t.Fatalf("lowered during the Put: Retained = %d, Limit = %d", r, Limit())
+			}
+			if !registered(&p) {
+				t.Fatal("the pool was not registered by a Put that dropped its object")
+			}
+			if kept(&p) {
+				t.Fatal("lowered during the Put: the object was kept")
+			}
+
+			c.raise(t)
+			var q Pool[byte]
+			q.Put(big)
+			if r := Retained(); r != lowSize {
+				t.Fatalf("Retained = %d after a Put within the budget", r)
+			}
+			c.lower(t)
+			if r := Retained(); r != 0 || kept(&q) {
+				t.Fatalf("lowered after the Put: Retained = %d, Limit = %d", r, Limit())
+			}
+
+			c.raise(t)
+			var u Pool[byte]
+			reserved(func() { c.lower(t); c.raise(t) }, func() { u.Put(big) })
+			if r := Retained(); r != lowSize || !kept(&u) {
+				t.Fatalf("lowered and raised during the Put: Retained = %d, Limit = %d", r, Limit())
+			}
+
+			c.lower(t)
+			var w Pool[byte]
+			w.Put(big)
+			if r := Retained(); r != 0 || kept(&w) {
+				t.Fatalf("lowered before the Put: Retained = %d, Limit = %d", r, Limit())
+			}
+		})
+		t.Run(c.name+"/list", func(t *testing.T) {
+			forgetNewPools(t)
+			c.setup(t)
+			o := new(obj)
+
+			var l List[*obj]
+			ok := true
+			if !reserved(func() { c.lower(t) }, func() { ok = l.Put(o, lowSize) }) {
+				t.Fatal("Put refused an object within the budget")
+			}
+			if ok {
+				t.Fatal("lowered during the Put: Put reported the object kept")
+			}
+			if r, n := Retained(), l.Len(); r != 0 || n != 0 {
+				t.Fatalf("lowered during the Put: Retained = %d, Len = %d, Limit = %d", r, n, Limit())
+			}
+			if !registered(&l) {
+				t.Fatal("the list was not registered by a Put that dropped its object")
+			}
+
+			c.raise(t)
+			var m List[*obj]
+			if !m.Put(o, lowSize) || Retained() != lowSize {
+				t.Fatalf("Put within the budget: Retained = %d", Retained())
+			}
+			c.lower(t)
+			if r, n := Retained(), m.Len(); r != 0 || n != 0 {
+				t.Fatalf("lowered after the Put: Retained = %d, Len = %d, Limit = %d", r, n, Limit())
+			}
+
+			c.raise(t)
+			var u List[*obj]
+			reserved(func() { c.lower(t); c.raise(t) }, func() { ok = u.Put(o, lowSize) })
+			if !ok || Retained() != lowSize || u.Len() != 1 {
+				t.Fatalf("lowered and raised during the Put: Retained = %d, Len = %d", Retained(), u.Len())
+			}
+
+			c.lower(t)
+			var w List[*obj]
+			if w.Put(o, lowSize) || Retained() != 0 || w.Len() != 0 {
+				t.Fatalf("lowered before the Put: Retained = %d, Len = %d", Retained(), w.Len())
+			}
+		})
+	}
+}
+
+// TestLowerLimitDuringPuts lowers the budget to 0 while goroutines put
+// objects into a pool and a list: once the Puts have returned, nothing may
+// be retained. Without the check under the lock, a Put that had read the old
+// budget could add its object after the lowering had trimmed the pools:
+// nearly every run of this test failed, in 5% to 98% of its rounds
+// (depending on GOMAXPROCS and the race detector). The Puts return the same
+// buffer and object again and again: nothing takes them back with Get, which
+// would hide an object kept above the budget.
+//
+// The budget is lowered by SetLimit, and by the default budget following a
+// Go memory limit of 0 (refreshLimit). Each must store the new budget
+// before it reads the bytes retained and trims: refreshLimit trimming
+// first failed the second subtest in every run, and TestLoweredDuringPut,
+// whose lowering runs whole before the check, does not see the order.
+func TestLowerLimitDuringPuts(t *testing.T) {
+	t.Run("SetLimit", func(t *testing.T) {
+		forgetNewPools(t)
+		fresh(t, DefaultLimit, time.Hour)
+		lowerDuringPuts(t, func() { SetLimit(DefaultLimit) }, func() { SetLimit(0) })
+	})
+	t.Run("memory limit", func(t *testing.T) {
+		forgetNewPools(t)
+		fresh(t, -1, time.Hour)
+		prev := debug.SetMemoryLimit(math.MaxInt64)
+		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's
+		lowerDuringPuts(t, func() { SetLimit(-1) }, func() {
+			debug.SetMemoryLimit(0)
+			limitAt.Store(now() - limitRefresh)
+			refreshLimit(now())
+			// Restore the memory limit (at 0 the collector runs nonstop),
+			// but keep the budget at 0 until the next round. Taking
+			// limitMu waits for the refresh if a Put or the GC hook made
+			// it instead, and limitAt an hour ahead stops the next ones.
+			limitMu.Lock()
+			debug.SetMemoryLimit(math.MaxInt64)
+			limitAt.Store(now() + int64(time.Hour))
+			limitMu.Unlock()
+		})
+	})
+}
+
+// lowerDuringPuts runs the rounds of TestLowerLimitDuringPuts: reset sets
+// the budget to DefaultLimit, lower lowers it to 0 while the Puts run.
+// lower must not stop the test: the goroutines would go on putting, and
+// their reservations would make the next test fail.
+func lowerDuringPuts(t *testing.T, reset, lower func()) {
+	rounds := 300
+	if testing.Short() {
+		rounds = 100
+	}
+	var (
+		p   Pool[byte]
+		l   List[*obj]
+		buf = make([]byte, 1<<10)
+		o   = new(obj)
+	)
+	over := 0
+	for range rounds {
+		reset()
+		if lim := Limit(); lim != DefaultLimit {
+			t.Fatalf("Limit = %d at the start of a round, want %d", lim, DefaultLimit)
+		}
+		var (
+			puts atomic.Int64
+			stop atomic.Bool
+			wg   sync.WaitGroup
+		)
+		for g := range 8 {
+			// Bounded, so that the round also ends on one thread without
+			// preemption (js/wasm).
+			wg.Go(func() {
+				for i := 0; i < 2000 && !stop.Load(); i++ {
+					if g%2 == 0 {
+						p.Put(buf)
+					} else {
+						l.Put(o, int64(len(buf)))
+					}
+					puts.Add(1)
+				}
+			})
+		}
+		for puts.Load() < 64 {
+			runtime.Gosched()
+		}
+		lower()
+		stop.Store(true)
+		wg.Wait()
+		if lim := Limit(); lim != 0 {
+			t.Fatalf("Limit = %d once the Puts returned, want 0", lim)
+		}
+		if Retained() != 0 {
+			over++
+		}
+		Trim()
+		if r := Retained(); r != 0 {
+			t.Fatalf("Retained = %d after Trim (accounting drift)", r)
+		}
+	}
+	if over > 0 {
+		t.Fatalf("bytes retained above a budget lowered to 0 during Puts, in %d of %d rounds", over, rounds)
+	}
+}
+
+// forgetNewPools removes the pools and lists that the test registers from
+// the registry once it ends, for the tests that make new ones on every run
+// or round. Otherwise every later Trim and garbage collection goes through
+// all of them (and a Pool through its 256 size classes): with the 1000
+// lists of each run of TestFirstPutDuringLowering, a run took 8 s instead
+// of 0.05 s by the 25th under the race detector, and the other tests slowed
+// down too. Call it before fresh, so that fresh's Trim has emptied them by
+// then. The registry gets a new array, since trimAll may still be going
+// through the old one.
+func forgetNewPools(t *testing.T) {
+	registry.Lock()
+	n := len(registry.pools)
+	registry.Unlock()
+	t.Cleanup(func() {
+		registry.Lock()
+		registry.pools = slices.Clone(registry.pools[:n])
+		registry.Unlock()
+	})
+}
+
+// TestFirstPutDuringLowering lowers the budget to 0 while goroutines make
+// the first Puts to a new list. The first Put registers the list for
+// trimming: registered after the Put had released its lock, a list could
+// hold an object that the lowering's trim, run in between, did not see.
+// This test caught that in half of its runs or more, but rarely under the
+// race detector.
+func TestFirstPutDuringLowering(t *testing.T) {
+	workers := min(4, runtime.GOMAXPROCS(0)-1) // the goroutines spin
+	if workers < 1 {
+		t.Skip("needs two threads")
+	}
+	forgetNewPools(t)
+	fresh(t, DefaultLimit, time.Hour)
+	rounds := 1000
+	if testing.Short() {
+		rounds = 300
+	}
+	o := new(obj)
+	over := 0
+	for range rounds {
+		SetLimit(DefaultLimit)
+		var (
+			l     List[*obj] // a new list each round
+			ready atomic.Int32
+			start atomic.Bool
+			wg    sync.WaitGroup
+		)
+		for range workers {
+			wg.Go(func() {
+				ready.Add(1)
+				for !start.Load() {
+				}
+				l.Put(o, 1)
+			})
+		}
+		for ready.Load() < int32(workers) {
+			runtime.Gosched()
+		}
+		start.Store(true)
+		SetLimit(0)
+		wg.Wait()
+		if Retained() != 0 {
+			over++
+		}
+		Trim()
+	}
+	if over > 0 {
+		t.Fatalf("bytes retained above a budget lowered to 0 during the first Puts to a list, in %d of %d rounds", over, rounds)
 	}
 }
 

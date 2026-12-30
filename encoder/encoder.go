@@ -211,9 +211,12 @@ func (e *Encoder) EncodeContext(ctx context.Context, w io.Writer) error {
 }
 
 // Release hands the Encoder's copy of its source picture back to internal
-// pools, so that later encodes can reuse the memory. Encode and
-// EncodeContext return ErrReleased afterwards. Release waits for the encodes
-// in progress on other goroutines; calling it again does nothing.
+// pools, so that later encodes can reuse the memory. The pools keep it
+// within the budget set by SetBufferLimit only (a copy that does not fit is
+// left to the garbage collector at once), and ReleaseBuffers drops it.
+// Encode and EncodeContext return ErrReleased afterwards. Release waits for
+// the encodes in progress on other goroutines; calling it again does
+// nothing.
 //
 // Calling Release is optional: otherwise the garbage collector reclaims the
 // copy like any other memory once the Encoder is unreachable, as with v1,
