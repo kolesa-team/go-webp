@@ -1505,17 +1505,90 @@ func TestAnimationEncoderBuffers(t *testing.T) {
 	}
 }
 
+// TestAnimationEncoderBuffersNRGBA checks what an AnimationEncoder fed
+// *image.NRGBA frames only (as decoder.AnimationDecoder's are) holds: the
+// reference, one canvas, and no conversion canvas, which only a frame of
+// another type adds. Release hands back exactly the canvases held: the
+// pools are emptied before each canvas is taken, so that each is
+// allocated at its size, and before Release, of what the frames' encodes
+// put there.
+func TestAnimationEncoderBuffersNRGBA(t *testing.T) {
+	freshBuffers(t)
+	const w, h = 96, 80
+	fs := spriteSeqFrames(w, h, 4, 8, 1, 1, 3, 2)
+	o, _ := NewLosslessEncoderOptions(PresetDefault, 0)
+	add := func(e *AnimationEncoder, img image.Image) {
+		t.Helper()
+		if err := e.AddFrame(img, 40*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handedBack := func(e *AnimationEncoder) int64 {
+		t.Helper()
+		if err := e.Encode(io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		ReleaseBuffers()
+		e.Release()
+		return RetainedBuffers()
+	}
+	e, err := NewAnimationEncoder(w, h, o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fs {
+		add(e, f)
+	}
+	if e.conv != nil || e.convPix != nil || len(e.frames) < 2 {
+		t.Errorf("NRGBA frames: a conversion canvas held (%v) or %d frames", e.conv != nil || e.convPix != nil, len(e.frames))
+	}
+	if got := handedBack(e); got != 4*w*h {
+		t.Errorf("NRGBA frames: Release handed back %d bytes, want one canvas, %d", got, 4*w*h)
+	}
+
+	// An *image.RGBA frame after NRGBA ones adds the conversion canvas.
+	ReleaseBuffers()
+	e, err = NewAnimationEncoder(w, h, o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(e, fs[0])
+	if e.conv != nil {
+		t.Error("a conversion canvas before a frame to convert")
+	}
+	rgba := image.NewRGBA(fs[1].Rect) // opaque: the same pixels
+	copy(rgba.Pix, fs[1].Pix)
+	ReleaseBuffers()
+	add(e, rgba)
+	if e.conv == nil || len(e.convPix) != 4*w*h {
+		t.Error("an *image.RGBA frame: no conversion canvas")
+	}
+	add(e, fs[2])
+	if got := handedBack(e); got != 2*4*w*h {
+		t.Errorf("NRGBA and RGBA frames: Release handed back %d bytes, want two canvases, %d", got, 2*4*w*h)
+	}
+}
+
 // heldShapes are the shapes of animation whose holdings
 // TestAnimationEncoderEncodeInPlace and TestAnimationEncoderHeld check
 // (see heldFrames).
-var heldShapes = []string{"animation", "covering", "partial"}
+var heldShapes = []string{"animation", "covering", "partial", "nrgba"}
 
 // heldFrames returns the frames of shape: for "animation", frames; for
 // "covering", the first of them alone, which must cover the canvas; for
 // "partial", the box of the first one on transparent black, alone, whose
 // still picture Encode codes again from the reference. The first frame is
-// an *image.RGBA, so that the encoder holds its conversion canvas too.
+// an *image.RGBA, so that the encoder holds its conversion canvas too,
+// except for "nrgba", frames as they are: the encoder then holds the
+// reference only.
 func heldFrames(shape string, frames []*image.NRGBA, box image.Rectangle) []image.Image {
+	if shape == "nrgba" {
+		imgs := make([]image.Image, len(frames))
+		for i, f := range frames {
+			imgs[i] = f
+		}
+		return imgs
+	}
 	first := image.NewRGBA(frames[0].Rect)
 	r := first.Rect
 	if shape == "partial" {
@@ -1576,13 +1649,14 @@ func (l *writeLog) checkInPlace(t *testing.T, name string, payloads [][]byte) {
 
 // TestAnimationEncoderEncodeInPlace checks what Encode adds to what an
 // AnimationEncoder holds, and what Release drops, for an animation, a
-// frame that covers the canvas and one on part of it (heldFrames), lossy
-// and lossless, with metadata. The still picture is coded for the frame
-// on part of the canvas only, and once, by the first of two Encode
-// calls. Each Encode writes the payloads the encoder holds (those of the
-// frames, or of that still picture, and of the metadata) in place, each
-// once, and only runs of headers between them. Release drops the
-// canvases, the frames, the still picture and the metadata.
+// frame that covers the canvas, one on part of it and an animation of
+// *image.NRGBA frames only, which holds no conversion canvas
+// (heldFrames), lossy and lossless, with metadata. The still picture is
+// coded for the frame on part of the canvas only, and once, by the first
+// of two Encode calls. Each Encode writes the payloads the encoder holds
+// (those of the frames, or of that still picture, and of the metadata) in
+// place, each once, and only runs of headers between them. Release drops
+// the canvases, the frames, the still picture and the metadata.
 // TestAnimationEncoderHeld measures the same holdings.
 func TestAnimationEncoderEncodeInPlace(t *testing.T) {
 	const w, h = 64, 48
@@ -1619,11 +1693,14 @@ func TestAnimationEncoderEncodeInPlace(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			partial := shape == "partial"
+			partial, animated := shape == "partial", shape == "animation" || shape == "nrgba"
 			f := e.frames[0]
 			covers := f.X == 0 && f.Y == 0 && int(f.Width) == w && int(f.Height) == h
-			if (len(e.frames) > 1) != (shape == "animation") || shape != "animation" && covers == partial {
+			if (len(e.frames) > 1) != animated || !animated && covers == partial {
 				t.Fatalf("%s: %d frames, the first %dx%d at (%d, %d)", name, len(e.frames), f.Width, f.Height, f.X, f.Y)
+			}
+			if (e.conv != nil || e.convPix != nil) != (shape != "nrgba") {
+				t.Errorf("%s: a conversion canvas held: %v", name, e.conv != nil || e.convPix != nil)
 			}
 			var first []byte
 			for k := range 2 {
@@ -1669,12 +1746,13 @@ func TestAnimationEncoderEncodeInPlace(t *testing.T) {
 
 // TestAnimationEncoderHeld checks what an AnimationEncoder documents it
 // holds, by the live heap: between AddFrame calls, the two canvases of 4
-// bytes per pixel, the encoded frames and the metadata, and nothing more
-// that grows with the frames; during and after two Encode calls the same,
-// and the still picture for a frame on part of the canvas, but no copy of
-// the file; after Release, nothing. It runs the shapes of heldFrames, with
-// an EXIF chunk larger than the slack, so that a copy of the file or one
-// of the metadata kept after Release shows.
+// bytes per pixel (one, the reference, for *image.NRGBA frames only), the
+// encoded frames and the metadata, and nothing more that grows with the
+// frames; during and after two Encode calls the same, and the still
+// picture for a frame on part of the canvas, but no copy of the file;
+// after Release, nothing. It runs the shapes of heldFrames, with an EXIF
+// chunk larger than the slack, so that a copy of the file or one of the
+// metadata kept after Release shows.
 func TestAnimationEncoderHeld(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector's allocations")
@@ -1726,6 +1804,10 @@ func TestAnimationEncoderHeld(t *testing.T) {
 			}
 			o.Metadata = meta
 			partial := shape == "partial"
+			canvases := 2 // the reference, and the conversion canvas
+			if shape == "nrgba" {
+				canvases = 1
+			}
 			base := min(live(), live(), live())
 			e, err := NewAnimationEncoder(w, h, o, nil)
 			if err != nil {
@@ -1733,7 +1815,7 @@ func TestAnimationEncoderHeld(t *testing.T) {
 			}
 			// bound is what e documents it holds, and the slack.
 			bound := func() int64 {
-				n := int64(2*4*w*h) + int64(len(meta.EXIF)) + int64(cap(e.frames))*int64(unsafe.Sizeof(container.AnimFrame{}))
+				n := int64(canvases*4*w*h) + int64(len(meta.EXIF)) + int64(cap(e.frames))*int64(unsafe.Sizeof(container.AnimFrame{}))
 				for _, f := range e.frames {
 					n += int64(cap(f.Image) + cap(f.ALPH))
 				}
