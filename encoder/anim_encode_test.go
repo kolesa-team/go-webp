@@ -1418,13 +1418,23 @@ func TestAnimationEncoderCancel(t *testing.T) {
 
 // TestAnimationEncoderInputTypes checks that a frame of any image type is
 // coded as its *image.NRGBA conversion (convertNRGBA, Encoder's), at any
-// origin of its bounds: the same bytes.
+// origin of its bounds: the same bytes. One frame alone is Encoder's file
+// of that conversion, so the options that Encoder skips for an
+// *image.YCbCr or *image.NYCbCrA source (UseSharpYuv, the dithering of
+// PresetPhoto) apply to such a frame, and Exact keeps the converted
+// colors under alpha 0 (see Config.Preprocessing).
 func TestAnimationEncoderInputTypes(t *testing.T) {
 	a, b := sourceImages(37, 21, 1), sourceImages(37, 21, 2)
-	lossyAlpha, _ := NewLossyEncoderOptions(PresetDefault, 75)
-	lossyAlpha.UseSharpYuv = true
-	for _, o := range append(lossyLossless(t), lossyAlpha) {
+	sharp, _ := NewLossyEncoderOptions(PresetDefault, 75)
+	sharp.UseSharpYuv = true
+	photo, _ := NewLossyEncoderOptions(PresetPhoto, 75) // Preprocessing bit 1
+	exact, _ := NewLossyEncoderOptions(PresetDefault, 75)
+	exact.Exact = 1
+	exactLossless, _ := NewLosslessEncoderOptions(PresetDefault, 6)
+	exactLossless.Exact = 1
+	for i, o := range append(lossyLossless(t), sharp, photo, exact, exactLossless) {
 		for k := range a {
+			name := fmt.Sprintf("options %d (lossless=%v), %T", i, o.Lossless, a[k])
 			in, conv := &animFrames{}, &animFrames{}
 			for _, img := range []image.Image{a[k], b[k], a[k], a[k]} {
 				in.add(img, 30*time.Millisecond)
@@ -1433,7 +1443,13 @@ func TestAnimationEncoderInputTypes(t *testing.T) {
 			got, _, _ := encodeAnim(t, 37, 21, o, nil, in)
 			want, _, _ := encodeAnim(t, 37, 21, o, nil, conv)
 			if !bytes.Equal(got, want) {
-				t.Errorf("lossless=%v, %T: other bytes than for its conversion", o.Lossless, a[k])
+				t.Errorf("%s: other bytes than for its conversion", name)
+			}
+			one := &animFrames{}
+			one.add(a[k], 30*time.Millisecond)
+			got, _, _ = encodeAnim(t, 37, 21, o, nil, one)
+			if want := encoderFile(t, toNRGBA(a[k]), o); !bytes.Equal(got, want) {
+				t.Errorf("%s: one frame: other bytes than Encoder's file of its conversion", name)
 			}
 		}
 	}

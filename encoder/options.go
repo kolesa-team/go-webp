@@ -142,11 +142,14 @@ type Config struct {
 	// Preprocessing in [0, 7]: bit 0 segment smoothing, bit 1 dithering,
 	// bit 2 sharp YUV conversion (lossy). Bits 1 and 2 change the
 	// conversion from RGB, which *image.YCbCr and *image.NYCbCrA sources
-	// skip, also with PresetPhoto, which sets bit 1 (up to v2.0.3, an
-	// *image.NYCbCrA went through RGB and was dithered). To have them
-	// apply, convert the picture to *image.NRGBA first; v2.0.3 converted
-	// each pixel with color.YCbCrToRGB and kept its alpha sample as is,
-	// while draw.Draw and At go through premultiplied colors.
+	// skip for Encoder, also with PresetPhoto, which sets bit 1 (up to
+	// v2.0.3, an *image.NYCbCrA went through RGB and was dithered). To have
+	// them apply, convert the picture to *image.NRGBA first; v2.0.3
+	// converted each pixel with color.YCbCrToRGB and kept its alpha sample
+	// as is, while draw.Draw and At go through premultiplied colors.
+	// AnimationEncoder (since v2.3.0) converts its *image.YCbCr and
+	// *image.NYCbCrA frames to *image.NRGBA that way before it compares
+	// and codes them, so bits 1 and 2 apply to them.
 	Preprocessing int
 	// Partitions is log2 of the number of token partitions in [0, 3]
 	// (lossy). As in libwebp it is ignored (a single partition is written)
@@ -205,13 +208,17 @@ type Config struct {
 	LowMemory bool
 	// NearLossless in [0, 100] enables near-lossless preprocessing (100 = off).
 	NearLossless int
-	// Exact preserves the RGB values (the Y'CbCr samples of an
-	// *image.NYCbCrA encoded lossy) under fully transparent pixels.
+	// Exact preserves the RGB values (for Encoder, the Y'CbCr samples of
+	// an *image.NYCbCrA encoded lossy) under fully transparent pixels.
+	// AnimationEncoder converts an *image.NYCbCrA frame to *image.NRGBA
+	// first (see Preprocessing), so Exact preserves the converted RGB
+	// values.
 	Exact bool
 	// UseDeltaPalette is accepted for compatibility; it has no effect.
 	UseDeltaPalette bool
 	// UseSharpYUV uses the slower but sharper RGB->YUV conversion (lossy),
-	// which *image.YCbCr and *image.NYCbCrA sources skip (see
+	// which *image.YCbCr and *image.NYCbCrA sources skip for Encoder, and
+	// which applies to such frames of AnimationEncoder (see
 	// Preprocessing).
 	UseSharpYUV bool
 }
