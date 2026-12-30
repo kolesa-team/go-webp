@@ -27,10 +27,12 @@ import (
 	"math/rand"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/kolesa-team/go-webp/v2/internal/bufpool"
 )
@@ -150,6 +152,34 @@ func TestFreeTrimOnGC(t *testing.T) {
 	}
 	if scratchFree.Len() != 0 {
 		t.Fatal("scratch still listed")
+	}
+}
+
+// TestScratchPoolTwoCollections checks what the documentation of
+// encoder.ReleaseBuffers says of a scratch of up to 2 MP that the budget
+// does not take: it goes to the sync.Pool, which bufpool.Trim does not
+// empty and which keeps it through one collection, so that returning its
+// memory at once takes runtime.GC and then debug.FreeOSMemory.
+func TestScratchPoolTwoCollections(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops Puts at random under the race detector")
+	}
+	defer withBudget(0)()
+	s := new(scratch)
+	s.noteSize(maxPooledPixels)
+	s.resid = make([]uint32, 1<<16)
+	p := weak.Make(s)
+	putScratch(s)
+	s = nil
+	bufpool.Trim()
+	runtime.GC()
+	if p.Value() == nil {
+		t.Fatal("a scratch refused by the budget did not outlive one collection: " +
+			"update the documentation of encoder.ReleaseBuffers and RetainedBuffers")
+	}
+	debug.FreeOSMemory()
+	if p.Value() != nil {
+		t.Fatal("a scratch refused by the budget outlived runtime.GC and debug.FreeOSMemory")
 	}
 }
 

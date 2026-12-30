@@ -50,6 +50,10 @@
 //
 // Only objects in a pool or list are accounted: one obtained with Get and
 // never returned is simply garbage collected.
+//
+// Package encoder exposes SetLimit, Limit, Retained and Trim to
+// applications, as SetBufferLimit, BufferLimit, RetainedBuffers and
+// ReleaseBuffers.
 package bufpool
 
 import (
@@ -118,7 +122,8 @@ func defaultLimit() int64 {
 // a negative one restores the default budget, which follows the Go memory
 // limit (SetLimit returns -1 when the default was in effect, so that
 // SetLimit(SetLimit(n)) restores it). When the new budget is below the
-// bytes currently retained, everything is dropped.
+// bytes currently retained, everything is dropped. The Puts in progress
+// keep their objects only within the new budget (see withinBudget).
 func SetLimit(bytes int64) int64 {
 	limitMu.Lock()
 	prev := setting.Swap(max(bytes, -1))
@@ -170,7 +175,8 @@ func SetMaxIdle(d time.Duration) time.Duration {
 	return time.Duration(maxIdle.Swap(int64(max(d, 0))))
 }
 
-// Trim empties all pools and lists.
+// Trim empties all pools and lists. Objects put while it runs may be kept,
+// under the budget.
 func Trim() {
 	trimAll(-1)
 }
@@ -179,7 +185,9 @@ func Trim() {
 func now() int64 { return int64(time.Since(epoch)) }
 
 // reserve accounts size more retained bytes, for an object put at the time
-// at, if the budget allows it.
+// at, if the budget allows it. The Put then adds the object only if
+// withinBudget still holds with the lock of its pool or list held, and
+// otherwise undoes the reservation.
 func reserve(size, at int64) bool {
 	lim := refreshLimit(at)
 	if size > lim {
@@ -196,12 +204,45 @@ func reserve(size, at int64) bool {
 	}
 }
 
+// withinBudget reports whether the bytes retained, the reservations of the
+// objects being put included, fit in the budget in effect. Put checks it
+// with the lock of its pool or list held, after reserve and before adding
+// the object: the budget may have been lowered since reserve read it (by
+// SetLimit, or by the default budget following a lower Go memory limit), and
+// the trim that follows a lowering cannot drop an object that is not in its
+// pool yet.
+//
+// With this check, the bytes retained are within the budget once a lowering
+// and the Puts in progress have returned. Every store to limit is followed
+// by a read of retained and, if that exceeds the new budget, by a Trim; and
+// a pool or list registers itself for trimming, with its lock held, before
+// its first check. Take the last store, and among the objects kept in the
+// end the one whose check read retained last. If that read came after the
+// store, so did the read of limit that follows it: the check found the new
+// budget to hold bytes that include the reservations of all the objects
+// kept, each made before its own check. Otherwise every object kept was
+// reserved, and checked under its pool's lock, before the store. Then either
+// the read of retained after the store counted them all within the budget,
+// or the Trim ran: it found their pools registered and took each lock after
+// the check, so it dropped them.
+func withinBudget() bool {
+	r := retained.Load() // before limit: see above
+	return r <= limit.Load()
+}
+
+// testHookReserved, if not nil (tests only), is called by Put between the
+// reservation and the check under the lock.
+var testHookReserved func()
+
 type trimmer interface {
 	// trim drops the objects put before the timestamp cutoff (all of
 	// them if cutoff < 0).
 	trim(cutoff int64)
 }
 
+// register adds t to the pools and lists that trimAll trims. It is called
+// with t's lock held; trimAll does not hold the registry's lock while it
+// takes theirs.
 func register(t trimmer) {
 	registry.Lock()
 	registry.pools = append(registry.pools, t)
@@ -320,19 +361,26 @@ func (p *Pool[T]) Put(b []T) {
 	if c == 0 {
 		return
 	}
-	at := now()
-	if !reserve(int64(c)*p.elemSize(), at) {
+	size, at := int64(c)*p.elemSize(), now()
+	if !reserve(size, at) {
 		return
 	}
+	if testHookReserved != nil {
+		testHookReserved()
+	}
 	p.mu.Lock()
+	if !p.registered {
+		p.registered = true
+		register(p) // before the check, with the lock held (see withinBudget)
+	}
+	if !withinBudget() { // lowered since reserve
+		p.mu.Unlock()
+		retained.Add(-size)
+		return
+	}
 	cl := classOf(c)
 	p.classes[cl] = append(p.classes[cl], entry[T]{buf: b[:0], at: at})
-	reg := !p.registered
-	p.registered = true
 	p.mu.Unlock()
-	if reg {
-		register(p)
-	}
 }
 
 func (p *Pool[T]) trim(cutoff int64) {
@@ -404,14 +452,21 @@ func (l *List[T]) Put(v T, bytes int64) bool {
 	if !reserve(bytes, at) {
 		return false
 	}
-	l.mu.Lock()
-	l.entries = append(l.entries, listEntry[T]{v: v, bytes: bytes, at: at})
-	reg := !l.registered
-	l.registered = true
-	l.mu.Unlock()
-	if reg {
-		register(l)
+	if testHookReserved != nil {
+		testHookReserved()
 	}
+	l.mu.Lock()
+	if !l.registered {
+		l.registered = true
+		register(l) // before the check, with the lock held (see withinBudget)
+	}
+	if !withinBudget() { // lowered since reserve
+		l.mu.Unlock()
+		retained.Add(-bytes)
+		return false
+	}
+	l.entries = append(l.entries, listEntry[T]{v: v, bytes: bytes, at: at})
+	l.mu.Unlock()
 	return true
 }
 

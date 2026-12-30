@@ -313,9 +313,11 @@ err = webp.EncodeContext(ctx, w, img, options)
 #### Releasing an encoder
 `encoder.NewEncoder` copies every source that is not an `*image.NRGBA`
 (as v1 did). `(*encoder.Encoder).Release()` hands that copy back to internal
-pools for later encoders; afterwards `Encode` and `EncodeContext` return
-`encoder.ErrReleased`. `Release` waits for encodes running on other
-goroutines, may be called more than once and is safe on a nil `*Encoder`.
+pools for later encoders, within the encoders' buffer budget (see [Running
+on a server](#running-on-a-server)); afterwards `Encode` and
+`EncodeContext` return `encoder.ErrReleased`. `Release` waits for encodes
+running on other goroutines, may be called more than once and is safe on a
+nil `*Encoder`.
 Calling it is optional: otherwise the garbage collector reclaims the copy
 like any other memory once the `Encoder` is unreachable, as with v1; only
 `Release` lets later encoders reuse it. `webp.Encode` and
@@ -815,6 +817,15 @@ call. For a service that decodes or encodes untrusted pictures:
   back-to-back large encodes cheap. Under a tight `GOMEMLIMIT` the eighth is
   too small to keep such a working set, and back-to-back large lossless
   encodes peak higher, though below the limit (see the memory table).
+  The main program can set the budget with `encoder.SetBufferLimit` (0
+  keeps nothing under the budget; a small budget trades reuse for
+  allocation and GC work, see its documentation), and read the budget with
+  `BufferLimit` and the bytes kept with `RetainedBuffers`. When the image
+  work stops, `encoder.ReleaseBuffers` drops the kept buffers at once;
+  `runtime.GC()` and then `debug.FreeOSMemory()` return the memory to the
+  OS (the encoders also recycle some state, and the lossless working sets
+  of pictures up to 2 MP, through `sync.Pool`s, which take two collections
+  to empty).
 - The decoder keeps O(width) state besides the output. The alpha plane of
   a lossy picture is decoded through a ring of rows (about 256 KB, or
   about 2.5 MB at 3000 pixels wide when the `UseThreads` alpha helper
