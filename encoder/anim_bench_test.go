@@ -103,3 +103,123 @@ func BenchmarkAnimationEncoder(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkAnimationEncoderSteady times the frames after the first, which
+// BenchmarkAnimationEncoder mixes with the first frame's full-canvas
+// encode: per op, 40 frames are added to an encoder that has coded the
+// first one outside the timer (as are Encode and Release). Lossless
+// (level 6) sprite, lossy (quality 75) sprite and fade (animBenchFrames;
+// most fade frames merge), 480x320 and 1024x768, ThreadLevel off. It
+// reports the frames kept and the time per frame added. Lossless fade is
+// left out: each of its frames is a full-canvas encode, which
+// BenchmarkAnimationEncoder times.
+func BenchmarkAnimationEncoderSteady(b *testing.B) {
+	const n = 40
+	lossless, _ := NewLosslessEncoderOptions(PresetDefault, 6)
+	lossy, _ := NewLossyEncoderOptions(PresetDefault, 75)
+	for _, size := range [][2]int{{480, 320}, {1024, 768}} {
+		for _, c := range []struct {
+			codec, kind string
+			o           *Options
+		}{{"lossless", "sprite", lossless}, {"lossy", "sprite", lossy}, {"lossy", "fade", lossy}} {
+			frames := animBenchFrames(b, size[0], size[1], n+1, c.kind)
+			b.Run(fmt.Sprintf("%s/%s/%dx%d", c.codec, c.kind, size[0], size[1]), func(b *testing.B) {
+				b.ReportAllocs()
+				kept := 0
+				for b.Loop() {
+					b.StopTimer()
+					e, err := NewAnimationEncoder(size[0], size[1], c.o, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := e.AddFrame(frames[0], 40*time.Millisecond); err != nil {
+						b.Fatal(err)
+					}
+					b.StartTimer()
+					for _, f := range frames[1:] {
+						if err := e.AddFrame(f, 40*time.Millisecond); err != nil {
+							b.Fatal(err)
+						}
+					}
+					b.StopTimer()
+					kept = len(e.frames)
+					if err := e.Encode(io.Discard); err != nil {
+						b.Fatal(err)
+					}
+					e.Release()
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(kept), "kept/op")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/frame")
+			})
+		}
+	}
+}
+
+// BenchmarkChangedRect times the search of a frame's rectangle against
+// the previous one (changedRect), at 480x320 and 1024x768: lossless and
+// lossy (quality 75) on the sprite frames (a 67x65 rectangle changes), a
+// lossy fade frame (every pixel changes by 1: the lossless pass keeps the
+// canvas, and the lossy one scans it all to find nothing, so the frame
+// merges), a lossless frame equal to the previous one (a copy: the whole
+// canvas is compared) and lossless and lossy frames that change every
+// pixel (the first and last rows decide).
+func BenchmarkChangedRect(b *testing.B) {
+	for _, size := range [][2]int{{480, 320}, {1024, 768}} {
+		w, h := size[0], size[1]
+		sprite := animBenchFrames(b, w, h, 2, "sprite")
+		fade := animBenchFrames(b, w, h, 2, "fade")
+		inv := cloneNRGBA(sprite[0])
+		for i := range inv.Pix {
+			if i%4 != 3 {
+				inv.Pix[i] = ^inv.Pix[i]
+			}
+		}
+		for _, c := range []struct {
+			name       string
+			prev, curr *image.NRGBA
+			lossless   bool
+			want       animRect
+		}{
+			{"lossless/sprite", sprite[0], sprite[1], true, animRect{x: 12, y: 20, w: 68, h: 66}},
+			{"lossy/sprite", sprite[0], sprite[1], false, animRect{x: 12, y: 20, w: 68, h: 66}},
+			{"lossy/fade", fade[0], fade[1], false, animRect{}},
+			{"lossless/same", sprite[0], cloneNRGBA(sprite[0]), true, animRect{}},
+			{"lossless/full", sprite[0], inv, true, animRect{w: w, h: h}},
+			{"lossy/full", sprite[0], inv, false, animRect{w: w, h: h}},
+		} {
+			b.Run(fmt.Sprintf("%s/%dx%d", c.name, w, h), func(b *testing.B) {
+				prev, curr := viewOf(c.prev), viewOf(c.curr)
+				for b.Loop() {
+					if r, _ := changedRect(prev, curr, w, h, c.lossless, 75, false, nil); r != c.want {
+						b.Fatalf("rectangle %+v, want %+v", r, c.want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkHasTransparency times the scan of the alphas of an opaque
+// frame: of the whole canvas, 480x320 and 1024x768, and of the 68x66
+// rectangle of a sprite frame (BenchmarkChangedRect).
+func BenchmarkHasTransparency(b *testing.B) {
+	for _, size := range [][2]int{{480, 320}, {1024, 768}} {
+		f := animBenchFrames(b, size[0], size[1], 1, "sprite")[0]
+		for _, c := range []struct {
+			name string
+			img  *image.NRGBA
+		}{
+			{fmt.Sprintf("canvas/%dx%d", size[0], size[1]), f},
+			{fmt.Sprintf("rect/%dx%d", size[0], size[1]), f.SubImage(image.Rect(12, 20, 80, 86)).(*image.NRGBA)},
+		} {
+			b.Run(c.name, func(b *testing.B) {
+				for b.Loop() {
+					if hasTransparency(c.img) {
+						b.Fatal("transparency in an opaque frame")
+					}
+				}
+			})
+		}
+	}
+}
