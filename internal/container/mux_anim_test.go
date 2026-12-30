@@ -567,8 +567,15 @@ func TestWriteAnimationInvalid(t *testing.T) {
 		{"area before loop", func(a *Animation, f1, f2 *AnimFrame) { a.Width, a.Height, a.LoopCount = 1<<24, 1<<24, -1 }, "canvas too large"},
 		{"loop before frames", func(a *Animation, f1, f2 *AnimFrame) { a.LoopCount, a.Frames = -1, nil }, "loop count out of range"},
 		{"frame 1 before frame 2", func(a *Animation, f1, f2 *AnimFrame) { f1.Duration, f2.Image = -1, nil }, "frame 1: frame duration out of range"},
+		// Within a frame: the image payload, then the ALPH chunk, then
+		// the header of the bitstream.
+		{"empty VP8L before ALPH", func(a *Animation, f1, f2 *AnimFrame) { f1.Image, f1.ALPH = nil, []byte{0} }, "frame 1: empty VP8L payload"},
+		{"ALPH before VP8L header", func(a *Animation, f1, f2 *AnimFrame) { f1.ALPH, f1.Image[0] = []byte{0}, 0x2e }, "frame 1: ALPH chunk with a VP8L payload"},
+		{"empty VP8 before empty ALPH", func(a *Animation, f1, f2 *AnimFrame) { f2.Image, f2.ALPH = nil, []byte{} }, "frame 2: empty VP8 payload"},
+		{"empty ALPH before VP8 header", func(a *Animation, f1, f2 *AnimFrame) { f2.ALPH, f2.Image[5] = []byte{}, 0x2b }, "frame 2: empty ALPH payload"},
 		{"payload before size", func(a *Animation, f1, f2 *AnimFrame) { f2.Width, f2.ALPH = 0, []byte{} }, "frame 2: empty ALPH payload"},
 		{"header before size", func(a *Animation, f1, f2 *AnimFrame) { f1.Width, f1.Image[0] = 0, 0x2e }, "frame 1: invalid VP8L header"},
+		{"VP8 header before size", func(a *Animation, f1, f2 *AnimFrame) { f2.Width, f2.Image[5] = 5, 0x2b }, "frame 2: invalid VP8 frame header"},
 		{"size before offset", func(a *Animation, f1, f2 *AnimFrame) { f1.Width, f1.X = 2, 1 }, "frame 1: frame size differs from the bitstream's"},
 		{"offset before canvas", func(a *Animation, f1, f2 *AnimFrame) { f1.X = 9 }, "frame 1: odd frame offset"},
 		{"canvas before duration", func(a *Animation, f1, f2 *AnimFrame) { f1.X, f1.Duration = 8, -1 }, "frame 1: frame outside the canvas"},
