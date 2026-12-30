@@ -293,6 +293,18 @@ jobs:
             "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
           "$RUNNER_TEMP/anim_raw" -version
           echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
+      # The oracle of the change rectangles of AnimationEncoder:
+      # libwebp's WebPAnimEncoderRefineRect, run by refine_rect on the
+      # cases of TestInteropRefineRect. With REFINE_RECT set, the test
+      # fails rather than skips without it.
+      - name: Build refine_rect
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" encoder/testdata/anim/refine_rect.c \
+            "$LIBWEBP_DIR/lib/libwebpmux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/refine_rect"
+          "$RUNNER_TEMP/refine_rect" -version
+          "$RUNNER_TEMP/refine_rect" -selftest
+          echo "REFINE_RECT=$RUNNER_TEMP/refine_rect" >> "$GITHUB_ENV"
       # Same scope as "make interop": the internal packages have interop
       # tests too.
       - run: go test -tags interop -run Interop ./...
@@ -361,6 +373,18 @@ jobs:
             "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
           "$RUNNER_TEMP/anim_raw" -version
           echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
+      # The oracle of the change rectangles of AnimationEncoder:
+      # libwebp's WebPAnimEncoderRefineRect, run by refine_rect on the
+      # cases of TestInteropRefineRect. With REFINE_RECT set, the test
+      # fails rather than skips without it.
+      - name: Build refine_rect
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" encoder/testdata/anim/refine_rect.c \
+            "$LIBWEBP_DIR/lib/libwebpmux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/refine_rect"
+          "$RUNNER_TEMP/refine_rect" -version
+          "$RUNNER_TEMP/refine_rect" -selftest
+          echo "REFINE_RECT=$RUNNER_TEMP/refine_rect" >> "$GITHUB_ENV"
       - run: go test -tags interop -run Interop ./...
       # And the pure Go code, which the other tests compare each kernel
       # with.

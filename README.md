@@ -1374,16 +1374,18 @@ go test ./...                              # unit, round-trip and conformance te
 go test -tags purego ./...                 # the same on the pure Go code path
 go test -tags interop ./...                # also compare with cwebp/dwebp (libwebp tools in PATH)
 ANIM_RAW=/tmp/anim_raw make interop      # also animations against libwebp's WebPAnimDecoder
+REFINE_RECT=/tmp/refine_rect make interop  # also AnimationEncoder's rectangles against libwebp's
 go test -run '^$' -fuzz FuzzDecode ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
 
 `anim_raw` is `decoder/testdata/anim/anim_raw.c` built against libwebp
-1.6.0, as `decoder/testdata/anim/gen.sh` shows. With it,
-`TestInteropReplayCorpus` compares libwebp and this package on the seeds
-and committed corpora of the fuzz targets that read WebP files: the
-verdicts, the frame tables and the posters. `REPLAY_CORPUS` adds
+1.6.0, as `decoder/testdata/anim/gen.sh` shows (`refine_rect` is
+`encoder/testdata/anim/refine_rect.c`, built as its comment shows). With
+`anim_raw`, `TestInteropReplayCorpus` compares libwebp and this package on
+the seeds and committed corpora of the fuzz targets that read WebP files:
+the verdicts, the frame tables and the posters. `REPLAY_CORPUS` adds
 directories (a list like `PATH`) of corpus files or raw inputs, such as
 the corpora that fuzzing those targets leaves in the cache:
 

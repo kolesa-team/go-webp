@@ -29,7 +29,9 @@ bench-compare:
 
 # Conformance tests against libwebp's cwebp/dwebp (must be in PATH) and,
 # for the animated fixtures, anim_raw (ANIM_RAW or PATH; see
-# decoder/testdata/anim/gen.sh).
+# decoder/testdata/anim/gen.sh), and, for the rectangles of
+# AnimationEncoder, refine_rect (REFINE_RECT or PATH; see
+# encoder/testdata/anim/refine_rect.c).
 interop:
 	$(GO) test -tags interop -run Interop ./...
 
