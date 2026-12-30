@@ -43,11 +43,13 @@ import (
 // its planes, with and without alpha), *image.Gray16 and *image.CMYK
 // sources, with every alpha compression and filtering, with and without
 // Exact and ThreadLevel. With ThreadLevel, the pictures of at least 64K
-// pixels code their alpha plane alongside the VP8 frame, and those of at
-// least 256K pixels split the lossless encodes among helpers. The lossless
-// encodes of the small pictures, and of a large *image.RGBA (not with
-// -short), are also compared with the one-shot encode of webp.Encode. A
-// few more cases pin the other options the Encoder hands to the encoders.
+// pixels code their alpha plane alongside the VP8 frame, those of at
+// least 256K pixels split the lossless encodes among helpers, and the
+// opaque 704x480 ones (not with -short) code their VP8 frame in bands and
+// as a wavefront. The lossless encodes of the small pictures, and of a
+// large *image.RGBA and *image.NYCbCrA with alpha (not with -short), are
+// also compared with the one-shot encode of webp.Encode. A few more cases
+// pin the other options the Encoder hands to the encoders.
 //
 // Every encode is also done with a Metadata that has no chunk, which must
 // write the same bytes: &utils.Metadata{} and, for the small pictures, one
@@ -144,6 +146,10 @@ var fileIdentity = []string{
 	"df85c90ad06dba2e", // 25 *image.NRGBA palette sub-image 80x35, LowMemory
 	"181e7aee1f5ea403", // 26 *image.NRGBA palette sub-image 80x35, ImageHint
 	"fc2e3b60607a97b2", // 27 *image.RGBA 520x512 lossless
+	"c7254fad7fc3efa2", // 28 opaque *image.NRGBA 704x480 lossy
+	"215f8251fff1b6fd", // 29 *image.YCbCr 4:2:0 704x480 lossy
+	"76ee8d578aa85747", // 30 opaque *image.NYCbCrA 704x480 lossy
+	"158d32129dd6c0ff", // 31 *image.NYCbCrA with alpha 520x512 lossless
 }
 
 // fileIdentityCase is a source picture and the options it is encoded with,
@@ -401,6 +407,61 @@ func fileIdentityCases(t testing.TB) []fileIdentityCase {
 		oneShotOpts = append(oneShotOpts, o)
 	}
 	cases = append(cases, fileIdentityCase{name: "*image.RGBA 520x512 lossless", src: rgba, opts: oneShotOpts, oneShot: true, long: true})
+
+	// Pictures on which ThreadLevel changes how the work is done (not with
+	// -short), each with and without ThreadLevel and Exact: lossy without
+	// alpha, framed in place, at 704x480 (1320 macroblocks, above the
+	// thresholds of the analysis bands and of the wavefront at method 4),
+	// for an *image.NRGBA used in place and an *image.YCbCr and an opaque
+	// *image.NYCbCrA coded from their planes; and the one-shot lossless
+	// encode of an *image.NYCbCrA with alpha of 266240 pixels, whose
+	// transparent pixels make Exact matter.
+	var lossyThreads, losslessThreads []*Options
+	for _, thread := range []bool{false, true} {
+		for exact := 0; exact <= 1; exact++ {
+			o := lossy()
+			o.Exact, o.ThreadLevel = exact, thread
+			lossyThreads = append(lossyThreads, o)
+			o = lossless()
+			o.Exact, o.ThreadLevel = exact, thread
+			losslessThreads = append(losslessThreads, o)
+		}
+	}
+	r = image.Rect(0, 0, 704, 480)
+	opaque = image.NewNRGBA(r)
+	ycc = image.NewYCbCr(r, image.YCbCrSubsampleRatio420)
+	opaqueA := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio420)
+	for y := range r.Dy() {
+		for x := range r.Dx() {
+			p := opaque.Pix[opaque.PixOffset(x, y):][:4:4]
+			p[0] = uint8((x + y + rnd.Intn(8)) / 2)
+			p[1] = uint8((2*x + rnd.Intn(8)) / 3)
+			p[2] = uint8((3*y + rnd.Intn(8)) / 4)
+			p[3] = 0xff
+			ycc.Y[ycc.YOffset(x, y)] = p[0]
+			opaqueA.Y[opaqueA.YOffset(x, y)] = p[1]
+			opaqueA.A[opaqueA.AOffset(x, y)] = 0xff
+			ci := ycc.COffset(x, y)
+			ycc.Cb[ci], ycc.Cr[ci] = 96+p[1]/4, 160-p[2]/4
+			opaqueA.Cb[ci], opaqueA.Cr[ci] = 160-p[2]/4, 96+p[0]/4
+		}
+	}
+	cases = append(cases,
+		fileIdentityCase{name: "opaque *image.NRGBA 704x480 lossy", src: opaque, opts: lossyThreads, long: true},
+		fileIdentityCase{name: "*image.YCbCr 4:2:0 704x480 lossy", src: ycc, opts: lossyThreads, long: true},
+		fileIdentityCase{name: "opaque *image.NYCbCrA 704x480 lossy", src: opaqueA, opts: lossyThreads, long: true})
+	r = image.Rect(0, 0, 520, 512)
+	alphaAt = identityAlpha(r, rnd)
+	alphaA := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio420)
+	for y := range r.Dy() {
+		for x := range r.Dx() {
+			alphaA.Y[alphaA.YOffset(x, y)] = uint8((x + y + rnd.Intn(8)) / 2)
+			alphaA.A[alphaA.AOffset(x, y)] = alphaAt(x, y)
+			ci := alphaA.COffset(x, y)
+			alphaA.Cb[ci], alphaA.Cr[ci] = uint8(96+x/8), uint8(160-y/8)
+		}
+	}
+	cases = append(cases, fileIdentityCase{name: "*image.NYCbCrA with alpha 520x512 lossless", src: alphaA, opts: losslessThreads, oneShot: true, long: true})
 	return cases
 }
 
