@@ -534,3 +534,57 @@ func TestPickBest(t *testing.T) {
 		}
 	}
 }
+
+// TestRowDiff checks losslessDiff and lossyDiff, the row compares of
+// minimizeChangeRect, against their definitions pixel by pixel (bytes
+// equal; pixelsAreSimilar, which lossyDiff writes out in its loops), on
+// random rows of 1 to 40 pixels whose pixels differ, if at all, by a
+// little in a channel or by one in alpha, with random tolerances.
+func TestRowDiff(t *testing.T) {
+	rng := rand.New(rand.NewPCG(4, 3))
+	want := func(p, c []byte, same func(p, c []byte) bool) (int, int) {
+		first, last := -1, -1
+		for i := 0; i < len(p); i += 4 {
+			if !same(p[i:i+4], c[i:i+4]) {
+				if first < 0 {
+					first = i / 4
+				}
+				last = i / 4
+			}
+		}
+		return first, last
+	}
+	for range 20000 {
+		n := 1 + rng.IntN(40)
+		p := make([]byte, 4*n)
+		for i := range p {
+			p[i] = byte(rng.IntN(256))
+			if i%4 == 3 && rng.IntN(2) == 0 {
+				p[i] = []byte{0, 1, 254, 255}[rng.IntN(4)]
+			}
+		}
+		// c is p with up to 3 changes, as long as the row is, in a
+		// slice with room after it.
+		c := append(append([]byte(nil), p...), 1, 2, 3, 4)[:len(p)]
+		for range rng.IntN(4) {
+			i := rng.IntN(len(c))
+			switch rng.IntN(3) {
+			case 0:
+				c[i] += byte(1 + rng.IntN(255))
+			case 1:
+				c[i] += byte(1 + rng.IntN(8))
+			default:
+				c[i|3]++
+			}
+		}
+		limit := 255 * rng.IntN(32)
+		lf, ll := losslessDiff(p, c, limit)
+		if wf, wl := want(p, c, func(p, c []byte) bool { return string(p) == string(c) }); lf != wf || ll != wl {
+			t.Fatalf("losslessDiff(%v, %v) = %d, %d; want %d, %d", p, c, lf, ll, wf, wl)
+		}
+		f, l := lossyDiff(p, c, limit)
+		if wf, wl := want(p, c, func(p, c []byte) bool { return pixelsAreSimilar(p, c, limit) }); f != wf || l != wl {
+			t.Fatalf("lossyDiff(%v, %v, %d) = %d, %d; want %d, %d", p, c, limit, f, l, wf, wl)
+		}
+	}
+}

@@ -169,11 +169,15 @@ func losslessDiff(p, c []byte, _ int) (first, last int) {
 }
 
 // lossyDiff is losslessDiff for the pixels that are not similar
-// (pixelsAreSimilar with limit = 255*maxDiff).
+// (pixelsAreSimilar with limit = 255*maxDiff, written out in its loops,
+// which it does not inline).
 func lossyDiff(p, c []byte, limit int) (first, last int) {
+	c = c[:len(p)]
 	first = -1
-	for i := 0; i < len(p); i += 4 {
-		if !pixelsAreSimilar(p[i:i+4:i+4], c[i:i+4:i+4], limit) {
+	for i := 0; i+4 <= len(p); i += 4 {
+		s, d := p[i:i+4:i+4], c[i:i+4:i+4]
+		a := int(d[3])
+		if int(s[3]) != a || absDiff(s[0], d[0])*a > limit || absDiff(s[1], d[1])*a > limit || absDiff(s[2], d[2])*a > limit {
 			first = i / 4
 			break
 		}
@@ -181,11 +185,14 @@ func lossyDiff(p, c []byte, limit int) (first, last int) {
 	if first < 0 {
 		return -1, -1
 	}
-	for i := len(p) - 4; ; i -= 4 {
-		if !pixelsAreSimilar(p[i:i+4:i+4], c[i:i+4:i+4], limit) {
+	for i := len(p) - 4; i >= 0; i -= 4 {
+		s, d := p[i:i+4:i+4], c[i:i+4:i+4]
+		a := int(d[3])
+		if int(s[3]) != a || absDiff(s[0], d[0])*a > limit || absDiff(s[1], d[1])*a > limit || absDiff(s[2], d[2])*a > limit {
 			return first, i / 4
 		}
 	}
+	return first, first // not reached: the pixel first differs
 }
 
 // pixelsAreSimilar is PixelsAreSimilar on two RGBA pixels, src of the
