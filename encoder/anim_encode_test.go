@@ -1013,13 +1013,29 @@ func cloneFile(t *testing.T, e *AnimationEncoder) []byte {
 	return buf.Bytes()
 }
 
+// atCounter is a frame of an image type of its own, which AddFrame converts
+// through At (see rowConverter); it counts the calls.
+type atCounter struct {
+	*image.RGBA
+	calls int
+}
+
+func (c *atCounter) At(x, y int) color.Color {
+	c.calls++
+	return c.RGBA.At(x, y)
+}
+
 // TestAnimationEncoderCancel checks cancellation through the context of the
 // internal addFrame and encode, which AddFrameContext and EncodeContext
 // will be: done before any work, it changes nothing; done during the
 // conversion of a frame, between the searches of the changed rectangle or
 // in the frame's encode, it fails the encoder; during the encode of the
-// still picture of Encode, it changes nothing either.
+// still picture of Encode, it changes nothing either. Each poll is checked
+// where it is: the conversion stops within the 16 rows after the poll that
+// sees ctx done, and neither it nor the poll between the two searches
+// (lossy) lets the frame's encode start.
 func TestAnimationEncoderCancel(t *testing.T) {
+	defer func(f func(*image.NRGBA, *Config, func() bool) (payload, error)) { animEncodeFrame = f }(animEncodeFrame)
 	fs := spriteSeqFrames(64, 48, 3, 8, 1, 1, 3, 2)
 	rgba := image.NewRGBA(fs[1].Rect)
 	copy(rgba.Pix, fs[1].Pix) // opaque: the same pixels
@@ -1035,15 +1051,19 @@ func TestAnimationEncoderCancel(t *testing.T) {
 		want, _, _ := encodeAnim(t, 64, 48, o, nil, in)
 
 		for _, c := range []struct {
-			name   string
-			img    image.Image
-			n      int // calls of Err before ctx is done
-			sticky bool
+			name    string
+			img     image.Image // nil: an atCounter of rgba
+			n       int         // calls of Err before ctx is done
+			sticky  bool
+			rows    int  // rows converted before the cancel; -1: no conversion
+			encodes bool // the frame's encode starts before the cancel
 		}{
-			{"before", fs[1], 0, false},
-			{"conversion", rgba, 1, true},
-			{"search", fs[1], 1, true},
-			{"encode", fs[1], 3, true},
+			{"before", fs[1], 0, false, -1, false},
+			{"conversion", nil, 1, true, 0, false},
+			{"conversion row 16", nil, 2, true, 16, false},
+			// Lossless has one search: the poll after it is the encoder's.
+			{"search", fs[1], 1, true, -1, lossless},
+			{"encode", fs[1], 3, true, -1, true},
 		} {
 			e, err := NewAnimationEncoder(64, 48, o, nil)
 			if err != nil {
@@ -1052,8 +1072,25 @@ func TestAnimationEncoderCancel(t *testing.T) {
 			if err := e.AddFrame(fs[0], time.Second); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.addFrame(newCountdown(c.n), c.img, time.Second); err != context.Canceled {
+			img, counter := c.img, &atCounter{RGBA: rgba}
+			if img == nil {
+				img = counter
+			}
+			encodes := 0
+			animEncodeFrame = func(img *image.NRGBA, cfg *Config, interrupt func() bool) (payload, error) {
+				encodes++
+				return encodeFrame(img, cfg, interrupt)
+			}
+			err = e.addFrame(newCountdown(c.n), img, time.Second)
+			animEncodeFrame = encodeFrame
+			if err != context.Canceled {
 				t.Fatalf("lossless=%v, %s: %v, want context.Canceled", lossless, c.name, err)
+			}
+			if c.encodes != (encodes > 0) {
+				t.Errorf("lossless=%v, %s: %d frame encodes before the cancel", lossless, c.name, encodes)
+			}
+			if c.rows >= 0 && counter.calls != 64*c.rows {
+				t.Errorf("lossless=%v, %s: %d rows converted before the cancel, want %d", lossless, c.name, counter.calls/64, c.rows)
 			}
 			err = e.AddFrame(rgba, time.Second)
 			if c.sticky && err != context.Canceled || !c.sticky && err != nil {
