@@ -488,11 +488,13 @@ func isAnimated(t *testing.T, data []byte) bool {
 }
 
 // TestAnimationEncoderStill checks the animations that reduce to one
-// frame: they are written as still pictures; one *image.NRGBA frame that
-// covers the canvas is Encoder's file of that frame with the same options
-// (metadata included), byte for byte, however many identical frames
-// follow it; a frame that covers only part of the canvas is coded again
-// whole, as the animation shows it. Encode writes the same bytes again.
+// frame: they are written as still pictures, Encoder's file of that frame
+// with the same options (metadata included), byte for byte, however many
+// identical frames follow it. When the frame's changed rectangle covers
+// only part of the canvas (narrower, shorter or both, with transparent
+// black or other colors under alpha 0 around it), the still is coded again
+// from the reference, and must decode to the canvas. Encode writes the
+// same bytes again.
 func TestAnimationEncoderStill(t *testing.T) {
 	opaque := frameCanvas(61, 37, false, 3)
 	alpha := frameCanvas(61, 37, true, 4)
@@ -544,32 +546,89 @@ func TestAnimationEncoderStill(t *testing.T) {
 		})
 	}
 
-	// A frame on part of the canvas: transparent black elsewhere.
-	part := image.NewNRGBA(image.Rect(0, 0, 61, 37))
-	draw.Draw(part, image.Rect(9, 5, 40, 30), alpha, image.Point{}, draw.Src)
-	for _, o := range []*Options{lossless, lossy} {
-		in := &animFrames{}
-		in.add(part, time.Second)
-		in.add(part, time.Second)
-		got, e, _ := encodeAnim(t, 61, 37, o, nil, in)
-		if f := e.frames[0]; f.X != 8 || f.Y != 4 || f.Width != 32 || f.Height != 26 {
-			t.Fatalf("lossless=%v: frame at %d,%d %dx%d, want the changed rectangle 8,4 32x26", o.Lossless, f.X, f.Y, f.Width, f.Height)
+	// Frames whose changed rectangle is part of the canvas: Encode codes
+	// the still picture again from the reference, which must be the frame,
+	// even where it has colors under alpha 0 (a transparent margin that is
+	// not black, which Encoder keeps with Exact, as the lossy rectangle
+	// leaves it out: any two pixels of alpha 0 are similar).
+	lossyExact, _ := NewLossyEncoderOptions(PresetDefault, 75)
+	lossyExact.Exact = 1
+	losslessExact, _ := NewLosslessEncoderOptions(PresetDefault, 6)
+	losslessExact.Exact = 1
+	partFrame := func(r image.Rectangle, margin color.NRGBA) *image.NRGBA {
+		img := image.NewNRGBA(image.Rect(0, 0, 61, 37))
+		for i := 0; i < len(img.Pix); i += 4 {
+			// Not draw.Draw: it premultiplies the color, to black.
+			copy(img.Pix[i:], []byte{margin.R, margin.G, margin.B, margin.A})
 		}
-		if isAnimated(t, got) {
-			t.Fatalf("lossless=%v: an animation, want a still picture", o.Lossless)
-		}
-		if want := encoderFile(t, part, o); !bytes.Equal(got, want) {
-			// The reference is the frame here (it was transparent black
-			// where the frame is): the still is Encoder's file of it.
-			t.Errorf("lossless=%v: %d bytes, Encoder %d", o.Lossless, len(got), len(want))
-		}
-		var again bytes.Buffer
-		if err := e.Encode(&again); err != nil || !bytes.Equal(again.Bytes(), got) {
-			t.Errorf("lossless=%v: Encode again: %v, %d bytes, want %d", o.Lossless, err, again.Len(), len(got))
-		}
-		out := decodeAnim(t, got)
-		if len(out.frames) != 1 || o.Lossless && !visibleEqual(out.frames[0], part) {
-			t.Errorf("lossless=%v: the still is not the frame", o.Lossless)
+		draw.Draw(img, r, alpha, image.Point{}, draw.Src)
+		return img
+	}
+	opaqueBox := func(r image.Rectangle, margin color.NRGBA) *image.NRGBA {
+		img := partFrame(r, margin)
+		draw.Draw(img, r, opaque, image.Point{}, draw.Src)
+		return img
+	}
+	black, coloured := color.NRGBA{}, color.NRGBA{200, 100, 50, 0}
+	canvas := image.Rect(0, 0, 61, 37)
+	for _, c := range []struct {
+		name  string
+		img   *image.NRGBA
+		o     []*Options
+		rects [2]image.Rectangle // of the frame: lossy, lossless
+	}{
+		{"part", partFrame(image.Rect(9, 5, 40, 30), black), []*Options{lossless, lossy},
+			[2]image.Rectangle{image.Rect(8, 4, 40, 30), image.Rect(8, 4, 40, 30)}},
+		{"full width", opaqueBox(image.Rect(0, 11, 61, 37), black), []*Options{lossless, lossy},
+			[2]image.Rectangle{image.Rect(0, 10, 61, 37), image.Rect(0, 10, 61, 37)}},
+		{"full height", opaqueBox(image.Rect(13, 0, 61, 37), black), []*Options{lossless, lossy},
+			[2]image.Rectangle{image.Rect(12, 0, 61, 37), image.Rect(12, 0, 61, 37)}},
+		{"margin", opaqueBox(image.Rect(8, 8, 53, 29), coloured), []*Options{lossless, losslessExact, lossy, lossyExact},
+			[2]image.Rectangle{image.Rect(8, 8, 53, 29), canvas}},
+		{"margin full width", opaqueBox(image.Rect(0, 9, 61, 30), coloured), []*Options{lossy, lossyExact},
+			[2]image.Rectangle{image.Rect(0, 8, 61, 30), canvas}},
+	} {
+		for _, o := range c.o {
+			name := fmt.Sprintf("%s lossless=%v exact=%d", c.name, o.Lossless, o.Exact)
+			in := &animFrames{}
+			in.add(c.img, time.Second)
+			in.add(c.img, time.Second)
+			got, e, _ := encodeAnim(t, 61, 37, o, nil, in)
+			want := c.rects[0]
+			if o.Lossless {
+				want = c.rects[1]
+			}
+			if f := e.frames[0]; image.Rect(int(f.X), int(f.Y), int(f.X+f.Width), int(f.Y+f.Height)) != want {
+				t.Fatalf("%s: frame at %d,%d %dx%d, want the changed rectangle %v", name, f.X, f.Y, f.Width, f.Height, want)
+			}
+			if isAnimated(t, got) {
+				t.Fatalf("%s: an animation, want a still picture", name)
+			}
+			if want := encoderFile(t, c.img, o); !bytes.Equal(got, want) {
+				t.Errorf("%s: %d bytes, Encoder %d", name, len(got), len(want))
+			}
+			var again bytes.Buffer
+			if err := e.Encode(&again); err != nil || !bytes.Equal(again.Bytes(), got) {
+				t.Errorf("%s: Encode again: %v, %d bytes, want %d", name, err, again.Len(), len(got))
+			}
+			out := decodeAnim(t, got)
+			if len(out.frames) != 1 || out.frames[0].Rect != canvas {
+				t.Fatalf("%s: the still is not a picture of the canvas", name)
+			}
+			dec := out.frames[0]
+			if o.Lossless && (o.Exact != 0 && !bytesEqualNRGBA(dec, c.img) || !visibleEqual(dec, c.img)) {
+				t.Errorf("%s: the still is not the frame", name)
+			}
+			if o.Exact != 0 && c.img.Pix[3] == 0 && c.img.Pix[0] != 0 {
+				// Exact keeps the colors of the margin, lossy too (up to the
+				// loss of the codec).
+				for i, v := range dec.Pix[:3] {
+					if absDiff(v, c.img.Pix[i]) > 8 {
+						t.Errorf("%s: pixel (0, 0) is %v, want about %v", name, dec.Pix[:4], c.img.Pix[:4])
+						break
+					}
+				}
+			}
 		}
 	}
 }

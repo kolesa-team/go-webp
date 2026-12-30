@@ -81,8 +81,12 @@ type AnimationEncoder struct {
 
 	// ref is the painted reference: the canvas the frames kept so far
 	// show, in which each kept frame has copied its rectangle of the
-	// source. Frames are compared with it. refPix is its storage, from
-	// pixPool.
+	// source, and the first one the whole source. Frames are compared with
+	// it. Outside the first frame's rectangle it therefore holds the colors
+	// of the first source under alpha 0 where the decoder's canvas has
+	// transparent black (lossy only: lossless, the source is transparent
+	// black there), which changes no rectangle (see addFrame). refPix is
+	// its storage, from pixPool.
 	ref    *image.NRGBA
 	refPix []byte
 	// conv, from pixPool too (convPix), receives the frames that are not
@@ -186,9 +190,9 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 // values 2 and 4 apply to it, unlike in Encoder, which codes such a
 // picture lossy from its planes. The bytes of Encoder are promised for
 // *image.NRGBA frames only: an animation that reduces to one *image.NRGBA
-// frame covering the canvas is written as Encoder's encode of that frame
-// with the same options, byte for byte; one that reduces to an
-// *image.YCbCr or *image.NYCbCrA frame is not.
+// frame (the first, into which every other one merged) is written as
+// Encoder's encode of that frame with the same options, byte for byte;
+// one that reduces to an *image.YCbCr or *image.NYCbCrA frame is not.
 //
 // A frame that does not change what is shown (lossless: identical pixels;
 // lossy: pixels within the tolerance of the quality) is merged into the
@@ -320,7 +324,20 @@ func (e *AnimationEncoder) addFrame(ctx context.Context, img image.Image, d time
 			Image:    best.p.image(),
 			ALPH:     best.p.alph,
 		})
-		e.paint(sub, best.rect)
+		if first {
+			// The whole source. Outside the rectangle it has alpha 0
+			// (lossless: transparent black; lossy: any colors, similar to
+			// transparent black), so the still picture that Encode codes
+			// from the reference is Encoder's file of this frame, colors
+			// under alpha 0 included (Exact). The rectangles of later
+			// frames are those that transparent black there gives: a lossy
+			// frame's is the bounding box of its pixels that are not
+			// similar to the reference, and similarity to a pixel of alpha
+			// 0 does not depend on its colors.
+			e.paint(src, animRect{w: e.width, h: e.height})
+		} else {
+			e.paint(sub, best.rect)
+		}
 	}
 	e.totalMs, e.totalFrac, e.hasAlpha = ms, frac, hasAlpha
 	e.added++
@@ -449,8 +466,9 @@ func (e *AnimationEncoder) encode(ctx context.Context, w io.Writer) error {
 	f := &e.frames[0]
 	s := container.Still{Width: e.width, Height: e.height, Lossless: f.Lossless, Image: f.Image, ALPH: f.ALPH}
 	if int(f.Width) != e.width || int(f.Height) != e.height {
-		// The frame does not cover the canvas: code what it shows, the
-		// reference, as a still picture, once.
+		// The frame does not cover the canvas: code the reference, once.
+		// It is the first source (see AnimationEncoder.ref), so the still
+		// is Encoder's file of that frame.
 		if !e.stillSet {
 			p, err := animEncodeFrame(e.ref, e.config, interruptOf(ctx))
 			if cerr := ctx.Err(); cerr != nil && (err == nil || interrupted(err)) {
