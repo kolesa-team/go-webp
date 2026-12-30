@@ -216,7 +216,7 @@ func modifyALPH(t *testing.T, file []byte, f func([]byte) []byte) []byte {
 }
 
 // classCases returns the errors of the classification table: every row
-// that v2.2.0 has so far, through the entry points that return it, with
+// that v2.3.0 has so far, through the entry points that return it, with
 // the cases of v2.1.0 (webp.DecodeIntoContext with a done ctx,
 // cancellation while reading, NewDecoderBytes(nil), Scale above the cap, a
 // JPEG through http.MaxBytesReader) and of AnimationDecoder (the limits

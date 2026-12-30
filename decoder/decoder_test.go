@@ -387,7 +387,7 @@ func TestDecoder_Errors(t *testing.T) {
 	t.Run("animation", func(t *testing.T) {
 		// RIFF + VP8X with the animation flag + an empty ANIM chunk, no
 		// frame: libwebp's demuxer refuses it, and so does the poster
-		// (v2.1.0 and earlier refused every animation with
+		// (v2.2.0 and earlier refused every animation with
 		// VP8_STATUS_UNSUPPORTED_FEATURE).
 		anim := []byte("RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x09\x00\x00\x09\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 		anim[4] = byte(len(anim) - 8)

@@ -143,7 +143,7 @@ func TestReadAllLargeStream(t *testing.T) {
 
 // refNewDecoder is NewDecoder of v2.0.3, before it stopped reading early: it
 // reads all of r and only then checks the input. Its errors are the ones
-// NewDecoder must return. Since v2.2.0 it also copies the options, takes the
+// NewDecoder must return. Since v2.3.0 it also copies the options, takes the
 // effective limits and, for an animation, the background colour.
 func refNewDecoder(r io.Reader, options *Options) (*Decoder, error) {
 	data, err := refReadAll(r)

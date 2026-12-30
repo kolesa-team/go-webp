@@ -86,7 +86,7 @@ type (
 		UseDeltaPalette bool
 		UseSharpYuv     bool
 
-		// Metadata, if not nil, is written with the picture (v2.2.0): ICC before
+		// Metadata, if not nil, is written with the picture (v2.3.0): ICC before
 		// the image data (in an animation, before ANIM), EXIF and XMP after it.
 		// NewEncoder and NewAnimationEncoder copy the bytes it refers to, not only
 		// *Metadata: the caller may change or reuse them once the constructor has

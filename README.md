@@ -43,7 +43,7 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
   scratch/distroless containers.
 
 An animated WebP decodes to its poster, the first frame on a transparent
-canvas; v1, v2.0.x and v2.1.x reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
+canvas; v1 and v2.0.x to v2.2.x reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
 `decoder.AnimationDecoder` returns every frame, by default byte for byte as
 libwebp's `WebPAnimDecoder` (see [Animated WebP](#animated-webp)).
 
@@ -175,7 +175,7 @@ go run ./_examples/encode
 Lossless: `encoder.NewLosslessEncoderOptions(encoder.PresetDefault, level)`
 with `level` from 0 (fastest) to 9 (smallest), like `cwebp -z`.
 
-To keep an ICC profile, EXIF or XMP (since v2.2.0), set
+To keep an ICC profile, EXIF or XMP (since v2.3.0), set
 `options.Metadata = &utils.Metadata{ICCProfile: icc, EXIF: exif, XMP: xmp}`
 before encoding: the encoder copies the bytes, and an empty slice writes
 no chunk. `Metadata()` of a `decoder.Decoder` returns those chunks of a
@@ -393,13 +393,13 @@ text shows none.
 
 ## Animated WebP
 
-Since v2.2.0 every call that decodes a single image returns the poster of
+Since v2.3.0 every call that decodes a single image returns the poster of
 an animated file: the first frame placed at its offset on a transparent
 black image of the canvas size, which is the first image libwebp's
 `WebPAnimDecoder` gives. Tell animated files apart with
 `GetFeatures().HasAnimation`, not by an error.
 
-| Entry point | Still file | Animation, v2.0.x and v2.1.x | Animation, since v2.2.0 |
+| Entry point | Still file | Animation, v2.0.x to v2.2.x | Animation, since v2.3.0 |
 |---|---|---|---|
 | `image.Decode` | `*image.NRGBA`; when `golang.org/x/image/webp` is linked in, its result | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in, since `image.Decode` then uses it (see [Decode](#decode)) |
 | `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
@@ -742,7 +742,7 @@ call. For a service that decodes or encodes untrusted pictures:
   logs the panic with a hash of the input, keeps the input and answers
   500; then report the input privately, through GitHub's
   [private vulnerability reporting](https://github.com/kolesa-team/go-webp/security/advisories/new),
-  not in a public issue. Since v2.2.0 an animated file goes through a new
+  not in a public issue. Since v2.3.0 an animated file goes through a new
   demuxer on the default `Decode` path.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
@@ -924,8 +924,8 @@ error messages such as `cannot decode picture: VP8_STATUS_BITSTREAM_ERROR` or
 
 Other differences worth knowing:
 
-- v1, v2.0.x and v2.1.x answered an animated WebP with
-  `VP8_STATUS_UNSUPPORTED_FEATURE`; since v2.2.0 `Decode`, `DecodeInto`,
+- v1 and v2.0.x to v2.2.x answered an animated WebP with
+  `VP8_STATUS_UNSUPPORTED_FEATURE`; since v2.3.0 `Decode`, `DecodeInto`,
   their `Context` variants, `webp.Decode*` and `image.Decode` (unless
   `golang.org/x/image/webp` is linked in, see [Decode](#decode)) return its
   poster (see [Animated WebP](#animated-webp)). Code that relied on that

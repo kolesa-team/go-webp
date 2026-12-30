@@ -477,7 +477,7 @@ func (e *Encoder) encodeLossy(interrupt func() bool) ([]byte, error) {
 // of headroom followed by the VP8L or VP8 payload, and alph the ALPH
 // payload of a lossy picture with alpha, whose buf has no headroom.
 //
-// Without metadata the file is written as up to v2.1.0, by one of three
+// Without metadata the file is written as up to v2.2.0, by one of three
 // exits: VP8L and VP8 without alpha are framed in place, in the headroom,
 // and VP8 with alpha is assembled into a new buffer. With metadata, the
 // one branch taken before them, every file is assembled into a buffer of
