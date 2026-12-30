@@ -42,6 +42,7 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -1031,22 +1032,25 @@ func TestAnimationEncoderFiller(t *testing.T) {
 	}
 }
 
-// countdownCtx is a context that is done from the n+1-th call of Err on.
+// countdownCtx is a context that is done from the n+1-th call of Err on,
+// counted over every goroutine that polls it (the helpers of a frame's
+// encode do).
 type countdownCtx struct {
 	context.Context
-	n    int
+	left atomic.Int64
 	done chan struct{}
 }
 
 func newCountdown(n int) *countdownCtx {
-	return &countdownCtx{Context: context.Background(), n: n, done: make(chan struct{})}
+	c := &countdownCtx{Context: context.Background(), done: make(chan struct{})}
+	c.left.Store(int64(n))
+	return c
 }
 
 func (c *countdownCtx) Done() <-chan struct{} { return c.done }
 
 func (c *countdownCtx) Err() error {
-	if c.n > 0 {
-		c.n--
+	if c.left.Add(-1) >= 0 {
 		return nil
 	}
 	return context.Canceled
