@@ -27,6 +27,8 @@ import (
 	"image"
 	"math"
 	"math/bits"
+
+	"github.com/kolesa-team/go-webp/v2/internal/rowdiff"
 )
 
 // This file ports the search of the part of the canvas that a frame
@@ -85,8 +87,8 @@ func qualityToMaxDiff(quality float32) int {
 // of the canvas, to the columns and then the rows where curr differs from
 // prev, and returns the empty rectangle if nothing in r differs. lossless
 // compares the pixels exactly (ComparePixelsLossless); otherwise two
-// pixels differ unless pixelsAreSimilar with maxDiff
-// (ComparePixelsLossy).
+// pixels differ unless they are similar with maxDiff, as rowdiff.Lossy
+// compares them (PixelsAreSimilar, ComparePixelsLossy).
 //
 // libwebp drops the columns of r from the left while every pixel of the
 // column compares equal, then from the right, then the rows from the top
@@ -100,7 +102,7 @@ func minimizeChangeRect(prev, curr canvasView, r animRect, lossless bool, maxDif
 	if r.empty() {
 		return animRect{}
 	}
-	diff := lossyDiff
+	diff := rowdiff.Lossy
 	if lossless {
 		diff = losslessDiff
 	}
@@ -166,52 +168,6 @@ func losslessDiff(p, c []byte, _ int) (first, last int) {
 		}
 	}
 	return first, 0 // the odd pixel at the start
-}
-
-// lossyDiff is losslessDiff for the pixels that are not similar
-// (pixelsAreSimilar with limit = 255*maxDiff, written out in its loops,
-// which it does not inline).
-func lossyDiff(p, c []byte, limit int) (first, last int) {
-	c = c[:len(p)]
-	first = -1
-	for i := 0; i+4 <= len(p); i += 4 {
-		s, d := p[i:i+4:i+4], c[i:i+4:i+4]
-		a := int(d[3])
-		if int(s[3]) != a || absDiff(s[0], d[0])*a > limit || absDiff(s[1], d[1])*a > limit || absDiff(s[2], d[2])*a > limit {
-			first = i / 4
-			break
-		}
-	}
-	if first < 0 {
-		return -1, -1
-	}
-	for i := len(p) - 4; i >= 0; i -= 4 {
-		s, d := p[i:i+4:i+4], c[i:i+4:i+4]
-		a := int(d[3])
-		if int(s[3]) != a || absDiff(s[0], d[0])*a > limit || absDiff(s[1], d[1])*a > limit || absDiff(s[2], d[2])*a > limit {
-			return first, i / 4
-		}
-	}
-	return first, first // not reached: the pixel first differs
-}
-
-// pixelsAreSimilar is PixelsAreSimilar on two RGBA pixels, src of the
-// previous canvas and dst of the current one: their alphas are equal and
-// each color channel differs by at most maxDiff times 255 / alpha (limit
-// is 255*maxDiff), so that any two colors under alpha 0 are similar.
-func pixelsAreSimilar(src, dst []byte, limit int) bool {
-	a := int(dst[3])
-	return int(src[3]) == a &&
-		absDiff(src[0], dst[0])*a <= limit &&
-		absDiff(src[1], dst[1])*a <= limit &&
-		absDiff(src[2], dst[2])*a <= limit
-}
-
-func absDiff(a, b uint8) int {
-	if a > b {
-		return int(a - b)
-	}
-	return int(b - a)
 }
 
 // snapToEvenOffsets is SnapToEvenOffsets: an ANMF frame starts at even

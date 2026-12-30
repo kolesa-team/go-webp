@@ -30,6 +30,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/internal/rowdiff"
 )
 
 // The rectangles of the animation encoder are checked against libwebp
@@ -535,9 +537,9 @@ func TestPickBest(t *testing.T) {
 	}
 }
 
-// TestRowDiff checks losslessDiff and lossyDiff, the row compares of
+// TestRowDiff checks losslessDiff and rowdiff.Lossy, the row compares of
 // minimizeChangeRect, against their definitions pixel by pixel (bytes
-// equal; pixelsAreSimilar, which lossyDiff writes out in its loops), on
+// equal; pixelsAreSimilar), with the kernel of rowdiff in use, on
 // random rows of 1 to 40 pixels whose pixels differ, if at all, by a
 // little in a channel or by one in alpha, with random tolerances.
 func TestRowDiff(t *testing.T) {
@@ -582,9 +584,9 @@ func TestRowDiff(t *testing.T) {
 		if wf, wl := want(p, c, func(p, c []byte) bool { return string(p) == string(c) }); lf != wf || ll != wl {
 			t.Fatalf("losslessDiff(%v, %v) = %d, %d; want %d, %d", p, c, lf, ll, wf, wl)
 		}
-		f, l := lossyDiff(p, c, limit)
+		f, l := rowdiff.Lossy(p, c, limit)
 		if wf, wl := want(p, c, func(p, c []byte) bool { return pixelsAreSimilar(p, c, limit) }); f != wf || l != wl {
-			t.Fatalf("lossyDiff(%v, %v, %d) = %d, %d; want %d, %d", p, c, limit, f, l, wf, wl)
+			t.Fatalf("rowdiff.Lossy(%v, %v, %d) = %d, %d; want %d, %d", p, c, limit, f, l, wf, wl)
 		}
 	}
 }
