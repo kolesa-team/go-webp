@@ -90,9 +90,13 @@ func TestDequantizer(t *testing.T) {
 		return b.TotalAlloc - a.TotalAlloc
 	}
 	pooled, own := measure(Dequantize), measure(q.Dequantize)
-	t.Logf("after a collection: %d bytes with the pool, %d with a Dequantizer", pooled, own)
 	// Another goroutine of the process (the testing package's) may
-	// allocate a few bytes meanwhile.
+	// allocate meanwhile, a few bytes, or more (5096 bytes once on a
+	// Windows runner of GitHub's): take the least of a few calls.
+	for i := 0; i < 4 && own > 64; i++ {
+		own = min(own, measure(q.Dequantize))
+	}
+	t.Logf("after a collection: %d bytes with the pool, %d with a Dequantizer", pooled, own)
 	if own > 64 {
 		t.Errorf("a warm Dequantizer allocates %d bytes", own)
 	}
