@@ -30,10 +30,9 @@ name: Fuzz
 # title. The workflow reads no repository variables.
 #
 # Cost: one job per target and architecture, each about minutes + 3
-# runner-minutes. With the defaults (core tier, amd64 only, 5 minutes)
-# that is 14 jobs, about 2 hours of runner time (14 x 8 minutes). The all
-# tier has 76 targets per architecture. The run's summary gives the
-# estimate.
+# runner-minutes, so 8 runner-minutes per target with the defaults (core
+# tier, amd64 only, 5 minutes). The number of targets changes with the
+# code; the run's summary gives the count and the estimate.
 on:
   workflow_dispatch:
     inputs:

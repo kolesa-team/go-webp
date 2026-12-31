@@ -95,42 +95,59 @@
 #   campaign.log             what the script did, as it printed it
 #   campaign.conf, plan.tsv  the options and the plan; state/ the progress
 #
-# On the machine, in tmux or screen (the release branch may lack this
-# script if it was cut before it existed; then fuzz it with -C):
+# On the machine, in tmux or screen. Fuzz a git checkout of the release
+# commit, so that the summary can say it is that commit, unchanged (a tree
+# unpacked from git archive is reported as "not a git checkout"). The
+# release branch may lack this script if it was cut before it existed;
+# then fuzz it with -C:
 #
 #	git clone https://github.com/kolesa-team/go-webp.git && cd go-webp
 #	git worktree add ../release origin/release/v2.2.0
-#	.github/fuzz/campaign.sh -C ../release -n -d 21h -o ~/fuzz-v2.2.0 -p 10
-#	.github/fuzz/campaign.sh -C ../release -d 21h -o ~/fuzz-v2.2.0 -p 10
+#	.github/fuzz/campaign.sh -C ../release -n -d 21h -o ~/fuzz-v2.3.0 -p 10
+#	.github/fuzz/campaign.sh -C ../release -d 21h -o ~/fuzz-v2.3.0 -p 10
 #
 # 21h, not 24h: the machine is lent for 24 hours in all, and the rest of
-# the day is for the setup, the anim_raw replay of the corpus and a re-run
-# of the targets a fix touches. Keep the corpus for the next campaigns:
+# the day is for the setup, the replay of the corpus and a re-run of the
+# targets a fix touches. Keep the corpus for the next campaigns:
 #
-#	tar -C ~/fuzz-v2.2.0/gocache -czf ~/corpus-v2.2.0.tgz fuzz
+#	tar -C ~/fuzz-v2.3.0/gocache -czf ~/corpus-v2.3.0.tgz fuzz
 #
 # After a fix of something the campaign found, fuzz the affected targets
 # again on the new commit, from the corpus of the first campaign, in a new
 # directory and in the time left of the 24 hours (here 3h at most):
 #
-#	.github/fuzz/campaign.sh -C ../release -d 2h -o ~/fuzz-v2.2.0-fix1 \
-#	    -s ~/fuzz-v2.2.0 -f '^(decoder|internal/vp8l)\.'
+#	.github/fuzz/campaign.sh -C ../release -d 2h -o ~/fuzz-v2.3.0-fix1 \
+#	    -s ~/fuzz-v2.3.0 -f '^(decoder|internal/vp8l)\.'
 #
 # To reproduce a failure, copy the failing inputs into the checkout and run
 # the target's seed corpus, which includes them:
 #
-#	cp -R ~/fuzz-v2.2.0/crashers/. ../release/
+#	cp -R ~/fuzz-v2.3.0/crashers/. ../release/
 #	cd ../release && go test -run '^FuzzDecode$' ./decoder
 #
-# To replay failing inputs or a corpus through tools that read plain files
-# (dwebp, webpinfo, the anim_raw oracle), convert them with fuzzraw first:
+# To compare the corpora with libwebp, replay them through
+# TestInteropReplayCorpus: it reads the corpus files as they are and
+# compares the verdicts, the frame tables and the posters of both
+# decoders. It needs anim_raw (decoder/testdata/anim/anim_raw.c built
+# against libwebp 1.6.0, as ci.yml builds it) and the directories to
+# replay in REPLAY_CORPUS, a list like PATH. The campaign's corpora are in
+# <out>/gocache/fuzz, not in $(go env GOCACHE). Add crashers/ only if it
+# holds files: the test fails on a directory without inputs.
+#
+#	C=~/fuzz-v2.3.0/gocache/fuzz/github.com/kolesa-team/go-webp/v2
+#	R=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes
+#	R=$R:$C/decoder/FuzzAnimDecode:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse
+#	if [ -n "$(find ~/fuzz-v2.3.0/crashers -type f)" ]; then R=$R:$HOME/fuzz-v2.3.0/crashers; fi
+#	cd ../release && CI=true ANIM_RAW=/path/to/anim_raw REPLAY_CORPUS=$R \
+#	    go test -count=1 -tags interop -run '^TestInteropReplayCorpus$' -v ./decoder
+#
+# REPLAY_CORPUS=$C, the whole module, works too and replays the byte
+# inputs of every other target as well. For tools that read plain files
+# (dwebp, webpinfo), convert corpus files to raw inputs with fuzzraw, then
+# run the tool on each file of /tmp/raw:
 #
 #	go run ./internal/cmd/fuzzraw -o /tmp/raw \
-#	    ~/fuzz-v2.2.0/crashers/decoder/testdata/fuzz/FuzzDecode \
-#	    ~/fuzz-v2.2.0/gocache/fuzz/github.com/kolesa-team/go-webp/v2/decoder/FuzzDecode
-#	for f in /tmp/raw/*; do
-#	    mkdir -p "/tmp/out/${f##*/}" && anim_raw "$f" "/tmp/out/${f##*/}"
-#	done
+#	    ~/fuzz-v2.3.0/gocache/fuzz/github.com/kolesa-team/go-webp/v2/decoder/FuzzDecode
 
 # No set -e: the campaign runs for hours, and a command that fails in a
 # harmless way (a grep that finds nothing, a process already gone) must not

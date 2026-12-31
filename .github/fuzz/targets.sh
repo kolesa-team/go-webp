@@ -38,7 +38,7 @@
 set -euo pipefail
 
 # The core tier, an extended regexp over "<package>.<Target>": the decoding
-# path of untrusted input and the animation work of v2.2.0 (stages 1 to 4
+# path of untrusted input and the animation work of v2.3.0 (stages 1 to 4
 # of the animation design). Every target of decoder and internal/container,
 # the bitstream decoders of internal/vp8, internal/vp8l and internal/alpha,
 # and the animation targets (FuzzAnim*, FuzzDemux*) in whatever package.
