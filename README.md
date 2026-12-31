@@ -251,9 +251,10 @@ pixel; all 0xff for an opaque picture).
   plane mirrored), `BypassFiltering`, `DitheringStrength`,
   `AlphaDitheringStrength` (for `DecodeNYCbCrA`) and `UseThreads` apply;
   `Scale` is refused with `VP8_STATUS_INVALID_PARAM`.
-- Lossless pictures and animations, and pictures with alpha for
-  `DecodeYCbCr`, are refused with `VP8_STATUS_UNSUPPORTED_FEATURE`: check
-  `GetFeatures()` first.
+- Lossless pictures and animations (since v2.3.0 also a truncated or
+  damaged animation), and pictures with alpha for `DecodeYCbCr`, are
+  refused with `VP8_STATUS_UNSUPPORTED_FEATURE`: check `GetFeatures()`
+  first.
 - A lossy encode of the result (`webp.Encode`, `encoder.NewEncoder`) takes
   the planes without a conversion to RGB (see [Migrating from
   v1](#migrating-from-v1)) but reads them, like the `image` package, as
@@ -410,7 +411,7 @@ black image of the canvas size, which is the first image libwebp's
 | `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel`; when `golang.org/x/image/webp` is linked in, `image.DecodeConfig` gives its result: the size, and `color.YCbCrModel`, `color.NYCbCrAModel` or `color.NRGBAModel` (see [Decode](#decode)) | size of the canvas | the same, which is the size `webp.Decode` returns without `Crop` and `Scale`; no limit applies to `webp.DecodeConfig`, nor to `image.DecodeConfig` unless `golang.org/x/image/webp` is linked in: a canvas larger than `MaxPixels` is reported, and `webp.Decode` refuses it with an error that wraps a `*decoder.LimitError` |
 | `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
 | `GetFeatures` of a `Decoder` | the same | the same | the same, and `Background` is the color of the ANIM chunk |
-| `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` | the same: a composited picture has no Y'CbCr form |
+| `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` (a truncated one: `VP8_STATUS_NOT_ENOUGH_DATA`; some chunk layouts: `VP8_STATUS_BITSTREAM_ERROR`) | `VP8_STATUS_UNSUPPORTED_FEATURE` for every file `GetFeatures` reports as animated, truncated or damaged ones included: a composited picture has no Y'CbCr form |
 | `NewDecoder`, `NewDecoderBytes` | success | success | the same verdict; no limit applies |
 
 The poster:

@@ -376,7 +376,9 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 // frame. For an animated file HasAlpha is the VP8X flag only: the poster may
 // have transparent pixels around the first frame even when it is false.
 // GetFeatures().HasAnimation tells animated files apart. DecodeYCbCr and
-// DecodeNYCbCrA refuse animated files, as before.
+// DecodeNYCbCrA refuse animated files with VP8_STATUS_UNSUPPORTED_FEATURE,
+// since v2.3.0 also a truncated or damaged one, which they refused with the
+// container's status code before.
 func (d *Decoder) Decode() (image.Image, error) {
 	img, err := d.decode(call{})
 	if err != nil {
