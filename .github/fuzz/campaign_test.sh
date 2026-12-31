@@ -141,6 +141,11 @@ cat > "${work}/bin/go" << 'EOF'
 case $1 in
   env)
     shift
+    # A slow machine: the go env GOOS GOARCH that each session runs once
+    # takes FAKE_ENV_SLOW seconds more.
+    if [[ -n ${FAKE_ENV_SLOW:-} && $* == 'GOOS GOARCH' ]]; then
+      sleep "${FAKE_ENV_SLOW}"
+    fi
     # A stop file written before the campaign takes its lock: at the
     # first go env, once.
     if [[ -n ${FAKE_ENV_STOP:-} && ! -e ${FAKE_ENV_STOP%/*}.once ]]; then
@@ -278,7 +283,8 @@ export PATH=${work}/bin:${PATH}
 # ---- Helpers.
 
 # cmp_run NAME WANT ARGS... runs campaign.sh -C mod ARGS, its output in
-# out/NAME, and checks its exit status.
+# out/NAME, and checks its exit status: WANT, or one of the statuses WANT
+# separates with "|".
 mkdir -p "${work}/out" || exit 1
 rc=0
 cmp_run() {
@@ -286,7 +292,7 @@ cmp_run() {
   shift 2
   rc=0
   bash "${campaign}" -C "${mod}" "$@" > "${work}/out/${name}" 2>&1 < /dev/null || rc=$?
-  if [[ ${rc} -eq ${want} ]]; then
+  if [[ ${rc} =~ ^(${want})$ ]]; then
     ok "${name}: exit ${rc}"
   else
     bad "${name}: exit ${rc}, want ${want}; output:"
@@ -819,8 +825,13 @@ done
 # A stop while the session replays the input of a run that an earlier one
 # left, here a replay that hangs: SIGTERM, then the stop file. The session
 # ends the replay and stops at once, leaves nothing running and frees the
-# lock; the next session replays the input again.
+# lock; the next session replays the input again. Four sessions of one
+# campaign run before the job resumes, and on a slow machine (Git Bash,
+# here a fake one with 3 s more per session) they leave it less than 90%
+# of its plan: the job may end short, which is right and not what this
+# case checks.
 o14=${work}/c14
+export FAKE_ENV_SLOW=3
 lost "${o14}" run-recover
 export FAKE_REPLAY_HANG=${work}/replay-pid-recover
 for how in term stopfile; do
@@ -861,10 +872,11 @@ for how in term stopfile; do
 done
 unset FAKE_REPLAY_HANG
 has 'run-recover-stopfile: seen' "${work}/out/run-recover-stopfile" 'found the stop file'
-cmp_run run-recover-resume 0 -o "${o14}"
+cmp_run run-recover-resume '0|3' -o "${o14}"
+unset FAKE_ENV_SLOW
 has 'run-recover-resume: a suspect' "${work}/out/run-recover-resume" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
-has 'run-recover-resume: PASSED' "${o14}/summary.md" 'Result: \*\*PASSED'
-has 'run-recover-resume: counted' "${o14}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+has 'run-recover-resume: PASSED or INCOMPLETE' "${o14}/summary.md" 'Result: \*\*(PASSED|INCOMPLETE)'
+has 'run-recover-resume: counted' "${o14}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	(ok|short)	0	1$'
 no_fakes run-recover-resume
 
 # A stop while the jobs fuzz, after one wrote an input: the session stops
