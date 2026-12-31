@@ -3,9 +3,10 @@
 # targets.sh, so it fuzzes nothing and loads no core: plans in which a
 # class of jobs stays empty, the limits of the duration and of the
 # machine's time, CRLF line ends, and (without -q) short campaigns that
-# pass, stop on a signal or on the stop file and resume, find a crash, or
-# run on a tree that is not a git checkout. It runs where campaign.sh
-# runs: bash 3.2 (macOS) and later, Linux, and Git Bash on Windows.
+# pass, stop on a signal or on the stop file (also one written during the
+# setup) and resume, find a crash, or run on a tree that is not a git
+# checkout. It runs where campaign.sh runs: bash 3.2 (macOS) and later,
+# Linux, and Git Bash on Windows.
 #
 # Usage: .github/fuzz/campaign_test.sh [-q]
 #
@@ -85,6 +86,10 @@ while getopts ':C:t:a:T:f:' o; do
     *) ;;
   esac
 done
+# A stop file written while the campaign sets up.
+if [[ -n ${FAKE_SETUP_STOP:-} ]]; then
+  : > "${FAKE_SETUP_STOP}"
+fi
 while read -r pkg target class pure; do
   [[ ${tier} == all || ${class} == core ]] || continue
   [[ -z ${tags} || ${pure} == 1 ]] || continue
@@ -381,6 +386,26 @@ else
   ok 'run-crash: the checkout is unchanged'
 fi
 no_fakes run-crash
+
+# A stop file written during the setup stops the session; one there before
+# a session starts is old and goes.
+o9=${work}/c9
+export FAKE_SETUP_STOP=${o9}/STOP
+cmp_run run-setup-stop 143 -d 60 -t core -f '^a\.FuzzA1$' -j 1 -w 1 -o "${o9}"
+unset FAKE_SETUP_STOP
+has 'run-setup-stop: seen' "${o9}/campaign.log" 'found the stop file .*: stopping as on SIGTERM'
+hasnt 'run-setup-stop: not taken for an old one' "${o9}/campaign.log" 'removed the stop file'
+hasnt 'run-setup-stop: no job started' "${o9}/campaign.log" ': started, '
+if [[ -e ${o9}/STOP ]]; then
+  bad 'run-setup-stop: STOP is still there'
+else
+  ok 'run-setup-stop: STOP removed'
+fi
+touch "${o9}/STOP"
+cmp_run run-stale-stop 0 -o "${o9}"
+has 'run-stale-stop: removed' "${o9}/campaign.log" 'removed the stop file .* of an earlier session'
+has 'run-stale-stop: PASSED' "${o9}/summary.md" 'Result: \*\*PASSED'
+no_fakes run-stale-stop
 
 printf '%d passed, %d failed\n' "${passed}" "${failed}"
 [[ ${failed} -eq 0 ]]

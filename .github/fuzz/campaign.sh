@@ -75,7 +75,9 @@
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
 # keeps what it found; on Windows see below) and ends the campaign, and so
 # does a file named STOP in the output directory (touch dir/STOP), which
-# needs no terminal or process id; the script removes it. Running the same
+# needs no terminal or process id; the script removes it. A STOP that is
+# there when a session starts is left from an earlier one and goes; one
+# written later, during the setup too, stops the session. Running the same
 # command, or just "campaign.sh -o dir", resumes the campaign: the
 # finished jobs are skipped and a stopped job runs for the rest of its
 # time.
@@ -984,6 +986,15 @@ fi
 echo "$$" > "${LOCK}/pid" || die "cannot write ${LOCK}/pid"
 boot_id > "${LOCK}/boot"
 
+# The stop file, which stops the session as SIGTERM does. One there now is
+# left from an earlier session and would stop this one at once: it goes.
+# One written from now on, during the setup too, stops this session.
+STOPFILE=${OUT}/STOP
+if [[ -e ${STOPFILE} ]]; then
+  rm -f "${STOPFILE}"
+  say "removed the stop file ${STOPFILE} of an earlier session"
+fi
+
 HEAD=$(head_commit)
 if [[ ${conf_exists} == false ]]; then
   if ! plan=$(make_plan); then
@@ -1496,14 +1507,8 @@ END_AT=${remaining}
 STOP_AT=$((END_AT - STOP_MARGIN))
 
 # A signal makes the loop below stop the jobs and end the session, and so
-# does the stop file, as SIGTERM. One left from before this session would
-# stop it at once: it goes.
+# does the stop file (STOPFILE), as SIGTERM.
 SIGNALED=''
-STOPFILE=${OUT}/STOP
-if [[ -e ${STOPFILE} ]]; then
-  rm -f "${STOPFILE}"
-  say "removed the stop file ${STOPFILE} of an earlier session"
-fi
 trap 'SIGNALED=${SIGNALED:-INT}' INT
 trap 'SIGNALED=${SIGNALED:-TERM}' TERM
 trap 'SIGNALED=${SIGNALED:-HUP}' HUP
