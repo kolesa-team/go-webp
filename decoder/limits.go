@@ -36,10 +36,12 @@ var ErrLimitExceeded = errors.New("decoder: input exceeds a limit")
 // Limit names a field of Limits (since v2.3.0).
 type Limit string
 
+// The values of Limit, one for each field of Limits, as LimitError.Limit
+// reports them.
 const (
-	LimitPixels      Limit = "MaxPixels"
-	LimitFrames      Limit = "MaxFrames"      // reported by AnimationDecoder
-	LimitTotalPixels Limit = "MaxTotalPixels" // reported by AnimationDecoder
+	LimitPixels      Limit = "MaxPixels"      // reported by the decode calls, Animation and NewAnimationDecoder
+	LimitFrames      Limit = "MaxFrames"      // reported by Animation and NewAnimationDecoder
+	LimitTotalPixels Limit = "MaxTotalPixels" // reported by Animation and NewAnimationDecoder
 )
 
 // LimitError reports which field of Options.Limits an input exceeds (since
