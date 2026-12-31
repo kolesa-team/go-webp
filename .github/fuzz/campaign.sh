@@ -701,7 +701,7 @@ make_plan() {
   fi
   local each_core=${times% *} each_other=${times#* }
 
-  local -a lines_core lines_core_pure lines_other lines_other_pure
+  local -a lines_core=() lines_core_pure=() lines_other=() lines_other_pure=()
   local d p
   while read -r pkg target class haspure; do
     t=${each_other}
