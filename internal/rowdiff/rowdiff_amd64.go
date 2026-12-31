@@ -29,8 +29,9 @@ import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 const topLevel = cpuinfo.AVX512
 
 // level selects the x86 SIMD level of Lossy; the tests lower it to cover
-// every level. AVX-512 (with BW) is about 40% faster than AVX2 on a row
-// it scans to the end, on Zen 5.
+// every level (TestKernelChoice also raises it, but runs no kernel).
+// AVX-512 (with BW) is about 40% faster than AVX2 on a row it scans to
+// the end, on Zen 5.
 var level = min(cpuinfo.Max, topLevel)
 
 // lossySSE41 and lossyAVX2 are Lossy on the n pixels of p and c, for
@@ -48,22 +49,33 @@ func lossyAVX2(p, c *byte, n, limit int) (first, last int)
 //go:noescape
 func lossyAVX512(p, c *byte, n, limit int) (first, last int)
 
-// lossy is Lossy for 0 <= limit <= maxLimit, with the SIMD level of
-// level; rows too short for a level take the one below (AVX-512 loads
-// the pixels after its last whole block with a mask, so it takes any
-// row).
+// lossy is Lossy for 0 <= limit <= maxLimit, with the kernel of the
+// highest level that is selected and takes a row of n pixels, so that a
+// row too short for a level takes the one below.
 func lossy(p, c []byte, limit int) (first, last int) {
 	n := len(p) / 4
 	switch {
-	case level >= cpuinfo.AVX512 && n > 0:
+	case runsAVX512(n):
 		return lossyAVX512(&p[0], &c[0], n, limit)
-	case level >= cpuinfo.AVX2 && n >= 8:
+	case runsAVX2(n):
 		return lossyAVX2(&p[0], &c[0], n, limit)
-	case level >= cpuinfo.SSE41 && n >= 4:
+	case runsSSE41(n):
 		return lossySSE41(&p[0], &c[0], n, limit)
 	}
 	return lossyGo(p, c, limit)
 }
+
+// runsAVX512, runsAVX2 and runsSSE41 report whether the kernel of their
+// level is selected (level is at least that level) and takes a row of n
+// pixels: AVX-512, which loads the pixels after its last whole block with
+// a mask, from 1 pixel on, AVX2 from 8 and SSE4.1 from 4. lossy tries
+// them from the highest level down. TestKernelChoice checks them, so
+// that the tests and benchmarks of a level run its kernel.
+func runsAVX512(n int) bool { return level >= cpuinfo.AVX512 && n > 0 }
+
+func runsAVX2(n int) bool { return level >= cpuinfo.AVX2 && n >= 8 }
+
+func runsSSE41(n int) bool { return level >= cpuinfo.SSE41 && n >= 4 }
 
 func kernels() []string {
 	var names []string

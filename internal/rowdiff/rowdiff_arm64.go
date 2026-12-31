@@ -32,13 +32,19 @@ func lossyNEON(p, c *byte, n, limit int) (first, last int)
 // neon selects the NEON kernel; the tests clear it to run the Go one.
 var neon = true
 
-// lossy is Lossy for 0 <= limit <= maxLimit: with NEON from 16 pixels on.
+// lossy is Lossy for 0 <= limit <= maxLimit: with NEON where neonFor
+// says so.
 func lossy(p, c []byte, limit int) (first, last int) {
-	if n := len(p) / 4; neon && n >= 16 {
+	if n := len(p) / 4; neonFor(n) {
 		return lossyNEON(&p[0], &c[0], n, limit)
 	}
 	return lossyGo(p, c, limit)
 }
+
+// neonFor reports whether lossy runs the NEON kernel on a row of n
+// pixels: when it is selected, from 16 pixels on. TestKernelChoice
+// checks it, so that the tests and benchmarks of the NEON kernel run it.
+func neonFor(n int) bool { return neon && n >= 16 }
 
 func kernels() []string { return []string{"go", "neon"} }
 
