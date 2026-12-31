@@ -23,11 +23,16 @@
 // encoder's search of the rectangle that a frame changes
 // (encoder/anim_rect.go, a port of libwebp 1.6.0's src/mux/anim_encode.c).
 // Lossy finds the first and the last pixels of a row that are not similar
-// under libwebp's PixelsAreSimilar. It is the one place of that search
-// that shows in profiles (a lossy fade scans every pixel of the frames it
-// merges), so it has SIMD kernels: NEON on arm64, SSE4.1, AVX2 and
-// AVX-512 on amd64. Each one gives the results of the Go code, lossyGo,
-// for every input.
+// under libwebp's PixelsAreSimilar. On a lossy fade, which scans every
+// pixel of the frames it merges, the search spends its time there: about
+// 16% of a steady lossy fade frame, in an arm64 profile of the Go code
+// before these kernels. So Lossy has SIMD kernels: NEON on arm64, SSE4.1,
+// AVX2 and AVX-512 on amd64. Each one gives the results of the Go code,
+// lossyGo, for every input. The other part of the search that shows in
+// profiles is the exact compare it starts with, bytes.Equal (memequal) in
+// the encoder over the rows that did not change: about 36% of a steady
+// lossy sprite frame in the same kind of profile. That compare stays as
+// it is.
 package rowdiff
 
 // Algorithm adapted from libwebp (BSD-3-Clause): src/mux/anim_encode.c
