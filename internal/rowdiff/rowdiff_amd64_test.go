@@ -34,6 +34,32 @@ import (
 // level takes.
 var minPixels = map[cpuinfo.Level]int{cpuinfo.SSE41: 4, cpuinfo.AVX2: 8}
 
+// TestKernelsAMD64 pins the kernels of Lossy on this machine to
+// cpuinfo.Max: go, then sse41 and avx2 as far as Max reaches, the last of
+// them the default. There is no AVX-512 kernel, so at that level the list
+// still ends at avx2, the default. Every other test that goes through
+// Lossy, here and in the encoder, runs the kernels of this list (Kernels),
+// and topLevel decides both the list and the default: without this test,
+// topLevel lowered to SSE41 would leave the AVX2 kernel unused by Lossy
+// while every test passed (TestAsmKernels still calls it directly). It
+// has its own build tag because with purego Kernels is only go whatever
+// Max is.
+func TestKernelsAMD64(t *testing.T) {
+	want := []string{"go"}
+	if cpuinfo.Max >= cpuinfo.SSE41 {
+		want = append(want, "sse41")
+	}
+	if cpuinfo.Max >= cpuinfo.AVX2 {
+		want = append(want, "avx2")
+	}
+	got, def := Kernels(), kernel()
+	if !slices.Equal(got, want) || def != want[len(want)-1] {
+		t.Fatalf("cpuinfo.Max %v: Kernels() = %v, default %s; want %v, default %s",
+			cpuinfo.Max, got, def, want, want[len(want)-1])
+	}
+	t.Logf("cpuinfo.Max %v: kernels %v, default %s", cpuinfo.Max, got, def)
+}
+
 // TestAsmKernels calls each x86 kernel that the CPU can run directly
 // (checkKernel), so that it is tested even if lossy did not choose it.
 func TestAsmKernels(t *testing.T) {

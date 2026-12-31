@@ -31,6 +31,7 @@ import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 // faster than the AVX2 one on an AMD EPYC 4245P (Zen 5, full-width
 // 512-bit units), less than the 1% a level must add over the one below
 // it, although it took about 40% less time on a row it scans to the end.
+// TestKernelsAMD64 pins it.
 const topLevel = cpuinfo.AVX2
 
 // level selects the x86 SIMD level of Lossy; the tests lower it to cover

@@ -23,7 +23,29 @@
 
 package rowdiff
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
+)
+
+// TestKernelsARM64 pins the kernels of Lossy on arm64: go and neon, neon
+// the default. Every arm64 CPU has NEON, so the list does not depend on
+// cpuinfo.Max, which is Go on arm64 (it counts x86 levels). Every other
+// test that goes through Lossy, here and in the encoder, runs the kernels
+// of this list (Kernels), so a list without neon, or another default,
+// would leave the NEON kernel unused by Lossy and untested through it.
+// It has its own build tag because with purego Kernels is only go.
+func TestKernelsARM64(t *testing.T) {
+	want := []string{"go", "neon"}
+	got, def := Kernels(), kernel()
+	if !slices.Equal(got, want) || def != "neon" {
+		t.Fatalf("cpuinfo.Max %v: Kernels() = %v, default %s; want %v, default neon",
+			cpuinfo.Max, got, def, want)
+	}
+	t.Logf("cpuinfo.Max %v: kernels %v, default %s", cpuinfo.Max, got, def)
+}
 
 // TestAsmKernels calls the NEON kernel directly (checkKernel), so that it
 // is tested even if lossy did not choose it.
