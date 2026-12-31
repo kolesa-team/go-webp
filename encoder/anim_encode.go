@@ -21,6 +21,9 @@
 
 package encoder
 
+// Algorithm adapted from libwebp (BSD-3-Clause): src/mux/anim_encode.c
+// (IncreasePreviousDuration, lossy_1x1_bytes, lossless_1x1_bytes).
+
 import (
 	"context"
 	"fmt"

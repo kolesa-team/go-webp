@@ -21,6 +21,9 @@
 
 package container
 
+// Algorithm adapted from libwebp (BSD-3-Clause): src/demux/demux.c
+// (ParseVP8XChunks, ParseAnimationFrame, StoreFrame).
+
 import "encoding/binary"
 
 // anmfHeaderSize is the size of the frame header at the start of an ANMF

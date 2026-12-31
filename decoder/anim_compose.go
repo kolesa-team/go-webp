@@ -21,6 +21,9 @@
 
 package decoder
 
+// Algorithm adapted from libwebp (BSD-3-Clause): src/demux/anim_decode.c
+// (IsKeyFrame, WebPAnimDecoderGetNext).
+
 import (
 	"image"
 	"io"

@@ -21,6 +21,10 @@
 
 package encoder
 
+// Algorithm adapted from libwebp (BSD-3-Clause): src/mux/anim_encode.c
+// (MinimizeChangeRectangle, ComparePixelsLossless, ComparePixelsLossy,
+// QualityToMaxDiff, SnapToEvenOffsets, GetSubRect, GetSubRects).
+
 import (
 	"bytes"
 	"encoding/binary"

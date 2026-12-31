@@ -21,6 +21,10 @@
 
 package container
 
+// Algorithm adapted from libwebp (BSD-3-Clause): src/demux/demux.c
+// (WebPDemuxer, MemBuffer, ParseVP8X, ParseVP8XChunks, ParseSingleImage,
+// ParseAnimationFrame, StoreFrame, IsValidExtendedFormat).
+
 import (
 	"encoding/binary"
 	"math"
