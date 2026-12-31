@@ -298,9 +298,11 @@ func gifToWebP(g *gif.GIF, out io.Writer) error {
 // part of the screen to draw over what is there, and AnimationEncoder takes
 // the whole canvas after each one.
 func ExampleAnimationEncoder_gif() {
-	// A GIF of three frames: a background with a box and a transparent
+	// A GIF of four frames: a background with a box and a transparent
 	// corner; a square moved over it and then taken away (disposal to
-	// the previous frame); the box grown, in a frame of its own.
+	// the previous frame); the box grown, in a frame of its own, and then
+	// cleared (disposal to the background); a mark in another place,
+	// shown over the cleared box.
 	pal := color.Palette{color.Transparent, palette.WebSafe[5], palette.WebSafe[180], color.White}
 	full := image.NewPaletted(image.Rect(0, 0, 40, 30), pal)
 	draw.Draw(full, full.Rect, image.NewUniform(pal[1]), image.Point{}, draw.Src)
@@ -310,11 +312,13 @@ func ExampleAnimationEncoder_gif() {
 	draw.Draw(moved, image.Rect(22, 12, 30, 20), image.NewUniform(pal[2]), image.Point{}, draw.Src)
 	box := image.NewPaletted(image.Rect(3, 3, 17, 17), pal)
 	draw.Draw(box, box.Rect, image.NewUniform(pal[3]), image.Point{}, draw.Src)
+	mark := image.NewPaletted(image.Rect(32, 22, 38, 28), pal)
+	draw.Draw(mark, mark.Rect, image.NewUniform(pal[2]), image.Point{}, draw.Src)
 	var file bytes.Buffer
 	err := gif.EncodeAll(&file, &gif.GIF{
-		Image:     []*image.Paletted{full, moved, box},
-		Delay:     []int{50, 0, 120}, // hundredths of a second
-		Disposal:  []byte{gif.DisposalNone, gif.DisposalPrevious, gif.DisposalBackground},
+		Image:     []*image.Paletted{full, moved, box, mark},
+		Delay:     []int{50, 0, 120, 30}, // hundredths of a second
+		Disposal:  []byte{gif.DisposalNone, gif.DisposalPrevious, gif.DisposalBackground, gif.DisposalNone},
 		LoopCount: 2, // three plays
 	})
 	if err != nil {
@@ -347,8 +351,9 @@ func ExampleAnimationEncoder_gif() {
 		fmt.Println(frame.Index, frame.Duration, frame.Rect, img.NRGBAAt(4, 4), img.NRGBAAt(25, 15), img.NRGBAAt(35, 5))
 	}
 	// Output:
-	// 40x30, 3 frames, 3 plays
+	// 40x30, 4 frames, 3 plays
 	// 0 500ms (0,0)-(40,30) {0 0 255 255} {0 0 255 255} {0 0 0 0}
 	// 1 100ms (22,12)-(30,20) {0 0 255 255} {255 0 0 255} {0 0 0 0}
 	// 2 1.2s (2,2)-(30,20) {255 255 255 255} {0 0 255 255} {0 0 0 0}
+	// 3 300ms (2,2)-(38,28) {0 0 0 0} {0 0 255 255} {0 0 0 0}
 }

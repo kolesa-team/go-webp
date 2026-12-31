@@ -25,9 +25,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
+	"image/gif"
 	"image/jpeg"
 	"io"
 	"os"
@@ -40,8 +42,9 @@ import (
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
-// The tests of transcodeWebP, the function of ExampleAnimationEncoder_transcode
-// that services copy, on the inputs its checks are there for.
+// The tests of transcodeWebP and gifToWebP, the functions of
+// ExampleAnimationEncoder_transcode and ExampleAnimationEncoder_gif that
+// services copy, on the inputs their checks are there for.
 
 // stillPayload returns the image payload of Encoder's file of img with o,
 // for an ANMF frame.
@@ -262,5 +265,48 @@ func TestTranscodeWebPKeeps(t *testing.T) {
 	}
 	if got := a.Metadata().ICCProfile; !bytes.Equal(got, icc) {
 		t.Errorf("ICC profile of %d bytes, want the original's %d", len(got), len(icc))
+	}
+}
+
+// TestWebPLoopCount checks the loop counts of gifToWebP, as gif2webp
+// converts them, at their edges.
+func TestWebPLoopCount(t *testing.T) {
+	for _, c := range [][2]int{{0, 0}, {-1, 1}, {1, 2}, {2, 3}, {65534, 65535}, {65535, 65535}} {
+		if got := webpLoopCount(c[0]); got != c[1] {
+			t.Errorf("webpLoopCount(%d) = %d, want %d", c[0], got, c[1])
+		}
+	}
+}
+
+// TestGIFToWebPLoopCount converts GIFs of two frames whose loop counts are
+// at the edges of webpLoopCount: no loop extension (one play), forever,
+// and 65535 more plays, which the WebP file cannot count past 65535.
+func TestGIFToWebPLoopCount(t *testing.T) {
+	pal := color.Palette{color.Black, color.White}
+	a := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	b := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	b.SetColorIndex(1, 2, 1)
+	for _, c := range [][2]int{{-1, 1}, {0, 0}, {65535, 65535}} {
+		name := fmt.Sprintf("GIF LoopCount %d", c[0])
+		var file bytes.Buffer
+		if err := gif.EncodeAll(&file, &gif.GIF{Image: []*image.Paletted{a, b}, Delay: []int{10, 10}, LoopCount: c[0]}); err != nil {
+			t.Fatal(err)
+		}
+		g, err := gif.DecodeAll(&file)
+		if err != nil || g.LoopCount != c[0] {
+			t.Fatalf("%s: decoded with LoopCount %v (%v)", name, g.LoopCount, err)
+		}
+		var out bytes.Buffer
+		if err := gifToWebP(g, &out); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		d, err := decoder.NewAnimationDecoder(&out, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if info := d.Info(); info.FrameCount != 2 || info.LoopCount != c[1] {
+			t.Errorf("%s: %d frames, loop count %d, want 2 and %d", name, info.FrameCount, info.LoopCount, c[1])
+		}
+		d.Release()
 	}
 }
