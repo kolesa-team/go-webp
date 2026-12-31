@@ -921,6 +921,15 @@ inside() {
 }
 if [[ ${conf_exists} == false ]]; then
   inside "${opt_o}"
+  # And with the links resolved in the part of it that exists (/tmp is
+  # /private/tmp on macOS), before making anything.
+  o_dir=${opt_o%/} o_rest=''
+  while [[ -n ${o_dir} && ! -d ${o_dir} ]]; do
+    o_rest=/${o_dir##*/}${o_rest}
+    o_dir=${o_dir%/*}
+  done
+  o_dir=$(cd "${o_dir:-/}" && pwd -P) || die "cannot enter ${o_dir:-/}"
+  inside "${o_dir%/}${o_rest}"
   mkdir -p "${opt_o}" || die "cannot make ${opt_o}"
   OUT=$(cd "${opt_o}" && pwd -P) || die "cannot enter ${opt_o}"
 fi
