@@ -1026,6 +1026,8 @@ cgo):
   of lossy pictures the palette lookup and the horizontal and vertical
   unfilters;
 - scaling (`Scale`): libwebp's rescaler and the alpha premultiplication;
+- animation decoding: the blend of a frame over the canvas (NEON on
+  arm64, SSE4.1 and AVX2 on amd64);
 - lossy encoding: forward and inverse DCT, quantization, distortion
   metrics, intra prediction and the analysis histogram, the trellis
   quantization of method 6 (NEON on arm64, AVX2 and AVX-512 on amd64),
@@ -1033,7 +1035,10 @@ cgo):
 - lossless encoding: predictor residuals, subtract-green, the entropy
   estimates, the hash-chain match search, the RLE, LZ77 and colour cache
   passes, the histograms and the entropy-coded writer, and on amd64 also
-  the cross-color estimate.
+  the cross-color estimate;
+- animation encoding: the lossy compare of a frame with the previous
+  canvas, in the search of the rectangle that changed (NEON on arm64,
+  SSE4.1 and AVX2 on amd64).
 
 Every arm64 CPU has NEON. On amd64 the kernels come in levels, and the
 highest one the CPU supports is picked once, at program start, from CPUID
@@ -1042,9 +1047,9 @@ system saves the vector registers):
 
 | Level | CPUs | What runs at this level |
 |---|---|---|
-| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has no SSE4.1 version: at this level method 6 runs it as Go code |
-| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels; the trellis quantization of method 6, 8 blocks at a time |
-| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6), 16 blocks at a time, and the lossless encoder's hash chain search and RLE parse (the three measured on Zen 5 only); with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later): the lossless decoder's palette lookups, the rescaler's shrink of RGBA rows (scaled lossless decodes) and the fancy upsampling of lossy decodes to RGBA (the last two measured on Zen 5 only); every other kernel runs the code of the AVX2 level, as a wider one is kept only if it makes a whole encode or decode at least 5% faster |
+| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has no SSE4.1 version: at this level method 6 runs it as Go code; among them the animation decoder's blend and the animation encoder's lossy frame compare (the two measured on Zen 5 only) |
+| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels; the trellis quantization of method 6, 8 blocks at a time; the animation decoder's blend and the animation encoder's lossy frame compare, 8 pixels at a time (the two measured on Zen 5 only) |
+| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6), 16 blocks at a time, and the lossless encoder's hash chain search and RLE parse (the three measured on Zen 5 only); with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later): the lossless decoder's palette lookups, the rescaler's shrink of RGBA rows (scaled lossless decodes) and the fancy upsampling of lossy decodes to RGBA (the last two measured on Zen 5 only); every other kernel runs the code of the AVX2 level, as a wider one is kept only if it makes a whole encode or decode at least 5% faster (for the animation decoder's blend and the animation encoder's lossy frame compare, at least 1% faster than their AVX2 version) |
 
 CPUs without SSE4.1 (or, for the lossy encoder, POPCNT) run the pure Go
 code.
