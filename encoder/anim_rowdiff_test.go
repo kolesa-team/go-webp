@@ -59,7 +59,7 @@ func absDiff(a, b uint8) int {
 // other tests use the one the CPU selects): TestRowDiff and libwebp's
 // RefineRect and frame sequence vectors, which pin the rectangles, the
 // only output that the kernel decides, and without -short the hashes of
-// TestAnimationEncoderIdentity and TestAnimationEncoderDeterminism. The
+// TestContractK6Identity and TestContractK6Determinism. The
 // kernel reaches those outputs only if the encoder's lossy search calls
 // rowdiff.Lossy, which TestLossyDiffIsRowdiff checks.
 func TestAnimRowDiffKernels(t *testing.T) {
@@ -70,8 +70,8 @@ func TestAnimRowDiffKernels(t *testing.T) {
 			t.Run("RefineRectVectors", TestRefineRectVectors)
 			t.Run("AnimSeqVectors", TestAnimSeqVectors)
 			if !testing.Short() {
-				t.Run("Identity", TestAnimationEncoderIdentity)
-				t.Run("Determinism", TestAnimationEncoderDeterminism)
+				t.Run("Identity", TestContractK6Identity)
+				t.Run("Determinism", TestContractK6Determinism)
 			}
 		})
 	}
