@@ -100,3 +100,34 @@ func checkKernel(t *testing.T, k asmKernel, minN int) {
 		}
 	}
 }
+
+// probeLimit is a limit under which a kernel and the Go code disagree,
+// so that a test can tell which of them lossy ran. The kernels take
+// limits up to maxLimit only, and they read the low 16 bits of theirs
+// (one word broadcast to every lane: VDUP .H8 on arm64, PSHUFLW or
+// VPBROADCASTW on amd64), so they take 1<<16 for 0, while lossyGo
+// compares with the whole of it. Lossy clamps the limit, so only lossy
+// can be probed.
+const probeLimit = 1 << 16
+
+// ranKernel reports whether lossy ran an assembly kernel, and not
+// lossyGo, on an opaque row of n pixels whose red channels differ by 1:
+// under probeLimit a kernel finds every pixel different (0, n-1) and
+// lossyGo none (-1, -1). Any other result fails the test.
+func ranKernel(t *testing.T, n int) bool {
+	t.Helper()
+	p, c := make([]byte, 4*n), make([]byte, 4*n)
+	for i := range n {
+		p[4*i+3], c[4*i+3] = 255, 255
+		c[4*i] = 1
+	}
+	switch f, l := lossy(p, c, probeLimit); {
+	case f == -1 && l == -1:
+		return false
+	case n > 0 && f == 0 && l == n-1:
+		return true
+	default:
+		t.Fatalf("%d pixels: lossy = %d, %d; want 0, %d from a kernel or -1, -1 from lossyGo", n, f, l, n-1)
+		return false
+	}
+}

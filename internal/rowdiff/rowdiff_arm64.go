@@ -43,7 +43,9 @@ func lossy(p, c []byte, limit int) (first, last int) {
 
 // neonFor reports whether lossy runs the NEON kernel on a row of n
 // pixels: when it is selected, from 16 pixels on. TestKernelChoice
-// checks it, so that the tests and benchmarks of the NEON kernel run it.
+// checks it, TestLossyDispatch the code of lossy and TestKernelRuns that
+// the kernel runs, so that the tests and benchmarks of the NEON kernel
+// run it.
 func neonFor(n int) bool { return neon && n >= 16 }
 
 func kernels() []string { return []string{"go", "neon"} }

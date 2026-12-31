@@ -24,6 +24,7 @@
 package rowdiff
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
@@ -53,18 +54,29 @@ func TestAsmKernels(t *testing.T) {
 	}
 }
 
+// wantLevel returns the level whose kernel lossy should run on a row of n
+// pixels when the level l is selected: the highest one up to l whose
+// kernel takes the row (minPixels), or Go if none does.
+func wantLevel(l cpuinfo.Level, n int) cpuinfo.Level {
+	for k := l; k > cpuinfo.Go; k-- {
+		if n >= minPixels[k] {
+			return k
+		}
+	}
+	return cpuinfo.Go
+}
+
 // TestKernelChoice checks, at every x86 level, which kernel lossy runs
-// on a row of each length up to 4099 pixels: that of the highest level
-// up to the selected one whose kernel takes the row (minPixels), or the
-// Go code if none does. So the tests and benchmarks of a level run its
-// kernel on every row of 16 pixels or more. Only the choice runs, so the
-// levels above the CPU's are checked too.
+// on a row of each length up to 4099 pixels: that of wantLevel. So the
+// tests and benchmarks of a level run its kernel on every row of 16
+// pixels or more. Only the choice runs, so the levels above the CPU's
+// are checked too.
 func TestKernelChoice(t *testing.T) {
 	defer func(l cpuinfo.Level) { level = l }(level)
 	for _, l := range []cpuinfo.Level{cpuinfo.Go, cpuinfo.SSE41, cpuinfo.AVX2, cpuinfo.AVX512} {
 		level = l
 		for n := range 4100 {
-			// The order of lossy's switch.
+			// lossy's switch, which TestLossyDispatch checks.
 			got := cpuinfo.Go
 			switch {
 			case runsAVX512(n):
@@ -74,19 +86,38 @@ func TestKernelChoice(t *testing.T) {
 			case runsSSE41(n):
 				got = cpuinfo.SSE41
 			}
-			want := cpuinfo.Go
-			for k := l; k > cpuinfo.Go; k-- {
-				if n >= minPixels[k] {
-					want = k
-					break
-				}
-			}
-			if got != want {
+			if want := wantLevel(l, n); got != want {
 				t.Fatalf("level %v, %d pixels: kernel %v, want %v", l, n, got, want)
 			}
 			if n >= 16 && got != l {
 				t.Fatalf("level %v, %d pixels: kernel %v", l, n, got)
 			}
 		}
+	}
+}
+
+// TestKernelRuns checks at run time that lossy runs an assembly kernel
+// exactly where it should, with each kernel of Kernels selected by
+// SetKernelForTest, as the encoder's tests and ANIM_BENCH_DIFF select
+// them: on every row of rowLengths that a level up to the selected one
+// takes (wantLevel), and the Go code on the others (ranKernel). It
+// cannot tell one kernel from another; TestLossyDispatch and
+// TestKernelChoice do.
+func TestKernelRuns(t *testing.T) {
+	for _, k := range Kernels() {
+		t.Run(k, func(t *testing.T) {
+			levels := cpuinfo.Levels()
+			i := slices.IndexFunc(levels, func(l cpuinfo.Level) bool { return l.String() == k })
+			if i < 0 {
+				t.Fatalf("no level %s in %v", k, levels)
+			}
+			l := levels[i]
+			defer SetKernelForTest(k)()
+			for _, n := range rowLengths {
+				if got, want := ranKernel(t, n), wantLevel(l, n) != cpuinfo.Go; got != want {
+					t.Fatalf("%d pixels: kernel ran %v, want %v", n, got, want)
+				}
+			}
+		})
 	}
 }

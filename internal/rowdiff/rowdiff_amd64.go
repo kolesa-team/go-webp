@@ -69,8 +69,9 @@ func lossy(p, c []byte, limit int) (first, last int) {
 // level is selected (level is at least that level) and takes a row of n
 // pixels: AVX-512, which loads the pixels after its last whole block with
 // a mask, from 1 pixel on, AVX2 from 8 and SSE4.1 from 4. lossy tries
-// them from the highest level down. TestKernelChoice checks them, so
-// that the tests and benchmarks of a level run its kernel.
+// them from the highest level down. TestKernelChoice checks them,
+// TestLossyDispatch the switch of lossy and TestKernelRuns that a kernel
+// runs, so that the tests and benchmarks of a level run its kernel.
 func runsAVX512(n int) bool { return level >= cpuinfo.AVX512 && n > 0 }
 
 func runsAVX2(n int) bool { return level >= cpuinfo.AVX2 && n >= 8 }

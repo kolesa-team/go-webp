@@ -45,3 +45,20 @@ func TestKernelChoice(t *testing.T) {
 		}
 	}
 }
+
+// TestKernelRuns checks at run time that lossy runs the NEON kernel, and
+// not the Go code, exactly on the rows of rowLengths of 16 pixels or more
+// when "neon" is selected by SetKernelForTest, as the encoder's tests and
+// ANIM_BENCH_DIFF select it, and on none when "go" is (ranKernel).
+func TestKernelRuns(t *testing.T) {
+	for _, k := range Kernels() {
+		t.Run(k, func(t *testing.T) {
+			defer SetKernelForTest(k)()
+			for _, n := range rowLengths {
+				if got, want := ranKernel(t, n), k == "neon" && n >= 16; got != want {
+					t.Fatalf("%d pixels: kernel ran %v, want %v", n, got, want)
+				}
+			}
+		})
+	}
+}
