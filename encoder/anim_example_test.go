@@ -63,11 +63,12 @@ func ExampleAnimationEncoder() {
 			panic(err)
 		}
 	}
+	size := e.Size() // the bytes Encode writes, for two frames or more
 	var buf bytes.Buffer
 	if err := e.Encode(&buf); err != nil {
 		panic(err)
 	}
-	fmt.Println("Size before Encode is the file:", e.Size() == int64(buf.Len()))
+	fmt.Println("Size before Encode is the file:", size == int64(buf.Len()))
 
 	a, err := decoder.NewAnimationDecoder(&buf, nil)
 	if err != nil {
@@ -115,10 +116,11 @@ func fit(w, h, maxSide int) (int, int) {
 	return max(1, (w*maxSide+h/2)/h), maxSide
 }
 
-// resizeStill is the path of a still picture: decoded scaled, and encoded
-// by Encoder, which also takes TargetSize and TargetPsnr.
-func resizeStill(ctx context.Context, data []byte, w, h int, out io.Writer) error {
-	d, err := decoder.NewDecoderBytes(data, &decoder.Options{Scale: image.Rect(0, 0, w, h)})
+// resizeStill is the path of a still picture: decoded, scaled unless scale
+// is empty, and encoded by Encoder, which also takes TargetSize and
+// TargetPsnr.
+func resizeStill(ctx context.Context, data []byte, scale image.Rectangle, out io.Writer) error {
+	d, err := decoder.NewDecoderBytes(data, &decoder.Options{Scale: scale})
 	if err != nil {
 		return err
 	}
@@ -144,21 +146,26 @@ func transcodeWebP(ctx context.Context, data []byte, maxSide int, out io.Writer)
 	}
 	f := d.GetFeatures()
 	w, h := fit(f.Width, f.Height, maxSide)
+	var scale image.Rectangle // empty: no scaling
+	if w != f.Width || h != f.Height {
+		// Not at the same size: resampling would change the colors of
+		// translucent pixels for nothing.
+		scale = image.Rect(0, 0, w, h)
+	}
 	if !f.HasAnimation {
 		// AnimationDecoder would take a still picture as one frame, but
 		// Encoder takes TargetSize and TargetPsnr, which an animation does
 		// not.
-		return resizeStill(ctx, data, w, h, out)
+		return resizeStill(ctx, data, scale, out)
 	}
-	opts := &decoder.Options{Limits: decoder.Limits{
+	if w > 16383 || h > 16383 {
+		// A canvas may be wider, within MaxPixels: NewAnimationEncoder
+		// takes sides up to 16383.
+		return errTooLarge
+	}
+	a, err := d.Animation(&decoder.Options{Scale: scale, Limits: decoder.Limits{
 		MaxPixels: 4096 * 4096, MaxFrames: 2000, MaxTotalPixels: 1 << 28,
-	}}
-	if w != f.Width || h != f.Height {
-		// Not at the same size: resampling would change the colors of
-		// translucent pixels for nothing.
-		opts.Scale = image.Rect(0, 0, w, h)
-	}
-	a, err := d.Animation(opts)
+	}})
 	if errors.Is(err, decoder.ErrLimitExceeded) {
 		return errTooLarge
 	} else if err != nil {
@@ -195,13 +202,25 @@ func transcodeWebP(ctx context.Context, data []byte, maxSide int, out io.Writer)
 			return errNoGain // serve the original
 		}
 	}
-	return enc.EncodeContext(ctx, out)
+	// Size is the file for two frames or more. When the frames reduce to
+	// one that does not cover the canvas, Encode codes the whole canvas as
+	// a still picture, which can be larger: check the file itself.
+	var buf bytes.Buffer
+	if err := enc.EncodeContext(ctx, &buf); err != nil {
+		return err
+	}
+	if buf.Len() >= len(data) {
+		return errNoGain
+	}
+	_, err = buf.WriteTo(out)
+	return err
 }
 
 // Transcoding an animated WebP file, scaled down, with a deadline: the
-// frames go from the decoder to the encoder one at a time, and the loop
-// stops as soon as the output would not be smaller than the original.
-// data may be reused once transcodeWebP has returned.
+// frames go from the decoder to the encoder one at a time, the loop stops
+// as soon as the output reaches the size of the original, and the file is
+// served only if it is smaller. data may be reused once transcodeWebP has
+// returned.
 func ExampleAnimationEncoder_transcode() {
 	data, err := os.ReadFile("../decoder/testdata/anim/gif_lossy.webp")
 	if err != nil {
