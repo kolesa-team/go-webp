@@ -336,8 +336,10 @@ broken file. An error carries a code when it, or an error it wraps, has a
 method `StatusCode() utils.VP8StatusCode`; the decoder's errors show their
 code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`,
 `decoder: frame 3: VP8_STATUS_BITSTREAM_ERROR` from `AnimationDecoder`),
-except `ErrEmptyInput` and `decoder.ErrReleased`; the encoder's keep v1's
-texts, which show none (below).
+except `ErrEmptyInput` and `decoder.ErrReleased`. `Encoder`'s errors keep
+v1's texts, which show none (below); those of `AnimationEncoder` show
+their code (`VP8_STATUS_INVALID_PARAM: frame duration -1s (must be in
+[0, 16777215ms])`).
 For a service, check the rows in this order; the first that matches
 decides:
 
@@ -376,6 +378,7 @@ default:
 | body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
 | read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
 | empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
+| `AnimationEncoder` failed (`NewAnimationEncoder`, `AddFrame`, `AddFrameContext`, `Encode`, `EncodeContext`) | `StatusCode`; the text shows the code. An invalid argument reads `VP8_STATUS_INVALID_PARAM: ...`, the failed encode of a frame `encoder: frame N: ...` (N is the index of the `AddFrame` call, from 0) and that of the still picture `Encode` codes `encoder: still picture: ...`, each followed by the cause. `encoder: frame N: VP8_STATUS_OUT_OF_MEMORY: animation too large (its file would exceed N bytes)` means that the frame would take the file past the RIFF size limit (about 4 GiB, and 2 GiB - 64 KiB on 32-bit platforms and wasm), not that memory ran out: deterministic, do not retry | the code shown (`VP8_STATUS_OUT_OF_MEMORY` past the RIFF size limit) |
 | encoder used after `Release`, or `Next` and `NextContext` of a released `AnimationDecoder` | `errors.Is(err, encoder.ErrReleased)`, `errors.Is(err, decoder.ErrReleased)`; a bug of the caller, not of the input | none |
 | encode failed (`Encode`, `EncodeContext` and the `Encoder` methods, and `NewEncoder` for an `Options.Metadata` that no file can hold; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code (`VP8_STATUS_INVALID_PARAM` for a file over the RIFF size limit with its metadata), or none (a dimension out of range, an invalid `AlphaCompression`) |
 | output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
@@ -385,7 +388,7 @@ default:
 | invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`, a field of `Options.Limits` negative other than `decoder.NoLimit`; for `Animation` and `NewAnimationDecoder` also a `Crop` or `Scale` with one size set or a negative size) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
 | any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
 
-The encoder keeps v1's texts: `cannot validate config` for invalid
+`Encoder` keeps v1's texts: `cannot validate config` for invalid
 options (`NewEncoder`), without a code, and `cannot encode webppicture` for
 a failed encode (also from `NewEncoder`, for an `Options.Metadata` that no
 file can hold), which unwraps (`errors.Unwrap`) to the detailed cause:
@@ -573,8 +576,9 @@ of `AnimationDecoder.Next` to `AddFrameContext` as it is
   tolerance therefore do not add up: a pixel shown differs from its input
   by at most the tolerance plus the error of the last coding of that
   pixel. libwebp's comparison with the frame before lets a slow change,
-  such as a fade, drift until the next keyframe. On the corpus of the
-  design (a sprite over a fading 480x320 photo, 30 frames, quality 75),
+  such as a fade, drift until the next keyframe. On the `spritefade` test
+  clip of `TestAnimSizeTable` (`encoder/anim_size_interop_test.go`: a
+  sprite over a fading 480x320 photo, 30 frames, quality 75),
   `img2webp -lossy -q 75` writes 22 686 bytes with a lowest PSNR of
   19.97 dB, this encoder 61 930 bytes and 32.67 dB, and `img2webp` with
   keyframes (`-kmin 3 -kmax 5`) 80 698 bytes and 32.40 dB. Content that
@@ -626,8 +630,8 @@ four `spr_clear_*` clips, a box with sharp edges that moves on a
 transparent canvas, libwebp can dispose of the box and code it again at
 its new place, where this encoder codes the old and the new place in one
 rectangle: up to 31% more bytes (294 B for 224 B) and a PSNR lower by 1.7
-to 20 dB (39.5 dB at worst). Elsewhere the PSNR is within 0.1 dB of
-`img2webp`'s.
+to 20 dB (39.5 dB at worst). On the other test files and the sticker,
+the PSNR is within 0.1 dB of `img2webp`'s.
 
 ## Threads
 
