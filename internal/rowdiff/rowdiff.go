@@ -26,9 +26,9 @@
 // under libwebp's PixelsAreSimilar. On a lossy fade, which scans every
 // pixel of the frames it merges, the search spends its time there: about
 // 16% of a steady lossy fade frame, in an arm64 profile of the Go code
-// before these kernels. So Lossy has SIMD kernels: NEON on arm64, SSE4.1,
-// AVX2 and AVX-512 on amd64. Each one gives the results of the Go code,
-// lossyGo, for every input. The other part of the search that shows in
+// before these kernels. So Lossy has SIMD kernels: NEON on arm64, SSE4.1
+// and AVX2 on amd64 (an AVX-512 machine runs the AVX2 one). Each one
+// gives the results of the Go code, lossyGo, for every input. The other part of the search that shows in
 // profiles is the exact compare it starts with, bytes.Equal (memequal) in
 // the encoder over the rows that did not change: about 36% of a steady
 // lossy sprite frame in the same kind of profile. That compare stays as
@@ -98,9 +98,9 @@ func absDiff(a, b uint8) int {
 }
 
 // Kernels returns the names of the kernels of Lossy that this machine can
-// run: "go" first, the default last ("sse41", "avx2" and "avx512" on
-// amd64, as far as the CPU goes; "neon" on arm64; only "go" with the
-// purego tag and on other architectures).
+// run: "go" first, the default last ("sse41" and "avx2" on amd64, as far
+// as the CPU goes; "neon" on arm64; only "go" with the purego tag and on
+// other architectures).
 func Kernels() []string { return kernels() }
 
 // SetKernelForTest selects the kernel of Lossy named name, one of

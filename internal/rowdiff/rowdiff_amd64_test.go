@@ -32,7 +32,7 @@ import (
 
 // minPixels is the shortest row, in pixels, that the kernel of each x86
 // level takes.
-var minPixels = map[cpuinfo.Level]int{cpuinfo.SSE41: 4, cpuinfo.AVX2: 8, cpuinfo.AVX512: 1}
+var minPixels = map[cpuinfo.Level]int{cpuinfo.SSE41: 4, cpuinfo.AVX2: 8}
 
 // TestAsmKernels calls each x86 kernel that the CPU can run directly
 // (checkKernel), so that it is tested even if lossy did not choose it.
@@ -43,7 +43,6 @@ func TestAsmKernels(t *testing.T) {
 	}{
 		{cpuinfo.SSE41, lossySSE41},
 		{cpuinfo.AVX2, lossyAVX2},
-		{cpuinfo.AVX512, lossyAVX512},
 	} {
 		t.Run(k.level.String(), func(t *testing.T) {
 			if cpuinfo.Max < k.level {
@@ -66,21 +65,19 @@ func wantLevel(l cpuinfo.Level, n int) cpuinfo.Level {
 	return cpuinfo.Go
 }
 
-// TestKernelChoice checks, at every x86 level, which kernel lossy runs
-// on a row of each length up to 4099 pixels: that of wantLevel. So the
-// tests and benchmarks of a level run its kernel on every row of 16
-// pixels or more. Only the choice runs, so the levels above the CPU's
-// are checked too.
+// TestKernelChoice checks, at every x86 level up to topLevel, which
+// kernel lossy runs on a row of each length up to 4099 pixels: that of
+// wantLevel. So the tests and benchmarks of a level run its kernel on
+// every row of 16 pixels or more. Only the choice runs, so the levels
+// above the CPU's are checked too.
 func TestKernelChoice(t *testing.T) {
 	defer func(l cpuinfo.Level) { level = l }(level)
-	for _, l := range []cpuinfo.Level{cpuinfo.Go, cpuinfo.SSE41, cpuinfo.AVX2, cpuinfo.AVX512} {
+	for l := cpuinfo.Go; l <= topLevel; l++ {
 		level = l
 		for n := range 4100 {
 			// lossy's switch, which TestLossyDispatch checks.
 			got := cpuinfo.Go
 			switch {
-			case runsAVX512(n):
-				got = cpuinfo.AVX512
 			case runsAVX2(n):
 				got = cpuinfo.AVX2
 			case runsSSE41(n):

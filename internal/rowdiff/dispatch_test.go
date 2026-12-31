@@ -86,8 +86,6 @@ func TestLossyDispatch(t *testing.T) {
 		{"rowdiff_amd64.go", "lossy", []string{
 			"n := len(p) / 4",
 			"switch {",
-			"case runsAVX512(n):",
-			"return lossyAVX512(&p[0], &c[0], n, limit)",
 			"case runsAVX2(n):",
 			"return lossyAVX2(&p[0], &c[0], n, limit)",
 			"case runsSSE41(n):",

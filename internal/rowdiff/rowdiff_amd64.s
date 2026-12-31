@@ -23,30 +23,25 @@
 
 #include "textflag.h"
 
-// SSE4.1, AVX2 and AVX-512 kernels of Lossy. Algorithm adapted from
-// libwebp (BSD-3-Clause): src/mux/anim_encode.c (PixelsAreSimilar,
+// SSE4.1 and AVX2 kernels of Lossy. Algorithm adapted from libwebp
+// (BSD-3-Clause): src/mux/anim_encode.c (PixelsAreSimilar,
 // ComparePixelsLossy), with lossyGo's results for every input.
 //
-// Four (SSE4.1), eight (AVX2) or 16 (AVX-512) pixels at a time. The byte
-// differences |p-c| are widened to 16-bit lanes, a pixel's four lanes
-// multiplied by the alpha a of c in its three color lanes and by 0xFFFF
-// in its alpha lane, and limit subtracted with unsigned saturation; the
-// pixel differs when one of its lanes stays above 0. A color lane holds
-// |p-c|*a, at most 255*255, which exceeds limit (at most that: the
-// caller clamps it) exactly when the channel is not similar. The alpha
-// lane holds the low 16 bits of |p_a-c_a|*0xFFFF, 0 when the alphas are
-// equal and 65536 - |p_a-c_a| >= 65281 > limit otherwise.
-//
-// AVX-512 compares the lanes with limit into mask registers instead of
-// subtracting it.
+// Four (SSE4.1) or eight (AVX2) pixels at a time. The byte differences
+// |p-c| are widened to 16-bit lanes, a pixel's four lanes multiplied by
+// the alpha a of c in its three color lanes and by 0xFFFF in its alpha
+// lane, and limit subtracted with unsigned saturation; the pixel differs
+// when one of its lanes stays above 0. A color lane holds |p-c|*a, at
+// most 255*255, which exceeds limit (at most that: the caller clamps it)
+// exactly when the channel is not similar. The alpha lane holds the low
+// 16 bits of |p_a-c_a|*0xFFFF, 0 when the alphas are equal and 65536 -
+// |p_a-c_a| >= 65281 > limit otherwise.
 //
 // The SSE4.1 kernel uses legacy SSE encodings only and the AVX2 one VEX
-// encodings only. The AVX-512 one (F and BW) uses EVEX encodings, and
-// VEX for the mask register instructions (KMOVW, KORD, KORTESTW,
-// KORTESTD, KMOVQ), which have no EVEX form, and for VZEROUPPER. The
-// AVX2 and AVX-512 kernels end with VZEROUPPER. TestAsmEncodings checks
-// the rules of the SSE4.1 and AVX2 kernels and the VZEROUPPER on this
-// file.
+// encodings only; the AVX2 kernel ends with VZEROUPPER. TestAsmEncodings
+// checks these rules on this file. There is no AVX-512 kernel: one added
+// less than 1% to the whole encode over this AVX2 kernel (see topLevel in
+// rowdiff_amd64.go).
 
 // PSHUFB masks that put the alpha of c of pixels 0 and 1 of each 16-byte
 // lane (rdLo), or of pixels 2 and 3 (rdHi), into the three color words
@@ -293,140 +288,6 @@ avx2_bwdnone:
 	RET
 
 avx2_none:
-	MOVQ $-1, first+32(FP)
-	MOVQ $-1, last+40(FP)
-	VZEROUPPER
-	RET
-
-// DIFF16_AVX512 compares the 16 pixels of p in Z0 with those of c in Z1,
-// as DIFF8_AVX2 does, with Z11-Z15 as Y11-Y15, into K1 (the words of Z4:
-// pixels 0, 1, 4, 5, 8, 9, 12 and 13) and K2 (those of Z2: pixels 2, 3,
-// 6, 7, 10, 11, 14 and 15): a bit is set when its lane is above limit.
-// K3 = K1 | K2. Clobbers Z0-Z4.
-#define DIFF16_AVX512 \
-	VPMAXUB    Z1, Z0, Z2 \
-	VPMINUB    Z1, Z0, Z0 \
-	VPSUBB     Z0, Z2, Z2 \
-	VPSHUFB    Z13, Z1, Z3 \
-	VPORQ      Z11, Z3, Z3 \
-	VPSHUFB    Z12, Z1, Z1 \
-	VPORQ      Z11, Z1, Z1 \
-	VPUNPCKLBW Z15, Z2, Z4 \
-	VPUNPCKHBW Z15, Z2, Z2 \
-	VPMULLW    Z3, Z4, Z4 \
-	VPMULLW    Z1, Z2, Z2 \
-	VPCMPUW    $6, Z14, Z4, K1 \
-	VPCMPUW    $6, Z14, Z2, K2 \
-	KORD       K1, K2, K3
-
-// MASK16_AVX512 turns K1 and K2 of DIFF16_AVX512 into AX: the four lanes
-// of pixel i of the block at bits 4i to 4i+3, set when the lane is above
-// limit.
-#define MASK16_AVX512 \
-	VPMOVM2W  K1, Z4 \
-	VPMOVM2W  K2, Z2 \
-	VPACKSSWB Z2, Z4, Z4 \
-	VPMOVB2M  Z4, K3 \
-	KMOVQ     K3, AX
-
-// func lossyAVX512(p, c *byte, n, limit int) (first, last int)
-//
-// Lossy on the n >= 1 pixels of p and c with blocks of 16 pixels, 0 <=
-// limit <= maxLimit. The pixels after the last whole block are loaded
-// with zero-masking (masked bytes do not fault): their zeros are similar.
-// The first loop goes forward over the whole blocks, then the partial
-// one; if it finds a pixel that differs, the second goes back from the
-// partial block over the whole ones, and stops at a block that differs,
-// which it reaches at the latest with the first pixel's.
-//
-// SI p, DI c, R11 the offset of the partial block (64 times the whole
-// blocks), K4 its pixels (0 if none), BX the offset of the block, R9 the
-// first pixel.
-TEXT ·lossyAVX512(SB), NOSPLIT, $0-48
-	MOVQ            p+0(FP), SI
-	MOVQ            c+8(FP), DI
-	MOVQ            n+16(FP), CX
-	MOVQ            limit+24(FP), AX
-	VPBROADCASTW    AX, Z14
-	VPXORQ          Z15, Z15, Z15
-	VBROADCASTI32X4 rdLo<>(SB), Z13
-	VBROADCASTI32X4 rdHi<>(SB), Z12
-	VBROADCASTI32X4 rdAlphaW<>(SB), Z11
-	MOVQ            CX, R11
-	ANDQ            $~15, R11
-	SHLQ            $2, R11
-	ANDL            $15, CX
-	MOVL            $1, AX
-	SHLL            CX, AX
-	DECL            AX
-	KMOVW           AX, K4
-	XORL            BX, BX
-
-z_fwd:
-	CMPQ      BX, R11
-	JEQ       z_fwdtail
-	VMOVDQU32 (SI)(BX*1), Z0
-	VMOVDQU32 (DI)(BX*1), Z1
-	DIFF16_AVX512
-	KORTESTD  K3, K3
-	JNZ       z_fwdhit
-	ADDQ      $64, BX
-	JMP       z_fwd
-
-z_fwdtail:
-	KORTESTW    K4, K4
-	JZ          z_none
-	VMOVDQU32.Z (SI)(BX*1), K4, Z0
-	VMOVDQU32.Z (DI)(BX*1), K4, Z1
-	DIFF16_AVX512
-	KORTESTD    K3, K3
-	JZ          z_none
-
-z_fwdhit:
-	// The lowest set bit is one of 4i to 4i+3 for the first pixel i of
-	// the block that differs, at byte offset 4i in the block.
-	MASK16_AVX512
-	BSFQ AX, AX
-	LEAQ (BX)(AX*1), R9
-	SHRQ $2, R9
-	MOVQ R9, first+32(FP)
-	MOVQ R11, BX
-	KORTESTW K4, K4
-	JZ   z_bwdwhole
-	VMOVDQU32.Z (SI)(BX*1), K4, Z0
-	VMOVDQU32.Z (DI)(BX*1), K4, Z1
-	DIFF16_AVX512
-	KORTESTD K3, K3
-	JNZ  z_bwdhit
-
-z_bwdwhole:
-	TESTQ     BX, BX
-	JZ        z_bwdnone
-	SUBQ      $64, BX
-	VMOVDQU32 (SI)(BX*1), Z0
-	VMOVDQU32 (DI)(BX*1), Z1
-	DIFF16_AVX512
-	KORTESTD  K3, K3
-	JZ        z_bwdwhole
-
-z_bwdhit:
-	// The highest set bit is one of 4i to 4i+3 for the last pixel i of
-	// the block that differs.
-	MASK16_AVX512
-	BSRQ AX, AX
-	LEAQ (BX)(AX*1), BX
-	SHRQ $2, BX
-	MOVQ BX, last+40(FP)
-	VZEROUPPER
-	RET
-
-z_bwdnone:
-	// Not reached: the pixel first differs.
-	MOVQ R9, last+40(FP)
-	VZEROUPPER
-	RET
-
-z_none:
 	MOVQ $-1, first+32(FP)
 	MOVQ $-1, last+40(FP)
 	VZEROUPPER

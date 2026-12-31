@@ -98,11 +98,11 @@ var asmVectorRegs = regexp.MustCompile(`\b([XYZK])([0-9]+)\b`)
 // (no V or K mnemonic, no Y, Z or K register); every instruction of
 // lossyAVX2 that names an X or Y register has a V mnemonic, so a VEX
 // encoding (and names none of X16-X31, Y16-Y31, Z or K, which need
-// EVEX); every one of lossyAVX512 that names a vector or mask register
-// has a V or K mnemonic; and both of these execute VZEROUPPER before
-// every RET. A legacy SSE instruction in a VEX kernel costs a transition
-// of the SSE/AVX state, or a false dependency, when the upper halves of
-// the YMM registers are dirty; the assembler encodes it without a word.
+// EVEX), and it executes VZEROUPPER before every RET. A legacy SSE
+// instruction in a VEX kernel costs a transition of the SSE/AVX state,
+// or a false dependency, when the upper halves of the YMM registers are
+// dirty; the assembler encodes it without a word. The test fails on a
+// kernel without a rule, so a new kernel needs one.
 func TestAsmEncodings(t *testing.T) {
 	src, err := os.ReadFile("rowdiff_amd64.s")
 	if err != nil {
@@ -117,9 +117,8 @@ func TestAsmEncodings(t *testing.T) {
 		uses    string // an instruction of a macro the kernel must contain
 	}
 	rules := map[string]rule{
-		"lossySSE41":  {false, "X", 15, false, "PMULLW"},
-		"lossyAVX2":   {true, "XY", 15, true, "VPMULLW"},
-		"lossyAVX512": {true, "XYZK", 31, true, "VPCMPUW"},
+		"lossySSE41": {false, "X", 15, false, "PMULLW"},
+		"lossyAVX2":  {true, "XY", 15, true, "VPMULLW"},
 	}
 	if len(kernels) != len(rules) {
 		t.Fatalf("kernels %v; want those of %v", kernels, rules)

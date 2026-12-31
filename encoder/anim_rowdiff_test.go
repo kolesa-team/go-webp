@@ -79,7 +79,7 @@ func TestAnimRowDiffKernels(t *testing.T) {
 
 // animBenchDiff sets the kernel of rowdiff.Lossy for the encoder's
 // benchmarks to the one ANIM_BENCH_DIFF names: one of rowdiff.Kernels,
-// that is go, and neon, sse41, avx2 or avx512 as the CPU has them. If the
+// that is go, and neon, sse41 or avx2 as the CPU has them. If the
 // variable is unset or empty, the benchmarks run the kernel that the CPU
 // selects. It returns the function that restores the kernel. The switch
 // reaches the encoder's lossy search because that search calls
@@ -90,11 +90,11 @@ func TestAnimRowDiffKernels(t *testing.T) {
 // included; do not compare with a run that leaves it unset. Pad the
 // environment with a variable that nothing reads, so that it has the same
 // size in every run: give it one byte for each byte that the kernel's
-// name is shorter than the longest name compared (for go, sse41, avx2 and
-// avx512: PAD=xxxx, PAD=x, PAD=xx and PAD=; for go and neon: PAD=xx and
-// PAD=). Rotate the order of the kernels from one round to the next. A
-// path a few bytes longer has moved the timings of one binary by several
-// percent, and the size of the environment may do the same.
+// name is shorter than the longest name compared (for go, sse41 and avx2:
+// PAD=xxx, PAD= and PAD=x; for go and neon: PAD=xx and PAD=). Rotate the
+// order of the kernels from one round to the next. A path a few bytes
+// longer has moved the timings of one binary by several percent, and the
+// size of the environment may do the same.
 func animBenchDiff(b *testing.B) (restore func()) {
 	k := os.Getenv("ANIM_BENCH_DIFF")
 	if k == "" {
