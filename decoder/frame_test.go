@@ -35,6 +35,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/container"
 	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/internal/workers"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -321,11 +322,19 @@ func (s *helperSink) AcceptPremultiplied() bool {
 // codecs: the rows of a lossy picture of more than 1024 macroblocks and
 // those of a large lossless one are committed while a helper slot is
 // taken with UseThreads, and never without.
+//
+// The lossless decoder starts its helper at once here
+// (vp8l.SetAsyncForTest). Otherwise it times its first 32K pixels and
+// starts it only if the rest projects to enough work: for the logo,
+// whose first rows take a few microseconds, that depends on the clock
+// and the machine (on a Windows runner of GitHub's the helper once did
+// not start).
 func TestDecodeFrameThreads(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("helpers need GOMAXPROCS >= 2")
 	}
 	defer workers.SetLimitForTest(workers.SetLimitForTest(4))
+	defer vp8l.SetAsyncForTest()()
 	for _, file := range []string{"m4_q75.webp", "webp-logo-lossless.webp"} {
 		parsed, err := container.Parse(readFile(t, file))
 		if err != nil {
