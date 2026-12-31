@@ -4,8 +4,12 @@
 # Linux, macOS, or Windows in Git Bash, the bash of Git for Windows, and
 # any architecture Go runs on. It is the release gate of go-webp: before
 # a release is tagged, one campaign over the final code of the release
-# branch, covering every fuzz target, must end without a new failure. The
-# Fuzz workflow (.github/workflows/fuzz.yml) has no schedule, as the
+# branch, covering every fuzz target that builds on the machine, must end
+# without a new failure. FuzzKernelsGuarded builds on Linux and macOS
+# only: with a Windows machine, a run of the Fuzz workflow
+# (.github/workflows/fuzz.yml) by hand fuzzes it, with the inputs tier
+# all, targets ^internal/resample\.FuzzKernelsGuarded$ and arch both, and
+# must find no new failure either. That workflow has no schedule, as the
 # Actions budget cannot carry one; it fuzzes by hand only.
 #
 # Usage:

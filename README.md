@@ -1044,15 +1044,18 @@ same as `go tool cover -html` shows, is at
 [kolesa-team.github.io/go-webp](https://kolesa-team.github.io/go-webp/).
 
 Before a release, one fuzz campaign of 21 to 24 hours runs every fuzz
-target on a dedicated machine, under Linux, macOS or Windows (in Git
-Bash): [campaign.sh](.github/fuzz/campaign.sh) (the comment at its top
-says how; `campaign_test.sh` next to it checks the script with a fake
-`go`). The release ships only if the campaign finds no new failure. CI fuzzes only on demand, with no schedule:
-Actions > Fuzz > Run workflow ([fuzz.yml](.github/workflows/fuzz.yml))
-fuzzes a branch for a few minutes per target on linux/amd64 or
-linux/arm64, and opens an issue for each target that fails.
-`go run ./internal/cmd/fuzzraw` turns a fuzz corpus into raw files for
-other tools.
+target that builds on a dedicated machine, under Linux, macOS or Windows
+(in Git Bash): [campaign.sh](.github/fuzz/campaign.sh) (the comment at
+its top says how; `campaign_test.sh` next to it checks the script with a
+fake `go`). `FuzzKernelsGuarded` builds on Linux and macOS only, so with
+a Windows machine a manual run of the Fuzz workflow fuzzes it too (tier
+`all`, targets `^internal/resample\.FuzzKernelsGuarded$`, arch `both`).
+The release ships only if these runs find no new failure. CI fuzzes only
+on demand, with no schedule: Actions > Fuzz > Run workflow
+([fuzz.yml](.github/workflows/fuzz.yml)) fuzzes a branch for a few
+minutes per target on linux/amd64 or linux/arm64, and opens an issue for
+each target that fails. `go run ./internal/cmd/fuzzraw` turns a fuzz
+corpus into raw files for other tools.
 
 ## License
 MIT licensed. See the LICENSE file for details.
