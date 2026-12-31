@@ -70,7 +70,19 @@
 # A job that finds a failing input ends; the campaign goes on with the
 # others. The new failing inputs (the files the fuzzer writes into
 # <package>/testdata/fuzz/<Target>/) are moved into the output directory,
-# so the checkout stays as it was.
+# so the checkout stays as it was. Each one is first replayed once, as go
+# test runs a seed (go test -run '^<Target>$/^<file>$'). An input counts as
+# a failure when it fails again, or when the run that wrote it ended on
+# its own. One that passes and comes from a run the campaign stopped or
+# did not see end (the machine restarted, the script was killed) is a
+# suspect: it goes to suspect/, does not fail the gate, and the job
+# resumes. The fuzzer can write such inputs when its worker processes end
+# before it: on Windows, where it cannot tell a worker killed from outside
+# from one that crashed, a restart of the machine does that. A replay that
+# ends without a result (a fatal error, a hang) counts as a failure too,
+# unless the session is stopping by then: the next one replays it again.
+# A run that fails on its own counts only after a few seconds, so that a
+# machine going down ends this script first.
 #
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
 # keeps what it found; on Windows see below) and ends the campaign, and so
@@ -99,7 +111,9 @@
 #                            every job
 #   crashers/                the new failing inputs, in the layout of the
 #                            module: <package>/testdata/fuzz/<Target>/<file>
-#   logs/<job>.<run>.log     the output of each go test run
+#   suspect/                 the suspects, in the same layout
+#   logs/<job>.<run>.log     the output of each go test run, and of the
+#                            replays in <job>.<run>.replay.log
 #   gocache/                 the GOCACHE of the campaign: the build cache,
 #                            and the corpora in gocache/fuzz/<import
 #                            path>/<Target>, kept across restarts
@@ -133,7 +147,9 @@
 # terminated test binary leaves its workers' shared memory files (100 MB
 # each) and go its build directory behind, so the script points TMP, TEMP
 # and GOTMPDIR at state/tmp, and removes what is left there when a session
-# starts and when it ends.
+# starts and when it ends. A restart of the machine during the campaign
+# (Windows Update) costs only time, and the suspects of the runs it ended;
+# pause the updates for the campaign anyway.
 #
 # First check the script on the machine: campaign_test.sh, next to it,
 # runs it with a fake go (a minute or two, no fuzzing) and must pass.
@@ -167,6 +183,8 @@
 #
 #	cp -R ~/fuzz-v2.3.0/crashers/. ../release/
 #	cd ../release && go test -run '^FuzzDecode$' ./decoder
+#
+# The suspects can be checked the same way, from suspect/.
 #
 # To compare the corpora with libwebp, replay them through
 # TestInteropReplayCorpus: it reads the corpus files as they are and
@@ -208,9 +226,13 @@ readonly OVERHEAD_GUESS=30 # seconds a job spends besides fuzzing, until measure
 #                            a twentieth of a shorter campaign, at least 5
 readonly JOB_GRACE=900     # a job running this long past its fuzzing time is hung
 readonly STOP_WAIT=30      # seconds a stopped job has to exit before it is killed
+readonly SETTLE=5          # seconds before a run that failed on its own counts
+readonly REPLAY_TIMEOUT=10m # the -timeout of the replay of a new input
 
 prog=${0##*/}
 LOGFILE=
+# The signal that stops the session (INT, TERM or HUP), once one came.
+SIGNALED=''
 
 # Git Bash (MSYS2) or Cygwin: go is a native Windows program there, which
 # changes how paths are handed to it and how its processes are stopped.
@@ -1108,7 +1130,7 @@ session_stamp=$(stamp)
 # The jobs, from plan.tsv, and their state.
 NJ=0
 declare -a J_NAME J_CLASS J_PKG J_TARGET J_TAGS J_PLAN
-declare -a J_STATUS J_WALL J_FUZZ J_EXECS J_RUNS J_CRASH J_PID
+declare -a J_STATUS J_WALL J_FUZZ J_EXECS J_RUNS J_CRASH J_PID J_SUSPECT
 declare -a J_START J_FZ J_LIMIT J_REASON J_KILLAT J_TRIED
 while IFS=$'\t' read -r name class pkg target tags planned; do
   J_NAME[NJ]=${name}
@@ -1124,8 +1146,10 @@ while IFS=$'\t' read -r name class pkg target tags planned; do
   J_RUNS[NJ]=0
   J_CRASH[NJ]=0
   J_PID[NJ]=0
+  J_SUSPECT[NJ]=0
   if [[ -f ${OUT}/state/jobs/${name} ]]; then
-    read -r st wall fuzz execs runs crashers pid < "${OUT}/state/jobs/${name}"
+    suspects=''
+    read -r st wall fuzz execs runs crashers pid suspects < "${OUT}/state/jobs/${name}"
     J_STATUS[NJ]=${st:-pending}
     J_WALL[NJ]=${wall:-0}
     J_FUZZ[NJ]=${fuzz:-0}
@@ -1133,6 +1157,7 @@ while IFS=$'\t' read -r name class pkg target tags planned; do
     J_RUNS[NJ]=${runs:-0}
     J_CRASH[NJ]=${crashers:-0}
     J_PID[NJ]=${pid:-0}
+    J_SUSPECT[NJ]=${suspects:-0}
   fi
   J_START[NJ]=0
   J_FZ[NJ]=0
@@ -1156,34 +1181,76 @@ done
 
 save_job() {
   local j=$1 f=${OUT}/state/jobs/${J_NAME[$1]}
-  printf '%s %d %d %d %d %d %d\n' "${J_STATUS[j]}" "${J_WALL[j]}" "${J_FUZZ[j]}" "${J_EXECS[j]}" \
-    "${J_RUNS[j]}" "${J_CRASH[j]}" "${J_PID[j]}" > "${f}.tmp" && mv "${f}.tmp" "${f}"
+  printf '%s %d %d %d %d %d %d %d\n' "${J_STATUS[j]}" "${J_WALL[j]}" "${J_FUZZ[j]}" "${J_EXECS[j]}" \
+    "${J_RUNS[j]}" "${J_CRASH[j]}" "${J_PID[j]}" "${J_SUSPECT[j]}" > "${f}.tmp" && mv "${f}.tmp" "${f}"
 }
 
 corpus_dir() {
   printf '%s/testdata/fuzz/%s\n' "${MODULE}/${J_PKG[$1]}" "${J_TARGET[$1]}"
 }
 
-# collect_crashers J moves the failing inputs J's last run wrote (files of
-# testdata/fuzz/<Target> not there before it started) into crashers/ and
-# prints their number.
-collect_crashers() {
-  local j=$1 dir dest before f c=0
+# new_inputs J prints the names of the files J's last run wrote into its
+# corpus directory, testdata/fuzz/<Target> of the checkout: those that were
+# not there when it started.
+new_inputs() {
+  local j=$1 dir before f
   dir=$(corpus_dir "${j}")
   before=${OUT}/state/jobs/${J_NAME[j]}.before
-  dest=${OUT}/crashers/${J_PKG[j]}/testdata/fuzz/${J_TARGET[j]}
-  if [[ -d ${dir} ]]; then
-    for f in "${dir}"/*; do
-      [[ -f ${f} ]] || continue
-      if [[ -f ${before} ]] && grep -Fqx -- "${f##*/}" "${before}"; then
-        continue
-      fi
-      mkdir -p "${dest}" && cp -p "${f}" "${dest}/" && rm -f "${f}" && c=$((c + 1))
-    done
-    # The directories the fuzzer made, if empty now.
-    rmdir "${dir}" "${dir%/*}" "${dir%/*/*}" 2> /dev/null
+  [[ -d ${dir} ]] || return 0
+  for f in "${dir}"/*; do
+    [[ -f ${f} ]] || continue
+    if [[ -f ${before} ]] && grep -Fqx -- "${f##*/}" "${before}"; then
+      continue
+    fi
+    printf '%s\n' "${f##*/}"
+  done
+}
+
+# replay J FILE runs J's target on FILE of its corpus directory, as go test
+# runs a seed, with J's tags and the campaign's environment, and prints how
+# it went: fails (the target fails on it again), passes, broken (it ran but
+# ended without a result: a fatal error such as a stack overflow, a hang
+# past the timeout, or the replay killed), or unknown (it did not run: a
+# build error, the replay killed before). The output goes to
+# logs/<job>.<run>.replay.log.
+replay() {
+  local j=$1 f=$2 log re name t rc=0
+  log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.replay.log
+  re=$(printf '%s\n' "${f}" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+  local -a cmd=(go test -count=1 -v -run "^${J_TARGET[j]}\$/^${re}\$" -timeout "${REPLAY_TIMEOUT}")
+  if [[ ${J_TAGS[j]} != - ]]; then
+    cmd+=(-tags "${J_TAGS[j]}")
   fi
-  printf '%d\n' "${c}"
+  cmd+=("./${J_PKG[j]}")
+  t=$(stamp)
+  printf '# %s: %s (%s)\n' "${J_NAME[j]}" "${cmd[*]}" "${t}" >> "${log}"
+  "${cmd[@]}" > "${log}.part" 2>&1 < /dev/null || rc=$?
+  cat "${log}.part" >> "${log}"
+  echo "# exit ${rc}" >> "${log}"
+  name=${J_TARGET[j]}/${f}
+  if [[ ${rc} -eq 0 ]] && grep -qF -- "--- PASS: ${name} (" "${log}.part"; then
+    echo passes
+  elif [[ ${rc} -ne 0 ]] && grep -qF -- "--- FAIL: ${name} (" "${log}.part"; then
+    echo fails
+  elif [[ ${rc} -ne 0 ]] && grep -qF -- "=== RUN   ${name}" "${log}.part"; then
+    echo broken
+  else
+    echo unknown
+  fi
+  rm -f "${log}.part"
+}
+
+# keep_inputs DIR DEST LIST copies the files of DIR named in LIST (one per
+# line) into DEST.
+keep_inputs() {
+  local f ok=0
+  while IFS= read -r f; do
+    if [[ -n ${f} ]] && ! { mkdir -p "$2" && cp -p "$1/${f}" "$2/"; }; then
+      say "cannot copy $1/${f} to $2: it stays in the checkout"
+      ok=1
+    fi
+  done <<< "$3"
+  return "${ok}"
 }
 
 # had_time J: J has fuzzed at least 90% of its planned time.
@@ -1191,13 +1258,76 @@ had_time() {
   [[ $((J_FUZZ[$1] * 10)) -ge $((J_PLAN[$1] * 9)) ]]
 }
 
-# finish_job J STATUS_CODE WALL records the end of J's run.
+# finish_job J STATUS_CODE WALL records the end of J's run. The new inputs
+# of the run are replayed first. Until they are, the state file still says
+# "running", so that a session that ends meanwhile leaves them to the next
+# one. A replay with a result counts whatever happens meanwhile; one
+# without (which is what a replay that a shutdown ends looks like) waits
+# SETTLE seconds, and if the session is stopping by then, the inputs are
+# left to the next session.
 finish_job() {
-  local j=$1 rc=$2 wall=$3 log parsed el ex seen c status ended=false
+  local j=$1 rc=$2 wall=$3 log parsed el ex seen status ended=false
+  local dir list f v i c=0 s=0 crashed='' suspects='' kept=true
+  local -a inputs=()
   log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log
   parsed=$(parse_log "${log}")
   read -r el ex seen <<< "${parsed}"
-  c=$(collect_crashers "${j}")
+  dir=$(corpus_dir "${j}")
+  list=$(new_inputs "${j}")
+  while IFS= read -r f; do
+    if [[ -n ${f} ]]; then
+      inputs+=("${f}")
+    fi
+  done <<< "${list}"
+  for ((i = 0; i < ${#inputs[@]}; i++)); do
+    f=${inputs[i]}
+    v=$(replay "${j}" "${f}")
+    if [[ ${v} == broken || ${v} == unknown ]]; then
+      settle
+    fi
+    if [[ ${v} != passes && ${v} != fails && -n ${SIGNALED} ]]; then
+      if [[ -z ${J_REASON[j]} ]]; then
+        # The next session must know that the run ended on its own.
+        echo "${rc} ${wall}" > "${OUT}/state/jobs/${J_NAME[j]}.ended"
+      fi
+      J_PID[j]=0
+      save_job "${j}"
+      say "${J_NAME[j]}: the replay of input ${f} ended without a result while the session stops (SIG${SIGNALED}); the inputs of run ${J_RUNS[j]} stay in ${dir} for the next session to check"
+      return
+    fi
+    case ${v} in
+      fails)
+        c=$((c + 1))
+        crashed=${crashed}${f}$'\n'
+        say "${J_NAME[j]}: input ${f} fails again when replayed"
+        ;;
+      passes)
+        if [[ -n ${J_REASON[j]} ]]; then
+          s=$((s + 1))
+          suspects=${suspects}${f}$'\n'
+          say "${J_NAME[j]}: input ${f} passes when replayed, and the run did not end on its own (${J_REASON[j]}): a suspect, not a failure"
+        else
+          c=$((c + 1))
+          crashed=${crashed}${f}$'\n'
+          say "${J_NAME[j]}: input ${f} passes when replayed, but the run failed on it on its own: it counts as a failure"
+        fi
+        ;;
+      broken)
+        c=$((c + 1))
+        crashed=${crashed}${f}$'\n'
+        say "${J_NAME[j]}: input ${f} ends the replay without a result (a fatal error or a hang; logs/${J_NAME[j]}.${J_RUNS[j]}.replay.log): it counts as a failure"
+        ;;
+      *)
+        c=$((c + 1))
+        crashed=${crashed}${f}$'\n'
+        say "${J_NAME[j]}: input ${f} could not be replayed (logs/${J_NAME[j]}.${J_RUNS[j]}.replay.log): it counts as a failure"
+        ;;
+    esac
+  done
+  # Copied out before the state is saved and removed from the checkout
+  # after, so that the inputs are always in one place or the other.
+  keep_inputs "${dir}" "${OUT}/crashers/${J_PKG[j]}/testdata/fuzz/${J_TARGET[j]}" "${crashed}" || kept=false
+  keep_inputs "${dir}" "${OUT}/suspect/${J_PKG[j]}/testdata/fuzz/${J_TARGET[j]}" "${suspects}" || kept=false
   if [[ ${c} -gt 0 ]]; then
     status=crash
   else
@@ -1219,6 +1349,7 @@ finish_job() {
   J_FUZZ[j]=$((J_FUZZ[j] + el))
   J_EXECS[j]=$((J_EXECS[j] + ex))
   J_CRASH[j]=$((J_CRASH[j] + c))
+  J_SUSPECT[j]=$((J_SUSPECT[j] + s))
   # A job without a failure is ok once it has had its time (90% of the
   # plan), however its last run ended. Short: it ran all the time it was
   # given, but the campaign could give it no more.
@@ -1238,9 +1369,20 @@ finish_job() {
   J_STATUS[j]=${status}
   J_PID[j]=0
   save_job "${j}"
+  rm -f "${OUT}/state/jobs/${J_NAME[j]}.ended"
+  if [[ ${kept} == true && ${#inputs[@]} -gt 0 ]]; then
+    for ((i = 0; i < ${#inputs[@]}; i++)); do
+      rm -f "${dir}/${inputs[i]}"
+    done
+  fi
+  # The directories the fuzzer made, if empty now.
+  rmdir "${dir}" "${dir%/*}" "${dir%/*/*}" 2> /dev/null
   local msg="${J_NAME[j]}: ${status} (exit ${rc}) after ${wall} s, fuzzed ${el} s, ${ex} execs"
   if [[ ${c} -gt 0 ]]; then
     msg="${msg}; ${c} new failing inputs in crashers/${J_PKG[j]}/testdata/fuzz/${J_TARGET[j]}"
+  fi
+  if [[ ${s} -gt 0 ]]; then
+    msg="${msg}; ${s} inputs from an interrupted run did not reproduce, in suspect/${J_PKG[j]}/testdata/fuzz/${J_TARGET[j]}"
   fi
   if [[ ${status} == fail || ${status} == crash || ${status} == timeout ]]; then
     msg="${msg}; log: logs/${J_NAME[j]}.${J_RUNS[j]}.log"
@@ -1253,6 +1395,15 @@ finish_job() {
     set_overhead
     echo "${OV_SUM} ${OV_N}" > "${OUT}/state/overhead"
   fi
+}
+
+# settle waits SETTLE seconds on the clock of SECONDS, however the sleep
+# processes it runs end: a machine going down may end those first.
+settle() {
+  local until=$((SECONDS + SETTLE))
+  while [[ ${SECONDS} -lt ${until} ]]; do
+    sleep 1 2> /dev/null
+  done
 }
 
 # ---- Stopping jobs.
@@ -1359,6 +1510,7 @@ launch_job() {
   J_RUNS[j]=$((J_RUNS[j] + 1))
   log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log
   dir=$(corpus_dir "${j}")
+  rm -f "${OUT}/state/jobs/${J_NAME[j]}.ended"
   if [[ -d ${dir} ]]; then
     ls -1 "${dir}" > "${OUT}/state/jobs/${J_NAME[j]}.before"
   else
@@ -1403,9 +1555,6 @@ stop_job() {
   job_stop "${J_PID[j]}"
 }
 
-# A job left "running" by a session that ended without stopping it (the
-# script killed, the machine restarted): stop what may remain of it and
-# count what its log shows.
 # The time a job spends besides fuzzing (the build, the start, the end):
 # the average over the jobs that ran their time, in all sessions.
 OV_SUM=0
@@ -1443,6 +1592,13 @@ ours() {
     awk -v g="${pid}" -v t="${J_TARGET[$1]}" '$1 == g && index($0, "fuzz") && index($0, t) { f = 1 } END { exit !f }'
 }
 
+# A job left "running" by a session that ended without stopping it (the
+# script killed, the machine restarted): stop what may remain of it, count
+# what its log shows, and replay the inputs it left. A restart can make
+# the fuzzer write the input of a worker that ended before it as a failing
+# one; such an input passes when replayed and is kept as a suspect. A run
+# that the earlier session saw end on its own, but whose inputs it had no
+# time to replay, counts as that session would have counted it.
 for ((j = 0; j < NJ; j++)); do
   if [[ ${J_STATUS[j]} == running ]]; then
     if ours "${j}"; then
@@ -1453,10 +1609,20 @@ for ((j = 0; j < NJ; j++)); do
         job_kill "${J_PID[j]}"
       fi
     fi
-    J_REASON[j]=recovered
-    parsed=$(parse_log "${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log")
-    read -r el _ _ <<< "${parsed}"
-    finish_job "${j}" 1 "${el}"
+    erc='' ewall=''
+    if [[ -f ${OUT}/state/jobs/${J_NAME[j]}.ended ]]; then
+      read -r erc ewall < "${OUT}/state/jobs/${J_NAME[j]}.ended"
+    fi
+    if [[ ${erc} =~ ^[0-9]+$ && ${ewall} =~ ^[0-9]+$ ]]; then
+      say "${J_NAME[j]}: run ${J_RUNS[j]} ended on its own (exit ${erc}) before an earlier session replayed its inputs"
+      J_REASON[j]=''
+      finish_job "${j}" "${erc}" "${ewall}"
+    else
+      J_REASON[j]=recovered
+      parsed=$(parse_log "${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log")
+      read -r el _ _ <<< "${parsed}"
+      finish_job "${j}" 1 "${el}"
+    fi
   fi
 done
 clean_tmp
@@ -1464,19 +1630,21 @@ clean_tmp
 # write_summary rewrites summary.tsv and summary.md.
 write_summary() {
   local j st tsv=${OUT}/summary.tsv md=${OUT}/summary.md used total_fuzz=0 total_execs=0
-  local n_ok=0 n_fail=0 n_open=0 verdict
+  local n_ok=0 n_fail=0 n_open=0 n_suspect=0 verdict
   used=$(cat "${OUT}/state/consumed" 2> /dev/null || echo 0)
   {
-    printf 'job\tclass\ttags\tplanned_s\twall_s\tfuzz_s\texecs\truns\tstatus\tcrashers\n'
+    printf 'job\tclass\ttags\tplanned_s\twall_s\tfuzz_s\texecs\truns\tstatus\tcrashers\tsuspects\n'
     for ((j = 0; j < NJ; j++)); do
-      printf '%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\n' "${J_NAME[j]}" "${J_CLASS[j]}" "${J_TAGS[j]}" \
-        "${J_PLAN[j]}" "${J_WALL[j]}" "${J_FUZZ[j]}" "${J_EXECS[j]}" "${J_RUNS[j]}" "${J_STATUS[j]}" "${J_CRASH[j]}"
+      printf '%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\n' "${J_NAME[j]}" "${J_CLASS[j]}" "${J_TAGS[j]}" \
+        "${J_PLAN[j]}" "${J_WALL[j]}" "${J_FUZZ[j]}" "${J_EXECS[j]}" "${J_RUNS[j]}" "${J_STATUS[j]}" "${J_CRASH[j]}" \
+        "${J_SUSPECT[j]}"
     done
   } > "${tsv}.tmp" && mv "${tsv}.tmp" "${tsv}"
   for ((j = 0; j < NJ; j++)); do
     st=${J_STATUS[j]}
     total_fuzz=$((total_fuzz + J_FUZZ[j]))
     total_execs=$((total_execs + J_EXECS[j]))
+    n_suspect=$((n_suspect + J_SUSPECT[j]))
     # Only ok passes: a target that did not get its time is not done
     # (short, cut, stopped, pending), and the gate does not pass on it.
     case ${st} in
@@ -1519,20 +1687,39 @@ write_summary() {
     if [[ ${n_fail} -gt 0 ]]; then
       echo
       echo "The new failing inputs are in \`crashers/\`, in the layout of the module, and each job's"
-      echo "output in \`logs/\`. To reproduce: \`cp -R ${OUT}/crashers/. <checkout>\`, then"
-      echo "\`go test -run '^<Target>\$' ./<package>\` in the checkout."
+      echo "output in \`logs/\`, with the replay of each input in \`<job>.<run>.replay.log\`. To"
+      echo "reproduce: \`cp -R ${OUT}/crashers/. <checkout>\`, then \`go test -run '^<Target>\$' ./<package>\`"
+      echo "in the checkout."
+    fi
+    if [[ ${n_suspect} -gt 0 ]]; then
+      echo
+      echo "${n_suspect} inputs from an interrupted run did not reproduce: the fuzzer wrote them as failing"
+      echo "in a run that the campaign stopped or did not see end (a restart, a kill), and they pass"
+      echo "when replayed, so they do not count as failures. The fuzzer writes such an input when its"
+      echo "worker processes end before it, as a restart of Windows can make them do. They are in"
+      echo "\`suspect/\`, in the layout of the module, and their replays in \`logs/<job>.<run>.replay.log\`:"
+      echo
+      for ((j = 0; j < NJ; j++)); do
+        if [[ ${J_SUSPECT[j]} -gt 0 ]]; then
+          echo "- ${J_NAME[j]}: ${J_SUSPECT[j]}"
+        fi
+      done
     fi
     echo
     echo "Statuses: ok, fuzzed at least 90% of its planned time without a failure; short, ran"
     echo "all the time it was given, but that was less than 90% of its plan (the campaign fell"
     echo "behind); cut, stopped at the end of the campaign's time before 90% of its plan; crash,"
-    echo "found failing inputs; fail, failed without one (a build error, a failing seed; see its"
-    echo "log); timeout, ran ${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal"
-    echo "before 90% of its plan (resumes); pending, not run yet. Only ok passes."
+    echo "found failing inputs (each fails again when replayed, or its run failed on it on its own);"
+    echo "fail, failed without one (a build error, a failing seed; see its log); timeout, ran"
+    echo "${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal before 90% of its plan"
+    echo "(resumes); pending, not run yet. Only ok passes."
   } > "${md}.tmp" && mv "${md}.tmp" "${md}"
   RESULT_FAIL=${n_fail}
   RESULT_OPEN=${n_open}
   VERDICT=${verdict}
+  if [[ ${n_suspect} -gt 0 ]]; then
+    VERDICT="${verdict}; ${n_suspect} inputs from an interrupted run did not reproduce (suspect/)"
+  fi
 }
 
 # The end of this session, on the clock of SECONDS, which started with the
@@ -1545,7 +1732,6 @@ STOP_AT=$((END_AT - STOP_MARGIN))
 
 # A signal makes the loop below stop the jobs and end the session, and so
 # does the stop file (STOPFILE), as SIGTERM.
-SIGNALED=''
 trap 'SIGNALED=${SIGNALED:-INT}' INT
 trap 'SIGNALED=${SIGNALED:-TERM}' TERM
 trap 'SIGNALED=${SIGNALED:-HUP}' HUP
@@ -1633,6 +1819,18 @@ while :; do
       # Whatever of the group outlived its leader. (On Windows the stop
       # ended the processes below go before go; its pid is free now.)
       kill -KILL -- "-${J_PID[j]}" 2> /dev/null || true
+    fi
+    if [[ -z ${J_REASON[j]} && ${rc} -ne 0 ]]; then
+      # A run that failed on its own. A restart or shutdown of the
+      # machine ends the jobs, their fuzzing workers and this script in no
+      # set order: wait before the run counts, so that this script ends
+      # first if that is what happens; the next session then checks what
+      # the run left. A run that ended with the signal that stops the
+      # campaign (all of a shutdown's processes get it) was stopped.
+      settle
+      if [[ -n ${SIGNALED} ]]; then
+        J_REASON[j]=stop
+      fi
     fi
     finish_job "${j}" "${rc}" "$((t - J_START[j]))"
     S_JOB[k]=-1

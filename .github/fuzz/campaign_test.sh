@@ -4,9 +4,11 @@
 # class of jobs stays empty, the limits of the duration and of the
 # machine's time, CRLF line ends, and (without -q) short campaigns that
 # pass, stop on a signal or on the stop file (also one written during the
-# setup) and resume, find a crash, or run on a tree that is not a git
-# checkout. It runs where campaign.sh runs: bash 3.2 (macOS) and later,
-# Linux, and Git Bash on Windows.
+# setup) and resume, find a crash, resume after the script and its job were
+# killed at once (a restart) with an input left that passes or fails when
+# replayed, or run on a tree that is not a git checkout. It runs where
+# campaign.sh runs: bash 3.2 (macOS) and later, Linux, and Git Bash on
+# Windows.
 #
 # Usage: .github/fuzz/campaign_test.sh [-q]
 #
@@ -54,13 +56,14 @@ bad() {
 mod=${work}/mod
 mkdir -p "${mod}/.github/fuzz" "${work}/bin" "${work}/pids" || exit 1
 printf 'module example.com/fake\n\ngo 1.27\n' > "${mod}/go.mod"
-for p in a b c d e; do
+for p in a b c d e f; do
   mkdir -p "${mod}/${p}"
 done
 
 # "<package> <Target> <class> <1 if it builds with -tags purego>": three
 # core targets, three others, of which one has no purego build (as the
-# !purego kernel fuzzers), and one that crashes.
+# !purego kernel fuzzers), one that crashes, and one that writes an input
+# as the fuzzer does when its workers end before it.
 export FAKE_TARGETS=${work}/targets.txt
 cat > "${FAKE_TARGETS}" << 'EOF'
 a FuzzA1 core 1
@@ -70,6 +73,7 @@ c FuzzC1 other 1
 c FuzzC2 other 1
 d FuzzD1 other 0
 e FuzzCrash other 1
+f FuzzLost other 1
 EOF
 
 # targets.sh's interface and output, from FAKE_TARGETS.
@@ -105,9 +109,16 @@ EOF
 # clock runs five times as fast as the wall clock (FAKE_TICK, the seconds
 # of a fuzzing second), so that a job planned for most of a minute, long
 # against the setup of the campaign on a slow machine, takes a few
-# seconds. FuzzCrash writes a failing input after 2 s and fails.
+# seconds. FuzzCrash writes a failing input after 2 s and fails (with
+# FAKE_CRASH_DATA=flaky one that passes when replayed). FuzzLost, once
+# (until FAKE_LOST_ONCE exists), writes an input after 2 fuzzing seconds
+# and goes on: the test kills it then, as a restart would. Without -fuzz,
+# "-run ^<Target>$/^<file>$" replays a corpus file as go test -v does: an
+# input that holds "crash" fails; with FAKE_REPLAY_HANG set, the replay
+# writes its pid there and hangs.
 export FAKE_TICK=0.2
 export FAKE_PIDS=${work}/pids
+export FAKE_LOST_ONCE=${work}/lost-once
 export FAKE_ENV_SEEN=${work}/env-seen
 cat > "${work}/bin/go" << 'EOF'
 #!/usr/bin/env bash
@@ -135,35 +146,70 @@ case $1 in
     exit 2
     ;;
 esac
-target='' fz=0 pkg=''
+target='' fz=0 pkg='' run=''
 while [[ $# -gt 0 ]]; do
   case $1 in
     -fuzz) target=${2#^} && target=${target%\$} && shift ;;
     -fuzztime) fz=${2%s} && shift ;;
-    -run | -parallel | -timeout | -tags) shift ;;
+    -run) run=$2 && shift ;;
+    -parallel | -timeout | -tags) shift ;;
     ./*) pkg=${1#./} ;;
     *) ;;
   esac
   shift
 done
 echo "${TMP:-}|${TEMP:-}|${GOTMPDIR:-}" > "${FAKE_ENV_SEEN}"
+if [[ -z ${target} && ${run} == */* ]]; then
+  t=${run%%/*} && t=${t#^} && t=${t%\$}
+  f=${run#*/} && f=${f#^} && f=${f%\$}
+  echo "=== RUN   ${t}"
+  if [[ -f ${pkg}/testdata/fuzz/${t}/${f} ]]; then
+    echo "=== RUN   ${t}/${f}"
+    if [[ -n ${FAKE_REPLAY_HANG:-} ]]; then
+      echo "$$" > "${FAKE_REPLAY_HANG}"
+      exec sleep 60
+    fi
+    if grep -q crash "${pkg}/testdata/fuzz/${t}/${f}"; then
+      echo "--- FAIL: ${t} (0.00s)"
+      echo "    --- FAIL: ${t}/${f} (0.00s)"
+      echo 'panic: fake crash'
+      echo FAIL
+      exit 1
+    fi
+    echo "--- PASS: ${t} (0.00s)"
+    echo "    --- PASS: ${t}/${f} (0.00s)"
+  else
+    echo "--- PASS: ${t} (0.00s)"
+  fi
+  echo PASS
+  exit 0
+fi
 echo "$$" > "${FAKE_PIDS}/$$"
 stopped=false
 trap 'stopped=true' INT
 if [[ ${target} == FuzzCrash ]]; then
   sleep 2
   d=${pkg}/testdata/fuzz/${target}
-  mkdir -p "${d}" && printf 'go test fuzz v1\n[]byte("x")\n' > "${d}/0123456789abcdef"
+  mkdir -p "${d}" && printf 'go test fuzz v1\n[]byte("%s")\n' "${FAKE_CRASH_DATA:-crash}" > "${d}/0123456789abcdef"
   echo "--- FAIL: ${target} (2.00s)"
   echo "    Failing input written to testdata/fuzz/${target}/0123456789abcdef"
   echo FAIL
   rm -f "${FAKE_PIDS}/$$"
   exit 1
 fi
+lost=false
+if [[ ${target} == FuzzLost && ! -e ${FAKE_LOST_ONCE} ]]; then
+  : > "${FAKE_LOST_ONCE}"
+  lost=true
+fi
 i=0
 while [[ ${i} -lt ${fz} && ${stopped} == false ]]; do
   sleep "${FAKE_TICK}"
   i=$((i + 1))
+  if [[ ${lost} == true && ${i} -eq 2 ]]; then
+    d=${pkg}/testdata/fuzz/${target}
+    mkdir -p "${d}" && printf 'go test fuzz v1\n[]byte("%s")\n' "${FAKE_LOST_DATA:-lost}" > "${d}/fedcba9876543210"
+  fi
   echo "fuzz: elapsed: ${i}s, execs: $((i * 1000)) (1000/sec), new interesting: 0 (total: 1)"
 done
 echo PASS
@@ -247,7 +293,7 @@ no_fakes() {
 # ---- Plans. Bash 5 used to stop on an empty job list (exit 2).
 
 cmp_run plan-default 0 -n -d 24h
-jobs_planned plan-default 7
+jobs_planned plan-default 8
 cmp_run plan-core 0 -n -d 2h -t core
 jobs_planned plan-core 3
 cmp_run plan-core-purego 0 -n -d 2h -t core -p 10
@@ -255,7 +301,7 @@ jobs_planned plan-core-purego 6
 cmp_run plan-one-class 0 -n -d 2h -f '^c\.'
 jobs_planned plan-one-class 2
 cmp_run plan-purego 0 -n -d 21h -p 10
-jobs_planned plan-purego 13
+jobs_planned plan-purego 15
 # The others' purego share under 5 s: core purego jobs, no other ones.
 cmp_run plan-short-purego 0 -n -d 400 -c 90 -p 10 -j 3 -w 1
 has 'plan-short-purego: core purego jobs' "${work}/out/plan-short-purego" '^a\.FuzzA1\.purego +core'
@@ -310,7 +356,7 @@ cmp_run run-pass 0 -d 60 -t core -f '^a\.' -j 2 -w 1 -o "${o1}"
 has 'run-pass: PASSED' "${o1}/summary.md" 'Result: \*\*PASSED'
 has 'run-pass: not a git checkout' "${o1}/summary.md" '^- Commit: unknown \(unknown\), not a git checkout$'
 has 'run-pass: the system' "${o1}/summary.md" '^- System: .*bash '
-has 'run-pass: both jobs ok' "${o1}/summary.tsv" '^a\.FuzzA2	core	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	ok	0$'
+has 'run-pass: both jobs ok' "${o1}/summary.tsv" '^a\.FuzzA2	core	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	ok	0	0$'
 no_fakes run-pass
 if [[ -e ${mod}/a/testdata ]]; then
   bad 'run-pass: the checkout got testdata'
@@ -339,12 +385,12 @@ else
   bad "run-term: exit ${rc}, want 143"
   sed 's/^/      /' "${work}/out/run-term" | tail -n 15
 fi
-has 'run-term: jobs stopped' "${o2}/summary.tsv" '	stopped	0$'
+has 'run-term: jobs stopped' "${o2}/summary.tsv" '	stopped	0	0$'
 has 'run-term: INCOMPLETE' "${o2}/summary.md" 'Result: \*\*INCOMPLETE'
 no_fakes run-term
 cmp_run run-resume 0 -o "${o2}"
 has 'run-resume: PASSED' "${o2}/summary.md" 'Result: \*\*PASSED'
-has 'run-resume: second runs' "${o2}/summary.tsv" '^a\.FuzzA1	core	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0$'
+has 'run-resume: second runs' "${o2}/summary.tsv" '^a\.FuzzA1	core	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	0$'
 no_fakes run-resume
 
 # The stop file stops the campaign as SIGTERM does, and goes away.
@@ -387,7 +433,142 @@ if [[ -e ${mod}/e/testdata ]]; then
 else
   ok 'run-crash: the checkout is unchanged'
 fi
+has 'run-crash: replayed' "${o4}/campaign.log" 'input 0123456789abcdef fails again when replayed'
 no_fakes run-crash
+
+# A run that fails on its own counts even when its input passes on replay.
+o5=${work}/c5
+export FAKE_CRASH_DATA=flaky
+cmp_run run-crash-flaky 1 -d 30 -t all -f '^e\.' -j 1 -w 1 -o "${o5}"
+unset FAKE_CRASH_DATA
+has 'run-crash-flaky: FAILED' "${o5}/summary.md" 'Result: \*\*FAILED'
+has 'run-crash-flaky: noted' "${o5}/campaign.log" 'passes when replayed, but the run failed on it on its own'
+if [[ -f ${o5}/crashers/e/testdata/fuzz/FuzzCrash/0123456789abcdef ]]; then
+  ok 'run-crash-flaky: the input is in crashers/'
+else
+  bad 'run-crash-flaky: no input in crashers/e/testdata/fuzz/FuzzCrash'
+fi
+no_fakes run-crash-flaky
+
+# lost OUT NAME: runs a campaign of FuzzLost in OUT, waits until its job has
+# written its input, then kills the script and the job at once, as a
+# restart of the machine does: nothing is recorded, the job stays
+# "running" and its input in the checkout.
+lost() {
+  local out=$1 name=$2 pid jpid
+  rm -f "${FAKE_LOST_ONCE}"
+  set -m
+  bash "${campaign}" -C "${mod}" -d 60 -t all -f '^f\.' -j 1 -w 1 -o "${out}" > "${work}/out/${name}" 2>&1 < /dev/null &
+  pid=$!
+  set +m
+  progress "${out}" || return
+  read -r _ _ _ _ _ _ jpid _ < "${out}/state/jobs/f.FuzzLost"
+  kill -KILL "${pid}"
+  wait "${pid}" 2> /dev/null
+  kill -KILL -- "-${jpid}" 2> /dev/null || kill -KILL "${jpid}" 2> /dev/null
+  rm -f "${FAKE_PIDS}/${jpid}"
+  has "${name}: left running" "${out}/state/jobs/f.FuzzLost" '^running '
+  if [[ -f ${mod}/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+    ok "${name}: the input is in the checkout"
+  else
+    bad "${name}: no input in f/testdata/fuzz/FuzzLost"
+  fi
+}
+
+# The input passes when replayed: a suspect, and the job resumes.
+o6=${work}/c6
+lost "${o6}" run-lost
+cmp_run run-lost-resume 0 -o "${o6}"
+has 'run-lost-resume: lock taken over' "${o6}/campaign.log" 'taking over the lock'
+has 'run-lost-resume: a suspect' "${o6}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\)'
+has 'run-lost-resume: PASSED' "${o6}/summary.md" 'Result: \*\*PASSED'
+has 'run-lost-resume: listed' "${o6}/summary.md" '^1 inputs from an interrupted run did not reproduce'
+has 'run-lost-resume: counted' "${o6}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+has 'run-lost-resume: replay log' "${o6}/logs/f.FuzzLost.1.replay.log" '--- PASS: FuzzLost/fedcba9876543210 '
+if [[ -f ${o6}/suspect/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+  ok 'run-lost-resume: the input is in suspect/'
+else
+  bad 'run-lost-resume: no input in suspect/f/testdata/fuzz/FuzzLost'
+fi
+files=$(find "${o6}/crashers" -type f) || files=error
+if [[ -n ${files} ]]; then
+  bad 'run-lost-resume: crashers/ has files'
+else
+  ok 'run-lost-resume: crashers/ is empty'
+fi
+if [[ -e ${mod}/f/testdata ]]; then
+  bad 'run-lost-resume: the checkout keeps f/testdata'
+else
+  ok 'run-lost-resume: the checkout is unchanged'
+fi
+no_fakes run-lost-resume
+
+# The input fails when replayed: a failure, as before.
+o7=${work}/c7
+export FAKE_LOST_DATA=crash
+lost "${o7}" run-lost-crash
+unset FAKE_LOST_DATA
+cmp_run run-lost-crash-resume 1 -o "${o7}"
+has 'run-lost-crash-resume: FAILED' "${o7}/summary.md" 'Result: \*\*FAILED'
+has 'run-lost-crash-resume: replayed' "${o7}/campaign.log" 'input fedcba9876543210 fails again when replayed'
+if [[ -f ${o7}/crashers/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+  ok 'run-lost-crash-resume: the input is in crashers/'
+else
+  bad 'run-lost-crash-resume: no input in crashers/f/testdata/fuzz/FuzzLost'
+fi
+if [[ -e ${mod}/f/testdata ]]; then
+  bad 'run-lost-crash-resume: the checkout keeps f/testdata'
+else
+  ok 'run-lost-crash-resume: the checkout is unchanged'
+fi
+no_fakes run-lost-crash-resume
+
+# A replay that a stop or shutdown ends has no result: the session leaves
+# the run to the next one, which counts it as a run that failed on its own.
+o8=${work}/c8
+export FAKE_CRASH_DATA=flaky FAKE_REPLAY_HANG=${work}/replay-pid
+set -m
+bash "${campaign}" -C "${mod}" -d 30 -t all -f '^e\.FuzzCrash$' -j 1 -w 1 -o "${o8}" > "${work}/out/run-replay-stop" 2>&1 < /dev/null &
+pid=$!
+set +m
+n=0
+until [[ -s ${FAKE_REPLAY_HANG} ]]; do
+  n=$((n + 1))
+  if [[ ${n} -gt 120 ]]; then
+    bad 'run-replay-stop: no replay in 60 s'
+    break
+  fi
+  sleep 0.5
+done
+kill -TERM "${pid}"
+rpid=$(cat "${FAKE_REPLAY_HANG}" 2> /dev/null) && kill -KILL "${rpid}" 2> /dev/null
+rc=0
+wait "${pid}" || rc=$?
+unset FAKE_REPLAY_HANG
+if [[ ${rc} -eq 143 ]]; then
+  ok "run-replay-stop: exit ${rc}"
+else
+  bad "run-replay-stop: exit ${rc}, want 143"
+  sed 's/^/      /' "${work}/out/run-replay-stop" | tail -n 15
+fi
+has 'run-replay-stop: left' "${o8}/campaign.log" 'the replay of input 0123456789abcdef ended without a result while the session stops'
+has 'run-replay-stop: still running' "${o8}/state/jobs/e.FuzzCrash" '^running '
+cmp_run run-replay-stop-resume 1 -o "${o8}"
+unset FAKE_CRASH_DATA
+has 'run-replay-stop-resume: seen' "${o8}/campaign.log" 'run 1 ended on its own \(exit 1\) before an earlier session replayed its inputs'
+has 'run-replay-stop-resume: counted' "${o8}/campaign.log" 'passes when replayed, but the run failed on it on its own'
+has 'run-replay-stop-resume: FAILED' "${o8}/summary.md" 'Result: \*\*FAILED'
+if [[ -f ${o8}/crashers/e/testdata/fuzz/FuzzCrash/0123456789abcdef ]]; then
+  ok 'run-replay-stop-resume: the input is in crashers/'
+else
+  bad 'run-replay-stop-resume: no input in crashers/e/testdata/fuzz/FuzzCrash'
+fi
+if [[ -e ${mod}/e/testdata ]]; then
+  bad 'run-replay-stop-resume: the checkout keeps e/testdata'
+else
+  ok 'run-replay-stop-resume: the checkout is unchanged'
+fi
+no_fakes run-replay-stop-resume
 
 # A stop file written during the setup stops the session; one there before
 # a session starts is old and goes. The temporary files that stopped jobs
