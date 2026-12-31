@@ -40,9 +40,13 @@
 // AVX-512 compares the lanes with limit into mask registers instead of
 // subtracting it.
 //
-// The SSE4.1 kernel uses legacy SSE encodings only; the AVX2 one VEX
-// encodings only, the AVX-512 one (F and BW) EVEX encodings only, and
-// both end with VZEROUPPER.
+// The SSE4.1 kernel uses legacy SSE encodings only and the AVX2 one VEX
+// encodings only. The AVX-512 one (F and BW) uses EVEX encodings, and
+// VEX for the mask register instructions (KMOVW, KORD, KORTESTW,
+// KORTESTD, KMOVQ), which have no EVEX form, and for VZEROUPPER. The
+// AVX2 and AVX-512 kernels end with VZEROUPPER. TestAsmEncodings checks
+// the rules of the SSE4.1 and AVX2 kernels and the VZEROUPPER on this
+// file.
 
 // PSHUFB masks that put the alpha of c of pixels 0 and 1 of each 16-byte
 // lane (rdLo), or of pixels 2 and 3 (rdHi), into the three color words
@@ -227,7 +231,7 @@ TEXT ·lossyAVX2(SB), NOSPLIT, $0-48
 	MOVQ         c+8(FP), DI
 	MOVQ         n+16(FP), CX
 	MOVQ         limit+24(FP), AX
-	MOVQ         AX, X14
+	VMOVQ        AX, X14
 	VPBROADCASTW X14, Y14
 	VPXOR        Y15, Y15, Y15
 	VMOVDQU      rdLo<>(SB), Y13
