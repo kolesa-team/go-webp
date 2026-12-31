@@ -43,8 +43,14 @@
 // of its content). It reports the files it cannot convert and goes on with
 // the others; the exit status is then 1.
 //
-// To replay the corpus of decoder.FuzzDecode through anim_raw (which
-// writes the verdict of WebPAnimDecoder and its frames into a directory):
+// fuzzraw only converts: it compares nothing. To compare go-webp with
+// libwebp on a corpus (verdicts, frame tables, posters), replay it through
+// the decoder package's TestInteropReplayCorpus (-tags interop), which
+// reads the corpus files as they are; the comment at the top of
+// .github/fuzz/campaign.sh shows how. To look at what a libwebp tool makes
+// of each input, convert the corpus first. This writes anim_raw's output
+// for each input of decoder.FuzzDecode (the verdict of WebPAnimDecoder in
+// info.txt, and its frames) into /tmp/out, and checks nothing:
 //
 //	go run ./internal/cmd/fuzzraw -o /tmp/raw \
 //	    "$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2/decoder/FuzzDecode" \
