@@ -170,6 +170,15 @@ func minOf(ps []float64) float64 {
 // lowest PSNR is logged (spritefade at quality 75 is gated at 30 dB by
 // TestAnimationEncoderLossyDrift), and at quality 75 the files have the
 // sizes of the prototype's (protoLossy75).
+//
+// The corpus clips get no PSNR window: on 24 to 30 frames the content
+// moves the PSNR more than the window allows. Without any drift, the
+// lowest PSNR of their last third is up to 1.83 dB under that of their
+// first third (sprite at quality 90, whose frames are all kept, and 0.7
+// dB on fade and spritefade at quality 50). On them the per-pixel bound
+// is the check of drift: the libwebp-style reference (the previous input,
+// painted whole after every frame) takes pixels of fade and spritefade 19
+// to 26 levels past it.
 func TestAnimationEncoderDriftLong(t *testing.T) {
 	if testing.Short() {
 		t.Skip("300 frames at 3 qualities")
