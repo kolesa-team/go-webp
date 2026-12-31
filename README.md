@@ -948,8 +948,8 @@ call. For a service that decodes or encodes untrusted pictures:
   `*image.NRGBA` has been added (the canvas it converts such frames into),
   and the encoded frames, about the size of the file. Each kept frame
   also costs about 60 bytes that `Size()` does not count (a record of 72
-  bytes, 48 on 32-bit platforms and wasm, the spare capacity of the slice
-  of records and the rounding of its payloads to the allocator's size
+  bytes, 48 on 32-bit platforms, the spare capacity of the slice of
+  records and the rounding of its payloads to the allocator's size
   classes, less the headers it adds to the file), so that frames of a few
   changed pixels each take up to about twice the size of the file. Each
   frame's encode takes the working memory of a still picture the size of

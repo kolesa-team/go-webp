@@ -90,8 +90,8 @@ type AnimationOptions struct {
 // of Options.Metadata; and, once a frame other than an *image.NRGBA has
 // been added, a second canvas of 4 bytes per pixel into which such frames
 // are converted. Each kept frame also costs a record of 72 bytes (48 on
-// 32-bit platforms and wasm), the spare capacity of the slice of records,
-// and the rounding of its payloads to the allocator's size classes, less
+// 32-bit platforms), the spare capacity of the slice of records, and the
+// rounding of its payloads to the allocator's size classes, less
 // the 32 or so bytes of headers that Size counts for it: about 60 bytes
 // per frame in all, so that the frames of a few changed pixels each take
 // up to about twice the size of the file. After Encode it holds the same
