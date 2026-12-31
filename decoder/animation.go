@@ -334,6 +334,10 @@ func (a *AnimationDecoder) initStill(sd *Decoder) error {
 			return err
 		}
 	}
+	if parsed.VP8L == nil && sd.config.UseScaling {
+		// Decode also counts the rescalers of the planes it scales.
+		p.YUVPlanes = scaledPlanes(parsed)
+	}
 	_, w, h, err := p.Output()
 	if err != nil {
 		return err

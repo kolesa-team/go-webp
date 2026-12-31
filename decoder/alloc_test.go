@@ -24,6 +24,7 @@ package decoder
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"os"
 	"runtime"
@@ -212,7 +213,9 @@ func TestHugeScaleOutOfMemory(t *testing.T) {
 // chunk. With the limit at exactly those buffers the picture decodes;
 // one byte below, it is refused with VP8_STATUS_OUT_OF_MEMORY before the
 // RGBA rescaler (at least 40 bytes per column) is allocated, so the
-// decoder announces the right number of planes to NewSink.
+// decoder announces the right number of planes to NewSink. Animation
+// gives the still picture the same verdict, with the same error, before
+// its first frame, through every constructor.
 func TestScaleCountsTheDecodedPlanes(t *testing.T) {
 	const w = 1 << 17
 	for _, tc := range []struct {
@@ -232,7 +235,8 @@ func TestScaleCountsTheDecodedPlanes(t *testing.T) {
 		}
 		data := readFile(t, tc.file)
 		for _, limit := range []uint64{need - 1, need} {
-			d, err := NewDecoder(bytes.NewReader(data), &Options{Scale: image.Rect(0, 0, w, 1)})
+			o := &Options{Scale: image.Rect(0, 0, w, 1)}
+			d, err := NewDecoder(bytes.NewReader(data), o)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,6 +249,20 @@ func TestScaleCountsTheDecodedPlanes(t *testing.T) {
 				defer pipeline.SetMaxOutputBytesForTest(pipeline.SetMaxOutputBytesForTest(limit))
 				img, err = d.Decode()
 			})
+			for _, c := range animCtors {
+				var an *AnimationDecoder
+				var aerr error
+				func() {
+					defer pipeline.SetMaxOutputBytesForTest(pipeline.SetMaxOutputBytesForTest(limit))
+					an, aerr = c.make(data, o)
+				}()
+				if fmt.Sprint(aerr) != fmt.Sprint(err) || status.CodeOf(aerr) != status.CodeOf(err) {
+					t.Errorf("%s scale %dx1, limit %d, %s: %v, Decode %v", tc.file, w, limit, c.name, aerr, err)
+				}
+				if an != nil {
+					an.Release()
+				}
+			}
 			if limit == need {
 				if err != nil {
 					t.Errorf("%s scale %dx1, limit %d (the rescalers' buffers): %v", tc.file, w, limit, err)

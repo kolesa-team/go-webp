@@ -487,6 +487,16 @@ func (d *Decoder) lossyCrop(w, h int) (image.Rectangle, error) {
 	return crop, nil
 }
 
+// scaledPlanes returns the pipeline.Params.YUVPlanes of a lossy picture
+// that decodeLossy scales: the VP8 decoder hands it 3 planes, Y'CbCr, or
+// 4 with an ALPH chunk.
+func scaledPlanes(parsed *container.Image) int {
+	if parsed.ALPH != nil {
+		return 4
+	}
+	return 3
+}
+
 func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, error) {
 	c := d.config
 	w, h := parsed.Width, parsed.Height
@@ -514,10 +524,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 	if c.UseScaling {
 		// The rows go to CommitYUV (below), so NewSink can refuse the
 		// plane rescalers before it allocates anything.
-		p.YUVPlanes = 3
-		if parsed.ALPH != nil {
-			p.YUVPlanes = 4
-		}
+		p.YUVPlanes = scaledPlanes(parsed)
 	}
 	sink, result, err := pipeline.NewSink(p)
 	if err != nil {
