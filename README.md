@@ -618,21 +618,21 @@ method 4, quality 75; lossy: quality 75, method 4; `go test -tags interop
 | | lossy | 61 930 B, 32.67 dB | 22 686 B, 19.97 dB | 80 698 B, 32.40 dB | |
 | GIF-like sticker on a transparent canvas, 240x180, 30 frames | lossless | 6 636 B | 5 988 B | | 6 256 B |
 | | lossy | 22 038 B, 35.41 dB | 21 600 B, 35.41 dB | 25 044 B, 35.35 dB | 25 044 B, 35.35 dB |
-| the 18 animated fixtures of `decoder/testdata/anim`, 30x24 to 160x96 | lossless | 0.4% more in total | | | |
+| 18 animated fixtures of `decoder/testdata/anim`, 30x24 to 160x96 (all but the crafted ones and the 480x40 GIF ticker) | lossless | 0.4% more in total | | | |
 | | lossy | 4.4% more in total | | | |
 
 The PSNR is the lowest, over the input frames, of what the file shows
 during each, on premultiplied RGB; lossless files show every frame
 exactly. The fixtures are small clips made by libwebp's tools.
 libwebp's encoder also tries to blend each frame and to dispose of the
-one before, which this encoder does not: on the fixtures that costs up
-to 19% more bytes (1550 B for 1302 B) at a PSNR within 0.1 dB. On the
-four `spr_clear_*` clips, a box with sharp edges that moves on a
-transparent canvas, libwebp can dispose of the box and code it again at
-its new place, where this encoder codes the old and the new place in one
-rectangle: up to 31% more bytes (294 B for 224 B) and a PSNR lower by 1.7
-to 20 dB (39.5 dB at worst). On the other test files and the sticker,
-the PSNR is within 0.1 dB of `img2webp`'s.
+one before, which this encoder does not. On the four `spr_clear_*`
+fixtures, a box with sharp edges that moves on a transparent canvas,
+libwebp can dispose of the box and code it again at its new place, where
+this encoder codes the old and the new place in one rectangle: up to 31%
+more bytes (294 B for 224 B) and a PSNR lower by 1.7 to 20 dB (39.5 dB
+at worst). On the other fixtures it costs up to 19% more bytes (1550 B
+for 1302 B), and on them and on the sticker the PSNR is within 0.1 dB of
+`img2webp`'s.
 
 ## Threads
 
