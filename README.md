@@ -225,16 +225,16 @@ errors, but the decoder reads `data` itself, where `NewDecoder` (and so
 `webp.DecodeInto`) first copies the whole input. Once `dst` has grown to
 the output size, `NewDecoderBytes` and `DecodeInto` together allocate a
 few hundred bytes per picture instead of about the size of the file
-(Apple M5 Pro: 66 080 → 496 bytes for `m4_q75.webp`, 74 576 → 800 for
-the lossy+alpha logo, 90 656 → 496 for the lossless logo; 2 allocations
-fewer; `UseThreads` adds up to 3 KB for its goroutines). The decoder
-never writes to `data` but reads it again on every decode (`Decode`,
-`DecodeInto`, `DecodeYCbCr` and their variants, `Metadata`, `Animation`,
-and the `Next` and `NextContext` calls of the `AnimationDecoder`s that
-`Animation` makes), so do not modify `data` until the last of these
-calls has returned; several decoders, on any goroutines, may read the
-same `data` at once. Then it can be reused, for example for the next
-picture: decoded images never share memory with it.
+(Apple M5 Pro, v2.3.0: 66 059 → 432 bytes for `m4_q75.webp`,
+74 528 → 752 for the lossy+alpha logo, 90 592 → 432 for the lossless
+logo; 2 allocations fewer; `UseThreads` adds up to 3 KB for its
+goroutines). The decoder never writes to `data` but reads it again on
+every decode (`Decode`, `DecodeInto`, `DecodeYCbCr` and their variants,
+`Metadata`, `Animation`, and the `Next` and `NextContext` calls of the
+`AnimationDecoder`s that `Animation` makes), so do not modify `data`
+until the last of these calls has returned; several decoders, on any
+goroutines, may read the same `data` at once. Then it can be reused, for
+example for the next picture: decoded images never share memory with it.
 
 #### Decode to Y'CbCr
 `(*decoder.Decoder).DecodeYCbCr()` returns the 4:2:0 planes of a lossy
@@ -1230,7 +1230,7 @@ allocated per operation. The CPU time that `UseThreads` and
 ### Apple M5 Pro (arm64)
 
 15 CPU cores, 24 GiB RAM, macOS 27.2.1, Go 1.27.1, darwin/arm64, Homebrew
-libwebp 1.6.0; measured on 2026-12-02.
+libwebp 1.6.0; measured on 2026-12-02, for v2.1.0.
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (NEON) |
 |---|---|---|---|
@@ -1344,14 +1344,14 @@ pictures 1.7-3.4x faster, with far fewer allocations.
 A bare-metal server: AMD EPYC 4345P (Zen 5, 8 cores in one core complex
 with a 32 MB L3 cache, SMT off, `performance` frequency governor), 60 GiB
 RAM, Ubuntu 22.04 (Linux 5.15), Go 1.27.1, linux/amd64, libwebp 1.6.0
-built from source; measured on 2026-12-02 with nothing else running, the
-same method and the same `benchmarks/run.sh` as above. The CPU has
-AVX-512 with VBMI and full-width 512-bit units, so v2 runs its AVX-512
-level: the trellis quantization of method 6 and the lossless encoder's
-hash chain search and RLE parse run AVX-512 kernels, and with VBMI so do
-the lossless decoder's palette lookups, the rescaler's shrink of RGBA
-rows and the fancy upsampling; every other kernel runs the code of the
-AVX2 level.
+built from source; measured on 2026-12-02, for v2.1.0, with nothing else
+running, the same method and the same `benchmarks/run.sh` as above. The
+CPU has AVX-512 with VBMI and full-width 512-bit units, so v2 runs its
+AVX-512 level: the trellis quantization of method 6 and the lossless
+encoder's hash chain search and RLE parse run AVX-512 kernels, and with
+VBMI so do the lossless decoder's palette lookups, the rescaler's shrink
+of RGBA rows and the fancy upsampling; every other kernel runs the code of
+the AVX2 level.
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (assembly) |
 |---|---|---|---|
