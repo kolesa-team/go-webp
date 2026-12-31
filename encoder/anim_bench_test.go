@@ -60,7 +60,8 @@ func animBenchFrames(b *testing.B, w, h, n int, kind string) []*image.NRGBA {
 // (quality 75), sprite or fade (animBenchFrames), 480x320 or 1024x768,
 // with ThreadLevel off or on. It reports the frames kept in the file and
 // the time per frame added. ANIM_BENCH_DIFF names the kernel of the lossy
-// row compare (animBenchDiff).
+// row compare. To compare kernels, set it for every kernel, the default
+// included, and pad the environment, as animBenchDiff says.
 func BenchmarkAnimationEncoder(b *testing.B) {
 	defer animBenchDiff(b)()
 	const n = 10
@@ -115,7 +116,7 @@ func BenchmarkAnimationEncoder(b *testing.B) {
 // reports the frames kept and the time per frame added. Lossless fade is
 // left out: each of its frames is a full-canvas encode, which
 // BenchmarkAnimationEncoder times. ANIM_BENCH_DIFF names the kernel of
-// the lossy row compare (animBenchDiff).
+// the lossy row compare, as in BenchmarkAnimationEncoder.
 func BenchmarkAnimationEncoderSteady(b *testing.B) {
 	defer animBenchDiff(b)()
 	const n = 40
@@ -168,7 +169,7 @@ func BenchmarkAnimationEncoderSteady(b *testing.B) {
 // merges), a lossless frame equal to the previous one (a copy: the whole
 // canvas is compared) and lossless and lossy frames that change every
 // pixel (the first and last rows decide). ANIM_BENCH_DIFF names the
-// kernel of the lossy row compare (animBenchDiff).
+// kernel of the lossy row compare, as in BenchmarkAnimationEncoder.
 func BenchmarkChangedRect(b *testing.B) {
 	defer animBenchDiff(b)()
 	for _, size := range [][2]int{{480, 320}, {1024, 768}} {
