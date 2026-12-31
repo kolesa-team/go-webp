@@ -28,6 +28,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -264,12 +265,17 @@ func fuzzImageType(k int, c *image.NRGBA) image.Image {
 //     they reduce to one), the durations and the metadata of the
 //     encoder, the loop count and background of the options; each
 //     decoded frame shows its input frames: bit for bit when lossless
-//     with Exact, in their visible pixels when lossless without, and in
-//     their alpha when lossy (similar pixels have equal alphas).
+//     with Exact, in their visible pixels when lossless without; when
+//     lossy, in their alpha (similar pixels have equal alphas) and in
+//     their colors within the bound of checkDriftBound (lossyBound):
+//     weighted by alpha, within maxdiff of the quality plus the codec's
+//     error at that pixel when a frame last coded it.
 //
 // The seeds are in testdata/fuzz/FuzzAnimEncode, with those added here:
 // each operation and image type, lossless and lossy, every duration, the
-// metadata and the options, and cancellations.
+// metadata and the options, and cancellations. lossy_bound_right_edge is
+// the input that found a rectangle search missing changes at the right
+// edge of a row (a mutant), which the seeds above did not catch.
 func FuzzAnimEncode(f *testing.F) {
 	f.Add([]byte{7, 5, 0, 75, 4, 3, 1, 2, 3, 1, 1, 1, 2, 3, 4, 2, 0, 0})
 	f.Add([]byte{23, 17, 1 | 2 | 8, 50, 1, 7, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
@@ -421,6 +427,10 @@ func checkFuzzDecode(t *testing.T, a *fuzzAnim, e *AnimationEncoder, shown [][]i
 		t.Errorf("metadata %q, want %q", m, meta)
 	}
 	exact := a.opts.Lossless && a.opts.Exact != 0
+	var bound *lossyBound
+	if !a.opts.Lossless {
+		bound = newLossyBound(a.w, a.h, qualityToMaxDiff(e.config.Quality))
+	}
 	for k, g := range shown {
 		img, fi, err := d.Next()
 		if err != nil {
@@ -428,6 +438,9 @@ func checkFuzzDecode(t *testing.T, a *fuzzAnim, e *AnimationEncoder, shown [][]i
 		}
 		if len(e.frames) > 1 && fi.Duration != time.Duration(e.frames[k].Duration)*time.Millisecond {
 			t.Errorf("frame %d: duration %v, encoded %d ms", k, fi.Duration, e.frames[k].Duration)
+		}
+		if bound != nil {
+			bound.coded(e, k, img, a.want[g[0]])
 		}
 		for _, i := range g {
 			want := a.want[i]
@@ -446,10 +459,72 @@ func checkFuzzDecode(t *testing.T, a *fuzzAnim, e *AnimationEncoder, shown [][]i
 						t.Fatalf("frame %d (input %d): alpha %d at %d, input %d", k, i, img.Pix[p], p/4, want.Pix[p])
 					}
 				}
+				if x, y, excess := bound.check(img, want); excess > 0 {
+					t.Fatalf("frame %d (input %d): color at (%d, %d) %.2f past maxdiff %d and the codec's error %.2f there",
+						k, i, x, y, excess, bound.maxdiff, bound.codec[y*a.w+x])
+				}
 			}
 		}
 	}
 	if _, _, err := d.Next(); err != io.EOF {
 		t.Fatalf("after the frames: %v", err)
 	}
+}
+
+// lossyBound is the bound of the error of a lossy animation's frames, as
+// checkDriftBound computes it: a pixel shown differs from an input frame
+// it stands for, by its colors weighted by alpha (as pixelsAreSimilar
+// compares them), by at most maxdiff plus the error the codec made at
+// that pixel when a frame last coded it (codec, 0 until then: the canvas
+// starts transparent black, and the reference holds the first frame's
+// pixels of alpha 0 there).
+type lossyBound struct {
+	w, h    int
+	maxdiff int
+	codec   []float64
+}
+
+func newLossyBound(w, h, maxdiff int) *lossyBound {
+	return &lossyBound{w: w, h: h, maxdiff: maxdiff, codec: make([]float64, w*h)}
+}
+
+// coded records the codec's error of frame k of e, decoded as shown (the
+// canvas after it), whose payload codes first, the first input frame of
+// its group: inside the frame's rectangle, or on the whole canvas when e
+// wrote a still picture (coded from the reference, which holds first). A
+// filler (a 1x1 transparent frame blended over the canvas) changes
+// nothing shown nor the reference: the errors of the frames before it
+// stay.
+func (b *lossyBound) coded(e *AnimationEncoder, k int, shown, first *image.NRGBA) {
+	f := &e.frames[k]
+	if f.Blend {
+		return
+	}
+	r := image.Rect(int(f.X), int(f.Y), int(f.X+f.Width), int(f.Y+f.Height))
+	if len(e.frames) == 1 {
+		r = image.Rect(0, 0, b.w, b.h)
+	}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			b.codec[y*b.w+x] = weightedError(shown, first, x, y)
+		}
+	}
+}
+
+// check returns the pixel of shown whose error against the input frame in
+// is the furthest past the bound, and by how much (0 or less if every
+// pixel is within it).
+func (b *lossyBound) check(shown, in *image.NRGBA) (x, y int, excess float64) {
+	excess = math.Inf(-1)
+	for py := range b.h {
+		for px := range b.w {
+			if d := weightedError(shown, in, px, py) - float64(b.maxdiff) - b.codec[py*b.w+px]; d > excess {
+				x, y, excess = px, py, d
+			}
+		}
+	}
+	if excess <= 1e-9 {
+		excess = min(excess, 0)
+	}
+	return x, y, excess
 }
