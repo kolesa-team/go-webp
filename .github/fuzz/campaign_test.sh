@@ -464,7 +464,9 @@ lost() {
   local out=$1 name=$2 pid jpid
   rm -f "${FAKE_LOST_ONCE}"
   set -m
-  bash "${campaign}" -C "${mod}" -d 60 -t all -f '^f\.' -j 1 -w 1 -o "${out}" > "${work}/out/${name}" 2>&1 < /dev/null &
+  # 120 s: the resumed job must still get 90% of its plan after the setup
+  # of two sessions, slow in Git Bash.
+  bash "${campaign}" -C "${mod}" -d 120 -t all -f '^f\.' -j 1 -w 1 -o "${out}" > "${work}/out/${name}" 2>&1 < /dev/null &
   pid=$!
   set +m
   progress "${out}" || return
@@ -581,7 +583,7 @@ no_fakes run-replay-stop-resume
 # leave in state/tmp go at the start of a session.
 o9=${work}/c9
 export FAKE_SETUP_STOP=${o9}/STOP
-cmp_run run-setup-stop 143 -d 60 -t core -f '^a\.FuzzA1$' -j 1 -w 1 -o "${o9}"
+cmp_run run-setup-stop 143 -d 120 -t core -f '^a\.FuzzA1$' -j 1 -w 1 -o "${o9}"
 unset FAKE_SETUP_STOP
 has 'run-setup-stop: seen' "${o9}/campaign.log" 'found the stop file .*: stopping as on SIGTERM'
 hasnt 'run-setup-stop: not taken for an old one' "${o9}/campaign.log" 'removed the stop file'
