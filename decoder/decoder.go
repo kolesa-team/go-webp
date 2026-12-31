@@ -510,7 +510,16 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 			bypass = true
 		}
 	}
-	sink, result, err := pipeline.NewSink(pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst})
+	p := pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst}
+	if c.UseScaling {
+		// The rows go to CommitYUV (below), so NewSink can refuse the
+		// plane rescalers before it allocates anything.
+		p.YUVPlanes = 3
+		if parsed.ALPH != nil {
+			p.YUVPlanes = 4
+		}
+	}
+	sink, result, err := pipeline.NewSink(p)
 	if err != nil {
 		return nil, err
 	}

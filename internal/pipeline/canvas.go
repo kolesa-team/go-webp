@@ -57,6 +57,9 @@ func (p *Params) Output() (crop image.Rectangle, w, h int, err error) {
 	if p.ScaleW < 0 || p.ScaleH < 0 {
 		return image.Rectangle{}, 0, 0, status.InvalidParam("negative scaled dimensions")
 	}
+	if p.YUVPlanes != 0 && p.YUVPlanes != 3 && p.YUVPlanes != 4 {
+		return image.Rectangle{}, 0, 0, status.InvalidParam("invalid number of YUV planes")
+	}
 	if p.ScaleW > 0 || p.ScaleH > 0 {
 		var ok bool
 		if w, h, ok = resample.ScaledDimensions(w, h, p.ScaleW, p.ScaleH); !ok {
@@ -65,7 +68,7 @@ func (p *Params) Output() (crop image.Rectangle, w, h int, err error) {
 		if err := checkImageSize(w, h); err != nil {
 			return image.Rectangle{}, 0, 0, err
 		}
-		if err := checkRescalerSize(w); err != nil {
+		if err := checkRescalerSize(w, p.YUVPlanes); err != nil {
 			return image.Rectangle{}, 0, 0, err
 		}
 		return crop, w, h, nil

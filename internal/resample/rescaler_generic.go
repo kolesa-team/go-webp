@@ -23,11 +23,17 @@
 
 package resample
 
+import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
+
 // archState holds no kernel state without assembly; kind is always 0 (the
 // Go kernels).
 type archState struct{ kind uint8 }
 
-func archTableSize(dstWidth, numChannels int) int { return 0 }
+func archTableSize(dstWidth, numChannels uint64) uint64 { return 0 }
+
+// SetLevelForTest does nothing without assembly: there is a single level.
+// Tests only.
+func SetLevelForTest(l cpuinfo.Level, vbmi bool) (restore func()) { return func() {} }
 
 func (r *Rescaler) initArch(tab []uint32) {}
 

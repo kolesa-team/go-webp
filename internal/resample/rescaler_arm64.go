@@ -26,6 +26,8 @@ package resample
 import (
 	"encoding/binary"
 	"unsafe"
+
+	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
 // NEON kernels (rescaler_arm64.s). The Go wrappers below check every
@@ -101,12 +103,16 @@ type archState struct {
 }
 
 // archTableSize is the room for the TBL kernel records, in uint32 cells.
-func archTableSize(dstWidth, numChannels int) int {
+func archTableSize(dstWidth, numChannels uint64) uint64 {
 	if numChannels != 1 {
 		return 0
 	}
 	return (dstWidth + 3) / 4 * shrink1RecordSize / 4
 }
+
+// SetLevelForTest does nothing on arm64: NEON is the single level. Tests
+// only.
+func SetLevelForTest(l cpuinfo.Level, vbmi bool) (restore func()) { return func() {} }
 
 // initArch picks the kernel for r's geometry; tab holds archTableSize
 // cells.
