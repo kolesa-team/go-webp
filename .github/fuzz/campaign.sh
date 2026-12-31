@@ -893,8 +893,11 @@ fi
 
 # ---- The session.
 
-modified=clean
+# Without git there is no commit to compare the tree with: say so rather
+# than "clean", which the gate reads as "the release commit, unchanged".
+modified='not a git checkout'
 if [[ ${GIT} == true ]]; then
+  modified=clean
   changes=$(git -C "${MODULE}" status --porcelain --untracked-files=no 2> /dev/null || true)
   if [[ -n ${changes} ]]; then
     modified='modified (uncommitted changes)'
