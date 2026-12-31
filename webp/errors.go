@@ -32,8 +32,9 @@ import (
 var ErrEmptyInput = decoder.ErrEmptyInput
 
 // ErrLimitExceeded is decoder.ErrLimitExceeded (since v2.3.0), matched
-// (errors.Is) by the *decoder.LimitError of a decode function whose input
-// exceeds Options.Limits.MaxPixels. The status of that error is
+// (errors.Is) by the error of a decode function whose input exceeds
+// Options.Limits.MaxPixels, which wraps a *decoder.LimitError (find it with
+// errors.As, not with a type assertion). The status of that error is
 // VP8_STATUS_OUT_OF_MEMORY, as for the allocation cap: test
 // errors.Is(err, ErrLimitExceeded) first, and do not retry the same input.
 var ErrLimitExceeded = decoder.ErrLimitExceeded

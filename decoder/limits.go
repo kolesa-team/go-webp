@@ -44,10 +44,15 @@ const (
 
 // LimitError reports which field of Options.Limits an input exceeds (since
 // v2.3.0). Value is the exact demand: once a limit is exceeded, the
-// remaining frame headers are counted without being stored. Max is the bound
-// in effect, as Limits.Effective reports it. Its status code is
-// VP8_STATUS_OUT_OF_MEMORY, as for the allocation cap; test errors.Is(err,
-// ErrLimitExceeded) first and do not retry the same input.
+// remaining frame headers are counted without being stored. Max is the
+// bound in effect, as Limits.Effective reports it.
+//
+// The decode calls, Animation and NewAnimationDecoder return it wrapped,
+// in an error whose text starts with "cannot decode picture" and that
+// carries its status code, VP8_STATUS_OUT_OF_MEMORY, as for the allocation
+// cap. Test errors.Is(err, ErrLimitExceeded) first, or find the
+// *LimitError with errors.As: a type assertion or a type switch on the
+// error they return never matches it. Do not retry the same input.
 type LimitError struct {
 	Limit Limit
 	Value int64
@@ -93,9 +98,10 @@ const NoLimit = -1
 //
 // DecodeConfig, GetFeatures, NewDecoder and NewDecoderBytes never apply
 // limits: they report the size, so that callers can check it first. Decode
-// fails with a *LimitError for LimitPixels exactly when DecodeConfig's
-// Width*Height exceeds Effective().MaxPixels (never with NoLimit), except
-// that a truncated still picture keeps VP8_STATUS_NOT_ENOUGH_DATA.
+// fails with an error that wraps a *LimitError for LimitPixels exactly when
+// DecodeConfig's Width*Height exceeds Effective().MaxPixels (never with
+// NoLimit), except that a truncated still picture keeps
+// VP8_STATUS_NOT_ENOUGH_DATA.
 type Limits struct {
 	// MaxPixels bounds the area of the input: the frame of a still picture,
 	// once its headers are validated, or the canvas of an animation, right

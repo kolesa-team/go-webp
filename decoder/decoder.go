@@ -356,9 +356,10 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 // nearly all of a decode's memory (4 bytes per pixel), and reusing it
 // removes most of the garbage collector's work.
 //
-// Decode fails with a *LimitError, before allocating pixels, when the area of
-// the input (the frame of a still picture, the canvas of an animation)
-// exceeds Options.Limits.MaxPixels; DecodeConfig still reports that size.
+// Decode fails with an error that wraps a *LimitError (see LimitError),
+// before allocating pixels, when the area of the input (the frame of a
+// still picture, the canvas of an animation) exceeds
+// Options.Limits.MaxPixels; DecodeConfig still reports that size.
 //
 // For an animated file it returns the poster (since v2.3.0; up to v2.2.x it
 // failed with VP8_STATUS_UNSUPPORTED_FEATURE): the first frame placed at its

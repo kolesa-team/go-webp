@@ -47,8 +47,9 @@ import (
 // Pictures with alpha (use DecodeNYCbCrA), lossless pictures (they have no
 // Y'CbCr form; use Decode) and animations are refused with
 // VP8_STATUS_UNSUPPORTED_FEATURE: check GetFeatures first. Then, like
-// Decode, DecodeYCbCr fails with a *LimitError, before allocating the
-// planes, when the area of the picture exceeds Options.Limits.MaxPixels.
+// Decode, DecodeYCbCr fails with an error that wraps a *LimitError, before
+// allocating the planes, when the area of the picture exceeds
+// Options.Limits.MaxPixels.
 func (d *Decoder) DecodeYCbCr() (*image.YCbCr, error) {
 	s, err := d.decodeYUV(false)
 	if err != nil {

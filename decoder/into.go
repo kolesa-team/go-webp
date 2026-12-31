@@ -51,12 +51,12 @@ import (
 // dst.Pix refers to (up to its capacity) may have been partially
 // overwritten.
 //
-// DecodeInto fails with a *LimitError, before allocating or writing pixels,
-// when the area of the input (the frame of a still picture, the canvas of
-// an animation) exceeds Options.Limits.MaxPixels, also when dst is large
-// enough: the limit bounds the work, not only the memory. DecodeConfig
-// still reports that size. For an animated file DecodeInto returns the
-// poster, as Decode does.
+// DecodeInto fails with an error that wraps a *LimitError, before allocating
+// or writing pixels, when the area of the input (the frame of a still
+// picture, the canvas of an animation) exceeds Options.Limits.MaxPixels,
+// also when dst is large enough: the limit bounds the work, not only the
+// memory. DecodeConfig still reports that size. For an animated file
+// DecodeInto returns the poster, as Decode does.
 //
 // The returned image is dst itself: decoding into dst again overwrites it.
 // dst must not be used by other goroutines during the call. A nil dst

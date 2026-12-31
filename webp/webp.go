@@ -65,11 +65,11 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // bytes per pixel), and reusing it removes most of the garbage collector's
 // work.
 //
-// Decode fails with a *decoder.LimitError, before allocating pixels, when
-// the area of the input (the frame of a still picture, the canvas of an
-// animation) exceeds options.Limits.MaxPixels; DecodeConfig still reports
-// that size. image.Decode, when it calls Decode (see the package
-// documentation), always uses the default limits.
+// Decode fails with an error that wraps a *decoder.LimitError, before
+// allocating pixels, when the area of the input (the frame of a still
+// picture, the canvas of an animation) exceeds options.Limits.MaxPixels;
+// DecodeConfig still reports that size. image.Decode, when it calls Decode
+// (see the package documentation), always uses the default limits.
 //
 // For an animated file Decode (and so image.Decode, when it calls Decode)
 // returns the poster (since v2.3.0; up to v2.2.x it failed with
@@ -89,8 +89,8 @@ func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 // they are validated like decoder.NewDecoder does. options are checked
 // first (a field of Limits negative other than decoder.NoLimit is
 // VP8_STATUS_INVALID_PARAM), but the limits do not apply: DecodeConfig
-// reports the size of an input that Decode refuses with a
-// *decoder.LimitError.
+// reports the size of an input that Decode refuses with an error that
+// wraps a *decoder.LimitError.
 //
 // For compatibility with v1 the reported ColorModel is color.RGBAModel,
 // although Decode returns an *image.NRGBA.

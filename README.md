@@ -407,7 +407,7 @@ black image of the canvas size, which is the first image libwebp's
 |---|---|---|---|
 | `image.Decode` | `*image.NRGBA`; when `golang.org/x/image/webp` is linked in, its result | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in, since `image.Decode` then uses it (see [Decode](#decode)) |
 | `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
-| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel`; when `golang.org/x/image/webp` is linked in, `image.DecodeConfig` gives its result: the size, and `color.YCbCrModel`, `color.NYCbCrAModel` or `color.NRGBAModel` (see [Decode](#decode)) | size of the canvas | the same, which is the size `webp.Decode` returns without `Crop` and `Scale`; no limit applies to `webp.DecodeConfig`, nor to `image.DecodeConfig` unless `golang.org/x/image/webp` is linked in: a canvas larger than `MaxPixels` is reported, and `webp.Decode` refuses it with a `*decoder.LimitError` |
+| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel`; when `golang.org/x/image/webp` is linked in, `image.DecodeConfig` gives its result: the size, and `color.YCbCrModel`, `color.NYCbCrAModel` or `color.NRGBAModel` (see [Decode](#decode)) | size of the canvas | the same, which is the size `webp.Decode` returns without `Crop` and `Scale`; no limit applies to `webp.DecodeConfig`, nor to `image.DecodeConfig` unless `golang.org/x/image/webp` is linked in: a canvas larger than `MaxPixels` is reported, and `webp.Decode` refuses it with an error that wraps a `*decoder.LimitError` |
 | `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
 | `GetFeatures` of a `Decoder` | the same | the same | the same, and `Background` is the color of the ANIM chunk |
 | `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` | the same: a composited picture has no Y'CbCr form |
@@ -429,9 +429,10 @@ The poster:
   pictures, and filtering is not bypassed when scaling), and the other
   options on the first frame. A `Crop` or `Scale` with a zero size is
   ignored, as for still pictures.
-- fails with a `*decoder.LimitError` when the canvas exceeds
-  `Options.Limits.MaxPixels`, before anything else is read; `MaxFrames`
-  and `MaxTotalPixels` do not apply to it.
+- fails with an error that wraps a `*decoder.LimitError` (find it with
+  `errors.As`) when the canvas exceeds `Options.Limits.MaxPixels`, before
+  anything else is read; `MaxFrames` and `MaxTotalPixels` do not apply to
+  it.
 - costs no more memory with more frames: with `NewDecoderBytes` and a
   `dst` that has grown to the output size, `NewDecoderBytes` and
   `DecodeInto` together allocate about what they do for a still picture
@@ -807,18 +808,19 @@ call. For a service that decodes or encodes untrusted pictures:
   broken file (`VP8_STATUS_BITSTREAM_ERROR`: a 422, not a 413).
 - Bound the area of every picture with `Options.Limits.MaxPixels`. The
   default, 1<<28 pixels (16384x16384, the largest still picture, so it
-  refuses none), already stops an 84-byte file that declares a
-  65536x65535 canvas; a service sets its own, for example 4096x4096
-  (1<<24). Every call that decodes pixels checks it before allocating
-  them, on the area of a still picture or on the canvas of an animation,
-  and fails with a `*decoder.LimitError`: answer 413 or 422 and do not
-  retry (see [Telling errors apart](#telling-errors-apart)). It counts
-  the input only, whatever `Crop` and `Scale` are: bound `Scale`
-  yourself. `NewDecoder`, `NewDecoderBytes`, `DecodeConfig` and
-  `GetFeatures` apply no limit; they report the size (for an animation,
-  the canvas, which is the size of its poster), so checking
-  `GetFeatures()` before decoding (below) remains the way to apply other
-  bounds, such as a maximum width.
+  refuses none), already stops an 84-byte file that declares a 65536x65535
+  canvas; a service sets its own, for example 4096x4096 (1<<24). Every
+  call that decodes pixels checks it before allocating them, on the area
+  of a still picture or on the canvas of an animation, and fails with an
+  error that wraps a `*decoder.LimitError` (test
+  `errors.Is(err, webp.ErrLimitExceeded)`, or `errors.As`, not a type
+  assertion): answer 413 or 422 and do not retry (see
+  [Telling errors apart](#telling-errors-apart)). It counts the input
+  only, whatever `Crop` and `Scale` are: bound `Scale` yourself.
+  `NewDecoder`, `NewDecoderBytes`, `DecodeConfig` and `GetFeatures` apply
+  no limit; they report the size (for an animation, the canvas, which is
+  the size of its poster), so checking `GetFeatures()` before decoding
+  (below) remains the way to apply other bounds, such as a maximum width.
 - Bound the ratio of `Scale` as well where wrong pixels matter. Like
   libwebp's portable C rescaler, which it follows bit for bit, `Scale`
   adds up each output pixel in 32 bits, and too many source pixels in one
@@ -894,16 +896,17 @@ call. For a service that decodes or encodes untrusted pictures:
   times the larger of the canvas and the `Scale` output: 517 frames of
   1920x1080, about 17 s at 30 fps). `Animation` and `NewAnimationDecoder`
   check them while they read the frame headers, after `MaxPixels` and
-  before any pixel, and fail with a `*decoder.LimitError` whose `Value` is
-  the exact demand. A transcoding service can start from `MaxPixels`
-  4096x4096 (1<<24), `MaxFrames` 2000 and `MaxTotalPixels` 1<<28 (about
-  129 frames of 1920x1080, 4.3 s at 30 fps, or 1024 frames of 512x512;
-  `MaxFrames` binds first only below about 366x366), then adjust them to
-  its traffic. On a `*LimitError` for `MaxFrames` or `MaxTotalPixels` it
-  can serve the poster instead: `Decode` checks `MaxPixels` only. The
-  limits bound the decoder's work, and the pixels that an encoder fed
-  with the frames takes (the frames times the output); bound the time of
-  that encoder with a deadline.
+  before any pixel, and fail with an error that wraps a
+  `*decoder.LimitError` whose `Value` is the exact demand. A transcoding
+  service can start from `MaxPixels` 4096x4096 (1<<24), `MaxFrames` 2000
+  and `MaxTotalPixels` 1<<28 (about 129 frames of 1920x1080, 4.3 s at 30
+  fps, or 1024 frames of 512x512; `MaxFrames` binds first only below about
+  366x366), then adjust them to its traffic. When `errors.As` finds a
+  `*LimitError` for `MaxFrames` or `MaxTotalPixels`, it can serve the
+  poster instead: `Decode` checks `MaxPixels` only. The limits bound the
+  decoder's work, and the pixels that an encoder fed with the frames takes
+  (the frames times the output); bound the time of that encoder with a
+  deadline.
 - An `AnimationDecoder` holds its memory from `Animation` to `Release` (or
   to the `io.EOF` or failing error of `Next`): count it as one call in the
   semaphore for that whole time, weighted by its memory. That is the input
