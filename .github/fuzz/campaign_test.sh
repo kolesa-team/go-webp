@@ -6,9 +6,10 @@
 # pass, stop on a signal or on the stop file (also one written during the
 # setup) and resume, find a crash, resume after the script and its job were
 # killed at once (a restart) with an input left that passes or fails when
-# replayed, or run on a tree that is not a git checkout. It runs where
-# campaign.sh runs: bash 3.2 (macOS) and later, Linux, and Git Bash on
-# Windows.
+# replayed, resume after the script alone was killed (while it replayed an
+# input, or while its job went on to fail), or run on a tree that is not a
+# git checkout. It runs where campaign.sh runs: bash 3.2 (macOS) and later,
+# Linux, and Git Bash on Windows.
 #
 # Usage: .github/fuzz/campaign_test.sh [-q]
 #
@@ -110,15 +111,20 @@ EOF
 # of a fuzzing second), so that a job planned for most of a minute, long
 # against the setup of the campaign on a slow machine, takes a few
 # seconds. FuzzCrash writes a failing input after 2 s and fails (with
-# FAKE_CRASH_DATA=flaky one that passes when replayed). FuzzLost, once
-# (until FAKE_LOST_ONCE exists), writes an input after 2 fuzzing seconds
-# and goes on: the test kills it then, as a restart would. Without -fuzz,
+# FAKE_CRASH_DATA=flaky one that passes when replayed); its log shows a
+# panic of the target, or with FAKE_CRASH_LOST set what Go prints for a
+# worker that died ("fuzzing process hung or terminated unexpectedly").
+# FuzzLost, once (until FAKE_LOST_ONCE exists), writes an input after 2
+# fuzzing seconds and goes on: the test kills it then, as a restart would;
+# with FAKE_LOST_END set to panic or lost, it fails on its own instead, as
+# FuzzCrash does, once FAKE_LOST_GATE exists. Without -fuzz,
 # "-run ^<Target>$/^<file>$" replays a corpus file as go test -v does: an
 # input that holds "crash" fails; with FAKE_REPLAY_HANG set, the replay
 # writes its pid there and hangs.
 export FAKE_TICK=0.2
 export FAKE_PIDS=${work}/pids
 export FAKE_LOST_ONCE=${work}/lost-once
+export FAKE_LOST_GATE=${work}/lost-gate
 export FAKE_ENV_SEEN=${work}/env-seen
 cat > "${work}/bin/go" << 'EOF'
 #!/usr/bin/env bash
@@ -190,6 +196,24 @@ if [[ -z ${target} && ${run} == */* ]]; then
   echo PASS
   exit 0
 fi
+# report FILE LOST prints what go test -fuzz prints when the target fails
+# on the input FILE: with LOST set, the message of a worker that died.
+report() {
+  echo "--- FAIL: ${target} (2.00s)"
+  if [[ -n $2 ]]; then
+    echo '    fuzzing process hung or terminated unexpectedly: exit status 0xffffffff'
+  else
+    echo "    --- FAIL: ${target} (0.00s)"
+    echo '        fake_test.go:9: panic: runtime error: index out of range [7] with length 7'
+    echo '    '
+  fi
+  echo "    Failing input written to testdata/fuzz/${target}/$1"
+  echo '    To re-run:'
+  echo "    go test -run=${target}/$1"
+  echo FAIL
+  echo 'exit status 1'
+  echo "FAIL	example.com/fake/${pkg}	2.0s"
+}
 echo "$$" > "${FAKE_PIDS}/$$"
 stopped=false
 trap 'stopped=true' INT
@@ -197,9 +221,7 @@ if [[ ${target} == FuzzCrash ]]; then
   sleep 2
   d=${pkg}/testdata/fuzz/${target}
   mkdir -p "${d}" && printf 'go test fuzz v1\n[]byte("%s")\n' "${FAKE_CRASH_DATA:-crash}" > "${d}/0123456789abcdef"
-  echo "--- FAIL: ${target} (2.00s)"
-  echo "    Failing input written to testdata/fuzz/${target}/0123456789abcdef"
-  echo FAIL
+  report 0123456789abcdef "${FAKE_CRASH_LOST:-}"
   rm -f "${FAKE_PIDS}/$$"
   exit 1
 fi
@@ -217,6 +239,15 @@ while [[ ${i} -lt ${fz} && ${stopped} == false ]]; do
     mkdir -p "${d}" && printf 'go test fuzz v1\n[]byte("%s")\n' "${FAKE_LOST_DATA:-lost}" > "${d}/fedcba9876543210"
   fi
   echo "fuzz: elapsed: ${i}s, execs: $((i * 1000)) (1000/sec), new interesting: 0 (total: 1)"
+  if [[ ${lost} == true && ${i} -ge 2 && -n ${FAKE_LOST_END:-} && -e ${FAKE_LOST_GATE} ]]; then
+    if [[ ${FAKE_LOST_END} == lost ]]; then
+      report fedcba9876543210 lost
+    else
+      report fedcba9876543210 ''
+    fi
+    rm -f "${FAKE_PIDS}/$$"
+    exit 1
+  fi
 done
 echo PASS
 echo "ok  	example.com/fake/${pkg}	${i}.0s"
@@ -483,6 +514,34 @@ lost() {
   fi
 }
 
+# orphan OUT NAME: as lost, but kills the script only. The job goes on and
+# then fails on its own, as FAKE_LOST_END says, with no session to see it.
+orphan() {
+  local out=$1 name=$2 pid jpid n=0
+  rm -f "${FAKE_LOST_ONCE}" "${FAKE_LOST_GATE}"
+  set -m
+  bash "${campaign}" -C "${mod}" -d 120 -t all -f '^f\.' -j 1 -w 1 -o "${out}" > "${work}/out/${name}" 2>&1 < /dev/null &
+  pid=$!
+  set +m
+  progress "${out}" || return
+  read -r _ _ _ _ _ _ jpid _ < "${out}/state/jobs/f.FuzzLost"
+  kill -KILL "${pid}"
+  wait "${pid}" 2> /dev/null
+  : > "${FAKE_LOST_GATE}"
+  while kill -0 "${jpid}" 2> /dev/null; do
+    n=$((n + 1))
+    if [[ ${n} -gt 120 ]]; then
+      bad "${name}: the job did not end in 60 s"
+      kill -KILL -- "-${jpid}" 2> /dev/null || kill -KILL "${jpid}" 2> /dev/null
+      break
+    fi
+    sleep 0.5
+  done
+  rm -f "${FAKE_LOST_GATE}" "${FAKE_PIDS}/${jpid}"
+  has "${name}: the run reported its input" "${out}/logs/f.FuzzLost.1.log" 'Failing input written to testdata/fuzz/FuzzLost/fedcba9876543210'
+  has "${name}: left running" "${out}/state/jobs/f.FuzzLost" '^running '
+}
+
 # The input passes when replayed: a suspect, and the job resumes.
 o6=${work}/c6
 lost "${o6}" run-lost
@@ -577,6 +636,77 @@ else
   ok 'run-replay-stop-resume: the checkout is unchanged'
 fi
 no_fakes run-replay-stop-resume
+
+# The session sees a run fail on its own and dies while it replays the
+# input, without a signal (SIGKILL, a power loss): the next session counts
+# the run as one that failed on its own, even though its log, that of a
+# worker that died, would allow a suspect.
+o11=${work}/c11
+export FAKE_CRASH_DATA=flaky FAKE_CRASH_LOST=1 FAKE_REPLAY_HANG=${work}/replay-pid-kill
+set -m
+bash "${campaign}" -C "${mod}" -d 30 -t all -f '^e\.FuzzCrash$' -j 1 -w 1 -o "${o11}" > "${work}/out/run-replay-kill" 2>&1 < /dev/null &
+pid=$!
+set +m
+n=0
+until [[ -s ${FAKE_REPLAY_HANG} ]]; do
+  n=$((n + 1))
+  if [[ ${n} -gt 120 ]]; then
+    bad 'run-replay-kill: no replay in 60 s'
+    break
+  fi
+  sleep 0.5
+done
+kill -KILL "${pid}"
+wait "${pid}" 2> /dev/null
+rpid=$(cat "${FAKE_REPLAY_HANG}" 2> /dev/null) && kill -KILL "${rpid}" 2> /dev/null
+unset FAKE_REPLAY_HANG
+has 'run-replay-kill: the end written down' "${o11}/state/jobs/e.FuzzCrash.ended" '^1 [0-9]+$'
+cmp_run run-replay-kill-resume 1 -o "${o11}"
+unset FAKE_CRASH_DATA FAKE_CRASH_LOST
+has 'run-replay-kill-resume: seen' "${o11}/campaign.log" 'run 1 ended on its own \(exit 1\) before an earlier session replayed its inputs'
+has 'run-replay-kill-resume: counted' "${o11}/campaign.log" 'passes when replayed, but the run failed on it on its own'
+has 'run-replay-kill-resume: one run, no suspect' "${o11}/summary.tsv" '^e\.FuzzCrash	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	crash	1	0$'
+if [[ -f ${o11}/crashers/e/testdata/fuzz/FuzzCrash/0123456789abcdef ]]; then
+  ok 'run-replay-kill-resume: the input is in crashers/'
+else
+  bad 'run-replay-kill-resume: no input in crashers/e/testdata/fuzz/FuzzCrash'
+fi
+no_fakes run-replay-kill-resume
+
+# A run that fails on its own after the script is gone: no session saw it
+# end, but its log shows the target failing on the input, which counts
+# though it passes when replayed.
+o12=${work}/c12
+export FAKE_LOST_END=panic
+orphan "${o12}" run-orphan-crash
+unset FAKE_LOST_END
+cmp_run run-orphan-crash-resume 1 -o "${o12}"
+has 'run-orphan-crash-resume: counted' "${o12}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\), but its log shows the target failing on it'
+has 'run-orphan-crash-resume: FAILED' "${o12}/summary.md" 'Result: \*\*FAILED'
+has 'run-orphan-crash-resume: one run, no suspect' "${o12}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	crash	1	0$'
+if [[ -f ${o12}/crashers/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+  ok 'run-orphan-crash-resume: the input is in crashers/'
+else
+  bad 'run-orphan-crash-resume: no input in crashers/f/testdata/fuzz/FuzzLost'
+fi
+no_fakes run-orphan-crash-resume
+
+# The same, but the log shows the worker that died, as on Windows when a
+# restart ends the workers before their coordinator: a suspect.
+o13=${work}/c13
+export FAKE_LOST_END=lost
+orphan "${o13}" run-orphan-lost
+unset FAKE_LOST_END
+cmp_run run-orphan-lost-resume 0 -o "${o13}"
+has 'run-orphan-lost-resume: a suspect' "${o13}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
+has 'run-orphan-lost-resume: PASSED' "${o13}/summary.md" 'Result: \*\*PASSED'
+has 'run-orphan-lost-resume: counted' "${o13}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+if [[ -f ${o13}/suspect/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+  ok 'run-orphan-lost-resume: the input is in suspect/'
+else
+  bad 'run-orphan-lost-resume: no input in suspect/f/testdata/fuzz/FuzzLost'
+fi
+no_fakes run-orphan-lost-resume
 
 # A stop file written during the setup stops the session; one there before
 # a session starts is old and goes. The temporary files that stopped jobs

@@ -72,17 +72,21 @@
 # <package>/testdata/fuzz/<Target>/) are moved into the output directory,
 # so the checkout stays as it was. Each one is first replayed once, as go
 # test runs a seed (go test -run '^<Target>$/^<file>$'). An input counts as
-# a failure when it fails again, or when the run that wrote it ended on
-# its own. One that passes and comes from a run the campaign stopped or
-# did not see end (the machine restarted, the script was killed) is a
-# suspect: it goes to suspect/, does not fail the gate, and the job
-# resumes. The fuzzer can write such inputs when its worker processes end
-# before it: on Windows, where it cannot tell a worker killed from outside
-# from one that crashed, a restart of the machine does that. A replay that
-# ends without a result (a fatal error, a hang) counts as a failure too,
-# unless the session is stopping by then: the next one replays it again.
-# A run that fails on its own counts only after a few seconds, so that a
-# machine going down ends this script first.
+# a failure when it fails again, when the run that wrote it ended on its
+# own, or when the run's log shows the target failing on it. One that
+# passes, from a run the campaign stopped or did not see end (the machine
+# restarted, the script was killed), and whose log shows no such failure
+# (the fuzzer reported none, or reported only that a fuzzing process "hung
+# or terminated unexpectedly") is a suspect: it goes to suspect/, does not
+# fail the gate, and the job resumes. The fuzzer can write such inputs when
+# its worker processes end before it: on Windows, where it cannot tell a
+# worker killed from outside from one that crashed, a restart of the
+# machine does that. A replay that ends without a result (a fatal error, a
+# hang) counts as a failure too, unless the session is stopping by then:
+# the next one replays it again. A run that fails on its own counts only
+# after a few seconds, so that a machine going down ends this script
+# first; from then on the state says that it ended on its own, so that a
+# session that dies during the replays leaves it counted the same.
 #
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
 # keeps what it found; on Windows see below) and ends the campaign, and so
@@ -1249,6 +1253,36 @@ replay() {
   rm -f "${log}.part"
 }
 
+# fuzz_report J prints what the log of J's last run says of the failing
+# input the fuzzer wrote: none (no "Failing input written to" line: the
+# fuzzer did not get to report one), lost (the message before it is the
+# fuzzer's "fuzzing process hung or terminated unexpectedly", all it can
+# say of a worker that ended before it, as one killed from outside does on
+# Windows), or crash (any other message: the target failed on the input).
+fuzz_report() {
+  local log=${OUT}/logs/${J_NAME[$1]}.${J_RUNS[$1]}.log
+  if ! [[ -f ${log} ]]; then
+    echo none
+    return
+  fi
+  # The message is the first line after the "--- FAIL: <Target> (" line
+  # that is not blank: "    fuzzing process hung or terminated
+  # unexpectedly: exit status 0xffffffff", or "    --- FAIL: <Target>
+  # (0.00s)" and the target's own output.
+  awk -v t="--- FAIL: ${J_TARGET[$1]} (" '
+    index($0, t) == 1 { after = 1; msg = ""; next }
+    /^[[:space:]]*Failing input written to / {
+      found = 1
+      if (msg !~ /^[[:space:]]*fuzzing process hung or terminated unexpectedly/) crash = 1
+      after = 0
+      msg = ""
+      next
+    }
+    after && NF > 0 { msg = $0; after = 0 }
+    END { print (!found ? "none" : (crash ? "crash" : "lost")) }
+  ' "${log}"
+}
+
 # keep_inputs DIR DEST LIST copies the files of DIR named in LIST (one per
 # line) into DEST.
 keep_inputs() {
@@ -1270,14 +1304,19 @@ had_time() {
 # finish_job J STATUS_CODE WALL records the end of J's run. The new inputs
 # of the run are replayed first. Until they are, the state file still says
 # "running", so that a session that ends meanwhile leaves them to the next
-# one. A replay with a result counts whatever happens meanwhile; one
-# without (which is what a replay that a shutdown ends looks like) waits
-# SETTLE seconds, and if the session is stopping by then, the inputs are
-# left to the next session.
+# one; for a run that ended on its own (no J_REASON), state/jobs/<job>.ended
+# says so first, so that the next session counts the run the same. A
+# replay with a result counts whatever happens meanwhile; one without
+# (which is what a replay that a shutdown ends looks like) waits SETTLE
+# seconds, and if the session is stopping by then, the inputs are left to
+# the next session.
 finish_job() {
   local j=$1 rc=$2 wall=$3 log parsed el ex seen status ended=false
-  local dir list f v i c=0 s=0 crashed='' suspects='' kept=true
+  local dir list f v i c=0 s=0 crashed='' suspects='' kept=true report=''
   local -a inputs=()
+  if [[ -z ${J_REASON[j]} ]]; then
+    echo "${rc} ${wall}" > "${OUT}/state/jobs/${J_NAME[j]}.ended"
+  fi
   log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.log
   parsed=$(parse_log "${log}")
   read -r el ex seen <<< "${parsed}"
@@ -1288,6 +1327,9 @@ finish_job() {
       inputs+=("${f}")
     fi
   done <<< "${list}"
+  if [[ ${#inputs[@]} -gt 0 ]]; then
+    report=$(fuzz_report "${j}")
+  fi
   for ((i = 0; i < ${#inputs[@]}; i++)); do
     f=${inputs[i]}
     v=$(replay "${j}" "${f}")
@@ -1295,10 +1337,6 @@ finish_job() {
       settle
     fi
     if [[ ${v} != passes && ${v} != fails && -n ${SIGNALED} ]]; then
-      if [[ -z ${J_REASON[j]} ]]; then
-        # The next session must know that the run ended on its own.
-        echo "${rc} ${wall}" > "${OUT}/state/jobs/${J_NAME[j]}.ended"
-      fi
       J_PID[j]=0
       save_job "${j}"
       say "${J_NAME[j]}: the replay of input ${f} ended without a result while the session stops (SIG${SIGNALED}); the inputs of run ${J_RUNS[j]} stay in ${dir} for the next session to check"
@@ -1311,10 +1349,14 @@ finish_job() {
         say "${J_NAME[j]}: input ${f} fails again when replayed"
         ;;
       passes)
-        if [[ -n ${J_REASON[j]} ]]; then
+        if [[ -n ${J_REASON[j]} && ${report} != crash ]]; then
           s=$((s + 1))
           suspects=${suspects}${f}$'\n'
           say "${J_NAME[j]}: input ${f} passes when replayed, and the run did not end on its own (${J_REASON[j]}): a suspect, not a failure"
+        elif [[ -n ${J_REASON[j]} ]]; then
+          c=$((c + 1))
+          crashed=${crashed}${f}$'\n'
+          say "${J_NAME[j]}: input ${f} passes when replayed, and the run did not end on its own (${J_REASON[j]}), but its log shows the target failing on it (logs/${J_NAME[j]}.${J_RUNS[j]}.log): it counts as a failure"
         else
           c=$((c + 1))
           crashed=${crashed}${f}$'\n'
@@ -1605,9 +1647,10 @@ ours() {
 # script killed, the machine restarted): stop what may remain of it, count
 # what its log shows, and replay the inputs it left. A restart can make
 # the fuzzer write the input of a worker that ended before it as a failing
-# one; such an input passes when replayed and is kept as a suspect. A run
-# that the earlier session saw end on its own, but whose inputs it had no
-# time to replay, counts as that session would have counted it.
+# one; such an input passes when replayed, its log shows no failure of the
+# target, and it is kept as a suspect. A run that the earlier session saw
+# end on its own, but whose inputs it had no time to replay, counts as
+# that session would have counted it.
 for ((j = 0; j < NJ; j++)); do
   if [[ ${J_STATUS[j]} == running ]]; then
     if ours "${j}"; then
@@ -1703,10 +1746,12 @@ write_summary() {
     if [[ ${n_suspect} -gt 0 ]]; then
       echo
       echo "${n_suspect} inputs from an interrupted run did not reproduce: the fuzzer wrote them as failing"
-      echo "in a run that the campaign stopped or did not see end (a restart, a kill), and they pass"
-      echo "when replayed, so they do not count as failures. The fuzzer writes such an input when its"
-      echo "worker processes end before it, as a restart of Windows can make them do. They are in"
-      echo "\`suspect/\`, in the layout of the module, and their replays in \`logs/<job>.<run>.replay.log\`:"
+      echo "in a run that the campaign stopped or did not see end (a restart, a kill), the run's log"
+      echo "shows no failure of the target on them (at most a fuzzing process that \"hung or terminated"
+      echo "unexpectedly\"), and they pass when replayed, so they do not count as failures. The fuzzer"
+      echo "writes such an input when its worker processes end before it, as a restart of Windows can"
+      echo "make them do. They are in \`suspect/\`, in the layout of the module, and their replays in"
+      echo "\`logs/<job>.<run>.replay.log\`:"
       echo
       for ((j = 0; j < NJ; j++)); do
         if [[ ${J_SUSPECT[j]} -gt 0 ]]; then
@@ -1718,7 +1763,8 @@ write_summary() {
     echo "Statuses: ok, fuzzed at least 90% of its planned time without a failure; short, ran"
     echo "all the time it was given, but that was less than 90% of its plan (the campaign fell"
     echo "behind); cut, stopped at the end of the campaign's time before 90% of its plan; crash,"
-    echo "found failing inputs (each fails again when replayed, or its run failed on it on its own);"
+    echo "found failing inputs (each fails again when replayed, or its run failed on it on its own,"
+    echo "or the run's log shows the target failing on it);"
     echo "fail, failed without one (a build error, a failing seed; see its log); timeout, ran"
     echo "${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal before 90% of its plan"
     echo "(resumes); pending, not run yet. Only ok passes."
