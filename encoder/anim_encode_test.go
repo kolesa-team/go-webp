@@ -58,6 +58,21 @@ import (
 
 var _ = assertComparable[AnimationOptions]
 
+// The invariants of the behaviour contract that concern AnimationEncoder
+// (K6 and K9 of the design) are checked by the tests that carry their
+// number:
+//   - K6, the same bytes on amd64, arm64 and purego and at any
+//     ThreadLevel: TestContractK6Identity (pinned hashes) and
+//     TestContractK6Determinism (ThreadLevel and GOMAXPROCS). The round
+//     trip keeps the durations, the loop count and the pixels, exactly
+//     for lossless: TestContractK6LosslessRoundTrip (lossy pixels:
+//     TestAnimationEncoderLossyDrift and TestAnimationEncoderDriftLong).
+//     Identical frames merge into one with the sum of their durations:
+//     TestContractK6Durations. One frame gives a still picture, Encoder's
+//     file of an NRGBA frame: TestContractK6Still.
+//   - K9, the VP8X alpha flag is set once an input frame has an alpha
+//     below 255: TestContractK9AlphaFlag and TestContractK9HasAlpha.
+
 // animFrames is the input of an animation: frames and their durations.
 type animFrames struct {
 	imgs []image.Image
@@ -257,12 +272,12 @@ func randomAnim(seed uint64, w, h, n int) *animFrames {
 	return in
 }
 
-// TestAnimationEncoderLosslessRoundTrip encodes random animations
+// TestContractK6LosslessRoundTrip encodes random animations
 // losslessly and decodes them: every frame is the input, bit for bit with
 // Exact (colors under alpha 0 included), and in its visible pixels
 // without; the durations are the rounded schedule; the loop count and
 // the background are kept.
-func TestAnimationEncoderLosslessRoundTrip(t *testing.T) {
+func TestContractK6LosslessRoundTrip(t *testing.T) {
 	sizes := [][2]int{{1, 1}, {2, 3}, {17, 9}, {64, 48}, {97, 61}}
 	n := 30
 	if testing.Short() {
@@ -521,7 +536,7 @@ func isAnimated(t *testing.T, data []byte) bool {
 	return d.GetFeatures().HasAnimation
 }
 
-// TestAnimationEncoderStill checks the animations that reduce to one
+// TestContractK6Still checks the animations that reduce to one
 // frame: they are written as still pictures, Encoder's file of that frame
 // with the same options (metadata included), byte for byte, however many
 // identical frames follow it. When the frame's changed rectangle covers
@@ -529,7 +544,7 @@ func isAnimated(t *testing.T, data []byte) bool {
 // black or other colors under alpha 0 around it), the still is coded again
 // from the reference, and must decode to the canvas. Encode writes the
 // same bytes again.
-func TestAnimationEncoderStill(t *testing.T) {
+func TestContractK6Still(t *testing.T) {
 	opaque := frameCanvas(61, 37, false, 3)
 	alpha := frameCanvas(61, 37, true, 4)
 	for i := 3; i < len(alpha.Pix); i += 4 {
@@ -753,7 +768,7 @@ func TestAnimationEncoderMetadataCopy(t *testing.T) {
 	}
 }
 
-// TestAnimationEncoderHasAlpha checks the VP8X alpha flag of the
+// TestContractK9HasAlpha checks the VP8X alpha flag of the
 // animations (K9: set once an input pixel had an alpha below 255), which
 // AddFrame keeps in e.hasAlpha from a scan of the kept rectangles only:
 // random sequences of small frames, lossless and lossy at random
@@ -762,7 +777,7 @@ func TestAnimationEncoderMetadataCopy(t *testing.T) {
 // rectangle leaves out the transparent pixels), and then change the colors
 // of random rectangles (often within the lossy tolerance), the alpha of a
 // pixel by one, or nothing.
-func TestAnimationEncoderHasAlpha(t *testing.T) {
+func TestContractK9HasAlpha(t *testing.T) {
 	rng := rand.New(rand.NewPCG(9, 9))
 	transparent := func(f *image.NRGBA) bool {
 		for i := 3; i < len(f.Pix); i += 4 {
@@ -862,12 +877,12 @@ func TestAnimationEncoderHasAlpha(t *testing.T) {
 	}
 }
 
-// TestAnimationEncoderDurations checks the durations of the frames: the
+// TestContractK6Durations checks the durations of the frames: the
 // boundaries are the running total rounded to the millisecond, so 30
 // frames of a thirtieth of a second last one second; a frame that changes
 // nothing adds its duration to the previous one; a frame that changes
 // something is kept with a duration of 0.
-func TestAnimationEncoderDurations(t *testing.T) {
+func TestContractK6Durations(t *testing.T) {
 	fs := spriteSeqFrames(96, 64, 30, 10, 1, 1, 2, 1)
 	o, _ := NewLosslessEncoderOptions(PresetDefault, 0)
 	in := &animFrames{}
@@ -927,12 +942,12 @@ func vp8xFlags(t *testing.T, data []byte) byte {
 	return data[20]
 }
 
-// TestAnimationEncoderAlphaFlag checks the alpha flag of the VP8X chunk: it
+// TestContractK9AlphaFlag checks the alpha flag of the VP8X chunk: it
 // is set when an input frame has a pixel with alpha below 0xff, even when
 // no frame's payload has alpha (an opaque box on a transparent canvas,
 // which the frames cut out: K9 of the design, where libwebp leaves the
 // flag off), and not for opaque frames.
-func TestAnimationEncoderAlphaFlag(t *testing.T) {
+func TestContractK9AlphaFlag(t *testing.T) {
 	// The box changes color in place: the frames are inside it.
 	box := func(r byte) *image.NRGBA {
 		img := image.NewNRGBA(image.Rect(0, 0, 64, 48))
@@ -1649,12 +1664,12 @@ func determinismFrames(t testing.TB, w, h, n int) []*image.NRGBA {
 	return fs
 }
 
-// TestAnimationEncoderDeterminism checks that the bytes do not depend on
+// TestContractK6Determinism checks that the bytes do not depend on
 // ThreadLevel nor on GOMAXPROCS, for lossy frames with alpha large enough
 // for the parallel alpha encode (at least 64K pixels, and 256K without
 // -short), method 4 and, without -short, method 6 and lossless frames
 // large enough for the parallel lossless stages.
-func TestAnimationEncoderDeterminism(t *testing.T) {
+func TestContractK6Determinism(t *testing.T) {
 	m4, _ := NewLossyEncoderOptions(PresetDefault, 75)
 	m6, _ := NewLossyEncoderOptions(PresetPicture, 60)
 	m6.Method = 6
@@ -2156,7 +2171,7 @@ func (w *firstWrite) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// animIdentityCase is an animation whose file TestAnimationEncoderIdentity
+// animIdentityCase is an animation whose file TestContractK6Identity
 // pins.
 type animIdentityCase struct {
 	name  string
@@ -2223,13 +2238,13 @@ var animIdentityHashes = map[string]string{
 	"alpha threads":                          "6ef315fe317cd0f70e377ac8b589a39abdf183bdef665efb659b384beaf477d4",
 }
 
-// TestAnimationEncoderIdentity pins the files of a few animations
+// TestContractK6Identity pins the files of a few animations
 // (animIdentityCases): lossless and lossy, fillers, metadata, stills and
 // a lossy animation with alpha whose frames code their alpha alongside
 // with ThreadLevel. The same hashes must come out of every build: amd64
 // (SSE4.1, AVX2, AVX-512), arm64 (NEON) and purego. Set
 // ENCODER_PRINT_ANIM_HASHES to print them.
-func TestAnimationEncoderIdentity(t *testing.T) {
+func TestContractK6Identity(t *testing.T) {
 	print := os.Getenv("ENCODER_PRINT_ANIM_HASHES") != ""
 	for _, c := range animIdentityCases(t) {
 		if c.large && testing.Short() && !print {
