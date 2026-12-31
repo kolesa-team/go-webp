@@ -83,7 +83,9 @@
 # worker killed from outside from one that crashed, a restart of the
 # machine does that. A replay that ends without a result (a fatal error, a
 # hang) counts as a failure too, unless the session is stopping by then:
-# the next one replays it again. A run that fails on its own counts only
+# the next one replays it again. A session that is stopping ends the
+# replay that runs and starts no other; the next session replays those
+# inputs too. A run that fails on its own counts only
 # after a few seconds, so that a machine going down ends this script
 # first; from then on the state says that it ended on its own, so that a
 # session that dies during the replays leaves it counted the same.
@@ -232,11 +234,15 @@ readonly JOB_GRACE=900     # a job running this long past its fuzzing time is hu
 readonly STOP_WAIT=30      # seconds a stopped job has to exit before it is killed
 readonly SETTLE=5          # seconds before a run that failed on its own counts
 readonly REPLAY_TIMEOUT=10m # the -timeout of the replay of a new input
+readonly REPLAY_STOP_WAIT=5 # seconds a replay the session stops has to exit before it is killed
 
 prog=${0##*/}
 LOGFILE=
 # The signal that stops the session (INT, TERM or HUP), once one came.
 SIGNALED=''
+# The replay that runs (its process group), and the result of the last.
+REPLAY_PID=0
+REPLAY_RESULT=''
 
 # Git Bash (MSYS2) or Cygwin: go is a native Windows program there, which
 # changes how paths are handed to it and how its processes are stopped.
@@ -1035,6 +1041,15 @@ if [[ ${STOP_OLD} == true && -e ${STOPFILE} ]]; then
   say "removed the stop file ${STOPFILE} of an earlier session"
 fi
 
+# check_stop: a stop file stops the session as SIGTERM does; it goes.
+check_stop() {
+  if [[ -z ${SIGNALED} && -e ${STOPFILE} ]]; then
+    rm -f "${STOPFILE}"
+    say "found the stop file ${STOPFILE}: stopping as on SIGTERM"
+    SIGNALED=TERM
+  fi
+}
+
 # On Windows, go and the test binaries put their temporary files in TMP,
 # TEMP and GOTMPDIR, which Git Bash points at the user's temporary
 # directory. A test binary that is terminated leaves its fuzzing workers'
@@ -1220,14 +1235,17 @@ new_inputs() {
 }
 
 # replay J FILE runs J's target on FILE of its corpus directory, as go test
-# runs a seed, with J's tags and the campaign's environment, and prints how
-# it went: fails (the target fails on it again), passes, broken (it ran but
-# ended without a result: a fatal error such as a stack overflow, a hang
-# past the timeout, or the replay killed), or unknown (it did not run: a
-# build error, the replay killed before). The output goes to
-# logs/<job>.<run>.replay.log.
+# runs a seed, with J's tags and the campaign's environment, and sets
+# REPLAY_RESULT to how it went: fails (the target fails on it again),
+# passes, broken (it ran but ended without a result: a fatal error such as
+# a stack overflow, a hang past the timeout, or the replay killed), or
+# unknown (it did not run: a build error, the replay killed before). The
+# output goes to logs/<job>.<run>.replay.log. The replay runs in a process
+# group of its own, as a job does, and this shell looks at it every second:
+# a signal or the stop file ends it then (it has no result), not when it is
+# done, up to REPLAY_TIMEOUT later.
 replay() {
-  local j=$1 f=$2 log re name t rc=0
+  local j=$1 f=$2 log re name t rc=0 n
   log=${OUT}/logs/${J_NAME[j]}.${J_RUNS[j]}.replay.log
   re=$(printf '%s\n' "${f}" | sed 's/[][\.*^$+?(){}|]/\\&/g')
   local -a cmd=(go test -count=1 -v -run "^${J_TARGET[j]}\$/^${re}\$" -timeout "${REPLAY_TIMEOUT}")
@@ -1237,18 +1255,37 @@ replay() {
   cmd+=("./${J_PKG[j]}")
   t=$(stamp)
   printf '# %s: %s (%s)\n' "${J_NAME[j]}" "${cmd[*]}" "${t}" >> "${log}"
-  "${cmd[@]}" > "${log}.part" 2>&1 < /dev/null || rc=$?
+  set -m
+  "${cmd[@]}" > "${log}.part" 2>&1 < /dev/null &
+  REPLAY_PID=$!
+  set +m
+  while kill -0 "${REPLAY_PID}" 2> /dev/null; do
+    check_stop
+    if [[ -n ${SIGNALED} ]]; then
+      job_stop "${REPLAY_PID}"
+      n=0
+      while [[ ${n} -lt ${REPLAY_STOP_WAIT} ]] && kill -0 "${REPLAY_PID}" 2> /dev/null; do
+        sleep 1
+        n=$((n + 1))
+      done
+      job_kill "${REPLAY_PID}"
+      break
+    fi
+    sleep 1
+  done
+  wait "${REPLAY_PID}" || rc=$?
+  REPLAY_PID=0
   cat "${log}.part" >> "${log}"
   echo "# exit ${rc}" >> "${log}"
   name=${J_TARGET[j]}/${f}
   if [[ ${rc} -eq 0 ]] && grep -qF -- "--- PASS: ${name} (" "${log}.part"; then
-    echo passes
+    REPLAY_RESULT=passes
   elif [[ ${rc} -ne 0 ]] && grep -qF -- "--- FAIL: ${name} (" "${log}.part"; then
-    echo fails
+    REPLAY_RESULT=fails
   elif [[ ${rc} -ne 0 ]] && grep -qF -- "=== RUN   ${name}" "${log}.part"; then
-    echo broken
+    REPLAY_RESULT=broken
   else
-    echo unknown
+    REPLAY_RESULT=unknown
   fi
   rm -f "${log}.part"
 }
@@ -1309,11 +1346,15 @@ had_time() {
 # replay with a result counts whatever happens meanwhile; one without
 # (which is what a replay that a shutdown ends looks like) waits SETTLE
 # seconds, and if the session is stopping by then, the inputs are left to
-# the next session.
+# the next session. A session that is stopping starts no replay: it leaves
+# the inputs to the next session as well.
 finish_job() {
   local j=$1 rc=$2 wall=$3 log parsed el ex seen status ended=false
   local dir list f v i c=0 s=0 crashed='' suspects='' kept=true report=''
   local -a inputs=()
+  # The run's go test has ended, or was stopped: its number is no longer
+  # this session's to signal.
+  J_PID[j]=0
   if [[ -z ${J_REASON[j]} ]]; then
     echo "${rc} ${wall}" > "${OUT}/state/jobs/${J_NAME[j]}.ended"
   fi
@@ -1332,12 +1373,18 @@ finish_job() {
   fi
   for ((i = 0; i < ${#inputs[@]}; i++)); do
     f=${inputs[i]}
-    v=$(replay "${j}" "${f}")
-    if [[ ${v} == broken || ${v} == unknown ]]; then
+    check_stop
+    if [[ -n ${SIGNALED} ]]; then
+      save_job "${j}"
+      say "${J_NAME[j]}: the session stops (SIG${SIGNALED}) before input ${f} is replayed; the inputs of run ${J_RUNS[j]} stay in ${dir} for the next session to check"
+      return
+    fi
+    replay "${j}" "${f}"
+    v=${REPLAY_RESULT}
+    if [[ ${v} != passes && ${v} != fails && -z ${SIGNALED} ]]; then
       settle
     fi
     if [[ ${v} != passes && ${v} != fails && -n ${SIGNALED} ]]; then
-      J_PID[j]=0
       save_job "${j}"
       say "${J_NAME[j]}: the replay of input ${f} ended without a result while the session stops (SIG${SIGNALED}); the inputs of run ${J_RUNS[j]} stay in ${dir} for the next session to check"
       return
@@ -1418,7 +1465,6 @@ finish_job() {
     *) ;;
   esac
   J_STATUS[j]=${status}
-  J_PID[j]=0
   save_job "${j}"
   rm -f "${OUT}/state/jobs/${J_NAME[j]}.ended"
   if [[ ${kept} == true && ${#inputs[@]} -gt 0 ]]; then
@@ -1643,6 +1689,39 @@ ours() {
     awk -v g="${pid}" -v t="${J_TARGET[$1]}" '$1 == g && index($0, "fuzz") && index($0, t) { f = 1 } END { exit !f }'
 }
 
+# A signal makes the session stop the replays and the jobs and end, and
+# so does the stop file (STOPFILE), as SIGTERM. From here on: the runs
+# that an earlier session left take replays, a build each, and minutes for
+# one that hangs (REPLAY_TIMEOUT).
+trap 'SIGNALED=${SIGNALED:-INT}' INT
+trap 'SIGNALED=${SIGNALED:-TERM}' TERM
+trap 'SIGNALED=${SIGNALED:-HUP}' HUP
+# Output to a closed pipe (a tee that died) must not kill the campaign. A
+# handler rather than an ignored signal, which the jobs would inherit.
+trap ':' PIPE
+
+# On any exit, leave no go test running and free the directory.
+# shellcheck disable=SC2329 # run by the EXIT trap
+cleanup() {
+  local j
+  local -a pids=()
+  for ((j = 0; j < NJ; j++)); do
+    if [[ ${J_STATUS[j]} == running && ${J_PID[j]} -gt 0 ]]; then
+      pids+=("${J_PID[j]}")
+    fi
+  done
+  if [[ ${REPLAY_PID} -gt 0 ]]; then
+    pids+=("${REPLAY_PID}")
+  fi
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    job_stop "${pids[@]}"
+    sleep 3
+    job_kill "${pids[@]}"
+  fi
+  rm -rf "${LOCK}"
+}
+trap cleanup EXIT
+
 # A job left "running" by a session that ended without stopping it (the
 # script killed, the machine restarted): stop what may remain of it, count
 # what its log shows, and replay the inputs it left. A restart can make
@@ -1650,7 +1729,13 @@ ours() {
 # one; such an input passes when replayed, its log shows no failure of the
 # target, and it is kept as a suspect. A run that the earlier session saw
 # end on its own, but whose inputs it had no time to replay, counts as
-# that session would have counted it.
+# that session would have counted it. A stop ends the replay that runs
+# and leaves the runs not yet checked to the next session; the session
+# then ends as the loop at the end makes it.
+#
+# First every go test left running stops, so that none fuzzes on during
+# the replays. Their numbers are not this session's processes after that,
+# whatever runs under them now.
 for ((j = 0; j < NJ; j++)); do
   if [[ ${J_STATUS[j]} == running ]]; then
     if ours "${j}"; then
@@ -1660,6 +1745,17 @@ for ((j = 0; j < NJ; j++)); do
       if ours "${j}"; then
         job_kill "${J_PID[j]}"
       fi
+    fi
+    J_PID[j]=0
+  fi
+done
+for ((j = 0; j < NJ; j++)); do
+  if [[ ${J_STATUS[j]} == running ]]; then
+    check_stop
+    if [[ -n ${SIGNALED} ]]; then
+      save_job "${j}"
+      say "${J_NAME[j]}: the session stops (SIG${SIGNALED}) before it checks run ${J_RUNS[j]}; the run is left to the next session"
+      continue
     fi
     erc='' ewall=''
     if [[ -f ${OUT}/state/jobs/${J_NAME[j]}.ended ]]; then
@@ -1764,10 +1860,11 @@ write_summary() {
     echo "all the time it was given, but that was less than 90% of its plan (the campaign fell"
     echo "behind); cut, stopped at the end of the campaign's time before 90% of its plan; crash,"
     echo "found failing inputs (each fails again when replayed, or its run failed on it on its own,"
-    echo "or the run's log shows the target failing on it);"
-    echo "fail, failed without one (a build error, a failing seed; see its log); timeout, ran"
-    echo "${JOB_GRACE} s past its fuzzing time; stopped, stopped by a signal before 90% of its plan"
-    echo "(resumes); pending, not run yet. Only ok passes."
+    echo "or the run's log shows the target failing on it); fail, failed without one (a build"
+    echo "error, a failing seed; see its log); timeout, ran ${JOB_GRACE} s past its fuzzing time;"
+    echo "stopped, stopped by a signal before 90% of its plan (resumes); running, the session stopped"
+    echo "before it replayed the new inputs of the job's last run (resumes: the next session replays"
+    echo "them); pending, not run yet. Only ok passes."
   } > "${md}.tmp" && mv "${md}.tmp" "${md}"
   RESULT_FAIL=${n_fail}
   RESULT_OPEN=${n_open}
@@ -1784,34 +1881,6 @@ consumed0=$(cat "${OUT}/state/consumed" 2> /dev/null || echo 0)
 remaining=$((DURATION - consumed0))
 END_AT=${remaining}
 STOP_AT=$((END_AT - STOP_MARGIN))
-
-# A signal makes the loop below stop the jobs and end the session, and so
-# does the stop file (STOPFILE), as SIGTERM.
-trap 'SIGNALED=${SIGNALED:-INT}' INT
-trap 'SIGNALED=${SIGNALED:-TERM}' TERM
-trap 'SIGNALED=${SIGNALED:-HUP}' HUP
-# Output to a closed pipe (a tee that died) must not kill the campaign. A
-# handler rather than an ignored signal, which the jobs would inherit.
-trap ':' PIPE
-
-# On any exit, leave no go test running and free the directory.
-# shellcheck disable=SC2329 # run by the EXIT trap
-cleanup() {
-  local j
-  local -a pids=()
-  for ((j = 0; j < NJ; j++)); do
-    if [[ ${J_STATUS[j]} == running && ${J_PID[j]} -gt 0 ]]; then
-      pids+=("${J_PID[j]}")
-    fi
-  done
-  if [[ ${#pids[@]} -gt 0 ]]; then
-    job_stop "${pids[@]}"
-    sleep 3
-    job_kill "${pids[@]}"
-  fi
-  rm -rf "${LOCK}"
-}
-trap cleanup EXIT
 
 say "campaign in ${OUT}: ${MODULE} at ${COMMIT}, ${NJ} jobs, ${SLOTS} at once on ${CORES} cores; ${remaining} s left of ${DURATION} s"
 
@@ -1851,11 +1920,7 @@ fi
 while :; do
   t=${SECONDS}
   echo "$((consumed0 + t))" > "${OUT}/state/consumed.tmp" && mv "${OUT}/state/consumed.tmp" "${OUT}/state/consumed"
-  if [[ -z ${SIGNALED} && -e ${STOPFILE} ]]; then
-    rm -f "${STOPFILE}"
-    say "found the stop file ${STOPFILE}: stopping as on SIGTERM"
-    SIGNALED=TERM
-  fi
+  check_stop
 
   # Collect the jobs that ended.
   running=0

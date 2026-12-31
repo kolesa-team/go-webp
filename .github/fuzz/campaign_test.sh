@@ -312,6 +312,37 @@ progress() {
   done
 }
 
+# wait_file FILE NAME: wait until FILE (a replay's pid) has content.
+wait_file() {
+  local n=0
+  until [[ -s $1 ]]; do
+    n=$((n + 1))
+    if [[ ${n} -gt 120 ]]; then
+      bad "$2: no replay in 60 s"
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+# wait_exit PID NAME SECONDS: wait up to SECONDS for the campaign PID, a
+# child of this shell, to exit, and set rc to its exit status; kill it if
+# it is still running then.
+wait_exit() {
+  local n=0
+  while kill -0 "$1" 2> /dev/null; do
+    n=$((n + 1))
+    if [[ ${n} -gt $(($3 * 2)) ]]; then
+      bad "$2: still running $3 s after the stop"
+      kill -KILL "$1" 2> /dev/null
+      break
+    fi
+    sleep 0.5
+  done
+  rc=0
+  wait "$1" || rc=$?
+}
+
 # no_fakes NAME: no fake go is left running.
 no_fakes() {
   local f n=0
@@ -598,15 +629,7 @@ set -m
 bash "${campaign}" -C "${mod}" -d 30 -t all -f '^e\.FuzzCrash$' -j 1 -w 1 -o "${o8}" > "${work}/out/run-replay-stop" 2>&1 < /dev/null &
 pid=$!
 set +m
-n=0
-until [[ -s ${FAKE_REPLAY_HANG} ]]; do
-  n=$((n + 1))
-  if [[ ${n} -gt 120 ]]; then
-    bad 'run-replay-stop: no replay in 60 s'
-    break
-  fi
-  sleep 0.5
-done
+wait_file "${FAKE_REPLAY_HANG}" run-replay-stop
 kill -TERM "${pid}"
 rpid=$(cat "${FAKE_REPLAY_HANG}" 2> /dev/null) && kill -KILL "${rpid}" 2> /dev/null
 rc=0
@@ -647,15 +670,7 @@ set -m
 bash "${campaign}" -C "${mod}" -d 30 -t all -f '^e\.FuzzCrash$' -j 1 -w 1 -o "${o11}" > "${work}/out/run-replay-kill" 2>&1 < /dev/null &
 pid=$!
 set +m
-n=0
-until [[ -s ${FAKE_REPLAY_HANG} ]]; do
-  n=$((n + 1))
-  if [[ ${n} -gt 120 ]]; then
-    bad 'run-replay-kill: no replay in 60 s'
-    break
-  fi
-  sleep 0.5
-done
+wait_file "${FAKE_REPLAY_HANG}" run-replay-kill
 kill -KILL "${pid}"
 wait "${pid}" 2> /dev/null
 rpid=$(cat "${FAKE_REPLAY_HANG}" 2> /dev/null) && kill -KILL "${rpid}" 2> /dev/null
@@ -707,6 +722,93 @@ else
   bad 'run-orphan-lost-resume: no input in suspect/f/testdata/fuzz/FuzzLost'
 fi
 no_fakes run-orphan-lost-resume
+
+# A stop while the session replays the input of a run that an earlier one
+# left, here a replay that hangs: SIGTERM, then the stop file. The session
+# ends the replay and stops at once, leaves nothing running and frees the
+# lock; the next session replays the input again.
+o14=${work}/c14
+lost "${o14}" run-recover
+export FAKE_REPLAY_HANG=${work}/replay-pid-recover
+for how in term stopfile; do
+  name=run-recover-${how}
+  rm -f "${FAKE_REPLAY_HANG}"
+  set -m
+  bash "${campaign}" -C "${mod}" -o "${o14}" > "${work}/out/${name}" 2>&1 < /dev/null &
+  pid=$!
+  set +m
+  wait_file "${FAKE_REPLAY_HANG}" "${name}"
+  if [[ ${how} == term ]]; then
+    kill -TERM "${pid}"
+  else
+    touch "${o14}/STOP"
+  fi
+  wait_exit "${pid}" "${name}" 30
+  if [[ ${rc} -eq 143 ]]; then
+    ok "${name}: exit ${rc}"
+  else
+    bad "${name}: exit ${rc}, want 143"
+    sed 's/^/      /' "${work}/out/${name}" | tail -n 15
+  fi
+  rpid=$(cat "${FAKE_REPLAY_HANG}" 2> /dev/null)
+  if [[ -n ${rpid} ]] && kill -0 "${rpid}" 2> /dev/null; then
+    bad "${name}: the replay still runs"
+    kill -KILL "${rpid}" 2> /dev/null
+  else
+    ok "${name}: the replay ended"
+  fi
+  if [[ -e ${o14}/state/lock ]]; then
+    bad "${name}: the lock is left"
+  else
+    ok "${name}: the lock is freed"
+  fi
+  has "${name}: left" "${work}/out/${name}" 'the replay of input fedcba9876543210 ended without a result while the session stops \(SIGTERM\)'
+  has "${name}: stopped" "${work}/out/${name}" 'stopped by SIGTERM; run the same command again'
+  has "${name}: still running" "${o14}/state/jobs/f.FuzzLost" '^running '
+done
+unset FAKE_REPLAY_HANG
+has 'run-recover-stopfile: seen' "${work}/out/run-recover-stopfile" 'found the stop file'
+cmp_run run-recover-resume 0 -o "${o14}"
+has 'run-recover-resume: a suspect' "${work}/out/run-recover-resume" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
+has 'run-recover-resume: PASSED' "${o14}/summary.md" 'Result: \*\*PASSED'
+has 'run-recover-resume: counted' "${o14}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+no_fakes run-recover-resume
+
+# A stop while the jobs fuzz, after one wrote an input: the session stops
+# the job and starts no replay. The job stays "running" and its input in
+# the checkout, and the next session replays it.
+o15=${work}/c15
+rm -f "${FAKE_LOST_ONCE}"
+set -m
+bash "${campaign}" -C "${mod}" -d 120 -t all -f '^f\.' -j 1 -w 1 -o "${o15}" > "${work}/out/run-stop-input" 2>&1 < /dev/null &
+pid=$!
+set +m
+progress "${o15}"
+kill -TERM "${pid}"
+wait_exit "${pid}" run-stop-input 60
+if [[ ${rc} -eq 143 ]]; then
+  ok "run-stop-input: exit ${rc}"
+else
+  bad "run-stop-input: exit ${rc}, want 143"
+  sed 's/^/      /' "${work}/out/run-stop-input" | tail -n 15
+fi
+has 'run-stop-input: left' "${o15}/campaign.log" 'f\.FuzzLost: the session stops \(SIGTERM\) before input fedcba9876543210 is replayed'
+if [[ -e ${o15}/logs/f.FuzzLost.1.replay.log ]]; then
+  bad 'run-stop-input: the input was replayed'
+else
+  ok 'run-stop-input: no replay'
+fi
+has 'run-stop-input: still running' "${o15}/state/jobs/f.FuzzLost" '^running '
+if [[ -f ${mod}/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+  ok 'run-stop-input: the input is in the checkout'
+else
+  bad 'run-stop-input: no input in f/testdata/fuzz/FuzzLost'
+fi
+cmp_run run-stop-input-resume 0 -o "${o15}"
+has 'run-stop-input-resume: a suspect' "${o15}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
+has 'run-stop-input-resume: PASSED' "${o15}/summary.md" 'Result: \*\*PASSED'
+has 'run-stop-input-resume: counted' "${o15}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+no_fakes run-stop-input-resume
 
 # A stop file written during the setup stops the session; one there before
 # a session starts is old and goes. The temporary files that stopped jobs
