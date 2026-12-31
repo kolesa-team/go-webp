@@ -904,7 +904,16 @@ func TestContractK5Incomplete(t *testing.T) {
 	}
 	checked := 0
 	for name, data := range files {
-		for _, base := range []Options{{}, {Flip: true}, {Crop: cropOpt(1, 2, 13, 11)}, {Scale: image.Rect(0, 0, 21, 17)}, {NoFancyUpsampling: true, UseThreads: true}} {
+		bases := []Options{{}, {Flip: true}, {Crop: cropOpt(1, 2, 13, 11)}, {Scale: image.Rect(0, 0, 21, 17)}, {NoFancyUpsampling: true, UseThreads: true}}
+		if raceEnabled && (name == "m4_q75.webp" || name == "webp-logo-lossy.webp") {
+			// Under the race detector these two large still pictures
+			// took 53 of the test's 55 s with -tags purego on an Apple
+			// M5 Pro, and CI runners are several times slower: they
+			// check every incomplete Crop and Scale on the first base
+			// only (20 s in all).
+			bases = bases[:1]
+		}
+		for _, base := range bases {
 			want, wantErr := newDec(t, data, &base).Decode()
 			var variants []Options
 			for _, r := range incomplete {
