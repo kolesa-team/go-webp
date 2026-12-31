@@ -23,6 +23,7 @@ package pipeline
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand"
 	"runtime"
 	"testing"
@@ -199,6 +200,192 @@ func TestBlendKernelsMatchGo(t *testing.T) {
 	})
 }
 
+// blendBlockWidths are the widths, in pixels, of the blocks of the SIMD
+// kernels: 4 for SSE4.1, 8 for AVX2 and 16 for NEON.
+var blendBlockWidths = []int{4, 8, 16}
+
+// blendNearSelectAlphas are source alphas that a block whose other alphas
+// are all 0 or 255 must blend, not select: every alpha one bit away from
+// 0 or 255 (the kernels test the bits of the alpha byte), and a few more
+// near the ends and the middle.
+var blendNearSelectAlphas = func() []byte {
+	var as []byte
+	for k := range 8 {
+		as = append(as, 1<<k, 0xff^(1<<k))
+	}
+	return append(as, 0x03, 0xfc, 0x7e, 0x81, 0x55, 0xaa)
+}()
+
+// randomSelectRuns fills b with random pixels whose source alphas are 0
+// and 255 in turn, in runs of 1 to maxRun pixels, as in animations
+// converted from GIF, but for one pixel in about every partial (none if
+// partial is 0), whose alpha is one of blendNearSelectAlphas or random.
+func randomSelectRuns(r *rand.Rand, b []byte, maxRun, partial int) {
+	for i := range b {
+		b[i] = byte(r.Uint32())
+	}
+	a := byte(255 * r.Intn(2))
+	for i := 3; i < len(b); a = ^a {
+		for run := 1 + r.Intn(maxRun); run > 0 && i < len(b); run, i = run-1, i+4 {
+			b[i] = a
+			if partial > 0 && r.Intn(partial) == 0 {
+				b[i] = blendNearSelectAlphas[r.Intn(len(blendNearSelectAlphas))]
+				if r.Intn(4) == 0 {
+					b[i] = byte(1 + r.Intn(254))
+				}
+			}
+		}
+	}
+}
+
+// checkBlendBlocks runs the selected kernel on src over a copy of dst and
+// compares the result with the Go kernel's. For the first pixel that
+// differs it reports the source alphas of its block, the w pixels from
+// the start of the row that hold it.
+func checkBlendBlocks(t *testing.T, what string, w int, dst, src []byte) {
+	t.Helper()
+	want, got := bytes.Clone(dst), bytes.Clone(dst)
+	blendRowNonPremultGo(want, src)
+	blendRowNonPremult(got, src)
+	if bytes.Equal(got, want) {
+		return
+	}
+	for i := 0; ; i += 4 {
+		if !bytes.Equal(got[i:i+4], want[i:i+4]) {
+			b := i / (4 * w) * 4 * w
+			var alphas []byte
+			for j := b + 3; j < min(b+4*w, len(src)); j += 4 {
+				alphas = append(alphas, src[j])
+			}
+			t.Fatalf("%s: pixel %d (source % x, destination % x) = % x, want % x; source alphas of its block: %v",
+				what, i/4, src[i:i+4], dst[i:i+4], got[i:i+4], want[i:i+4], alphas)
+		}
+	}
+}
+
+// TestBlendKernelsSelectBlocks runs every kernel on blocks whose source
+// alphas are each 0 or 255, which the SIMD kernels make by a select of the
+// source or the destination pixel, with no arithmetic. For each block
+// width of the kernels (blendBlockWidths) a row holds one block for each
+// of the 2^w patterns of 0 and 255, the all-0 and all-255 ones included,
+// aligned on the kernels' blocks, with random colours and a random
+// destination (its alpha 0 to 255): each kernel sees every pattern of its
+// own block, and the narrower patterns two or four to a block. -short
+// takes every 17th pattern of 16 pixels: 0xffff, 0xff00 and 0x00ff are
+// multiples of 17, so the all-255 block stays, and so do the two with
+// one half all 0 and the other all 255.
+func TestBlendKernelsSelectBlocks(t *testing.T) {
+	r := rand.New(rand.NewSource(23))
+	withBlendLevels(t, func(t *testing.T) {
+		for _, w := range blendBlockWidths {
+			step := 1
+			if w == 16 && testing.Short() {
+				step = 17
+			}
+			blocks := (1<<w-1)/step + 1
+			n := w * blocks
+			src, dst := make([]byte, 4*n), make([]byte, 4*n)
+			for round := range 2 {
+				randomBlendPixels(r, src)
+				randomBlendPixels(r, dst)
+				for k := range blocks {
+					p := k * step
+					for j := range w {
+						src[4*(k*w+j)+3] = byte(255 * (p >> j & 1))
+					}
+				}
+				checkBlendBlocks(t, fmt.Sprintf("%d-pixel patterns, round %d", w, round), w, dst, src)
+			}
+		}
+	})
+}
+
+// TestBlendKernelsOnePartial runs every kernel on blocks whose source
+// alphas are 0 or 255 but one, at each position of the block in turn,
+// which takes each alpha of blendNearSelectAlphas: the SIMD kernels must
+// blend such a block, not select it. In blocks of 4 and 8 pixels the
+// other alphas take every pattern of 0 and 255, in blocks of 16 pixels 16
+// random ones.
+func TestBlendKernelsOnePartial(t *testing.T) {
+	r := rand.New(rand.NewSource(29))
+	withBlendLevels(t, func(t *testing.T) {
+		for _, w := range blendBlockWidths {
+			patterns := 1 << (w - 1)
+			if w == 16 {
+				patterns = 16
+			}
+			n := w * w * patterns * len(blendNearSelectAlphas)
+			src, dst := make([]byte, 4*n), make([]byte, 4*n)
+			randomBlendPixels(r, src)
+			randomBlendPixels(r, dst)
+			blk := 0
+			for pos := range w {
+				for k := range patterns {
+					p := k
+					if w == 16 {
+						p = r.Intn(1 << (w - 1))
+					}
+					for _, a := range blendNearSelectAlphas {
+						for j := range w {
+							bit := j
+							if j > pos {
+								bit = j - 1
+							}
+							src[4*(blk*w+j)+3] = byte(255 * (p >> bit & 1))
+						}
+						src[4*(blk*w+pos)+3] = a
+						blk++
+					}
+				}
+			}
+			checkBlendBlocks(t, fmt.Sprintf("%d-pixel blocks with one partial alpha", w), w, dst, src)
+		}
+	})
+}
+
+// TestBlendKernelsSelectRows runs every kernel on rows of every length
+// from 0 to 64 pixels, at every byte offset from 0 to 15 into their
+// buffers (the destination at another one), whose source alphas are 0 and
+// 255 in runs of 1 to 8 pixels with about one in 16 partial
+// (randomSelectRuns): the select-only blocks, those that must blend, and
+// the partial last block at every alignment. The destination changes only
+// within the source's length, as the Go kernel changes it, and the source
+// not at all; rows by guard pages check that no kernel reads or writes
+// past them.
+func TestBlendKernelsSelectRows(t *testing.T) {
+	r := rand.New(rand.NewSource(31))
+	withBlendLevels(t, func(t *testing.T) {
+		for n := range 65 {
+			for off := range 16 {
+				doff := (5*off + 3) % 16
+				src := make([]byte, 4*n+off+16)
+				dst := make([]byte, 4*n+doff+16)
+				s, d := src[off:off+4*n], dst[doff:doff+4*n+4]
+				randomSelectRuns(r, s, 8, 16)
+				randomBlendPixels(r, dst)
+				want, srcCopy := bytes.Clone(dst), bytes.Clone(src)
+				blendRowNonPremultGo(want[doff:doff+4*n], s)
+				blendRowNonPremult(d, s)
+				if !bytes.Equal(dst, want) || !bytes.Equal(src, srcCopy) {
+					t.Fatalf("%d pixels at byte %d (destination at %d): differ from the Go kernel", n, off, doff)
+				}
+			}
+			for _, atEnd := range []bool{true, false} {
+				src := guardedBytes(t, 4*n, atEnd)
+				dst := guardedBytes(t, 4*n, atEnd)
+				randomSelectRuns(r, src, 8, 16)
+				randomBlendPixels(r, dst)
+				want := bytes.Clone(dst)
+				blendRowNonPremultGo(want, src)
+				blendRowNonPremult(dst, src)
+				if !bytes.Equal(dst, want) {
+					t.Fatalf("%d pixels by a guard page (at end %v): differ", n, atEnd)
+				}
+			}
+		}
+	})
+}
+
 // TestSetBlendKernelForTest checks the kernel selection that other
 // packages' tests use: every name of BlendKernels selects its kernel and
 // the restore function brings back the previous one; other names panic,
@@ -241,12 +428,22 @@ func TestSetBlendKernelForTest(t *testing.T) {
 
 // FuzzAnimBlendRowMatchesGo runs every blending kernel on a row made from
 // the fuzzer's bytes, the first half the source and the second the
-// destination, and compares the result with the Go kernel's.
+// destination, and compares the result with the Go kernel's. Six of the
+// seeds have source alphas of 0 and 255 in runs of 1 to 8 pixels, three
+// of them with a few partial ones (randomSelectRuns), so that the mutated
+// rows often hold blocks that the SIMD kernels select, and blocks that
+// one alpha keeps from it.
 func FuzzAnimBlendRowMatchesGo(f *testing.F) {
 	r := rand.New(rand.NewSource(19))
 	for _, n := range []int{1, 15, 16, 17, 33, 64, 100} {
 		b := make([]byte, 8*n)
 		randomBlendRuns(r, b)
+		f.Add(b)
+	}
+	for _, c := range []struct{ n, partial int }{{8, 0}, {16, 16}, {31, 0}, {64, 8}, {100, 0}, {257, 16}} {
+		b := make([]byte, 8*c.n)
+		randomSelectRuns(r, b[:4*c.n], 8, c.partial)
+		randomBlendPixels(r, b[4*c.n:])
 		f.Add(b)
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
