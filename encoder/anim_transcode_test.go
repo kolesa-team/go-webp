@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"io"
@@ -36,6 +37,7 @@ import (
 	"github.com/kolesa-team/go-webp/v2/decoder"
 	"github.com/kolesa-team/go-webp/v2/encoder"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // The tests of transcodeWebP, the function of ExampleAnimationEncoder_transcode
@@ -207,5 +209,58 @@ func TestTranscodeWebPLimits(t *testing.T) {
 		if err := transcodeWebP(context.Background(), data, 4096, io.Discard); !errors.Is(err, errTooLarge) {
 			t.Errorf("%dx%d, %d frames (past %s): %v, want errTooLarge", c.a.Width, c.a.Height, len(c.a.Frames), c.limit, err)
 		}
+	}
+}
+
+// TestTranscodeWebPKeeps checks that transcodeWebP keeps the ICC profile,
+// the background and the loop count of the original.
+func TestTranscodeWebPKeeps(t *testing.T) {
+	f, err := os.Open("../test_data/images/source.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := jpeg.Decode(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	icc := bytes.Repeat([]byte{1, 2, 3, 4}, 16)
+	bg := color.NRGBA{10, 20, 30, 128}
+	o, _ := encoder.NewLosslessEncoderOptions(encoder.PresetDefault, 6)
+	o.Metadata = &utils.Metadata{ICCProfile: icc}
+	const w, h = 128, 96
+	e, err := encoder.NewAnimationEncoder(w, h, o, &encoder.AnimationOptions{LoopCount: 3, Background: bg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Release()
+	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range 3 {
+		draw.Draw(canvas, canvas.Rect, src, src.Bounds().Min.Add(image.Pt(300+8*i, 500)), draw.Src)
+		if err := e.AddFrame(canvas, 100*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var in, out bytes.Buffer
+	if err := e.Encode(&in); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcodeWebP(context.Background(), in.Bytes(), 64, &out); err != nil {
+		t.Fatal(err)
+	}
+	a, err := decoder.NewAnimationDecoder(&out, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	info := a.Info()
+	if info.Width != 64 || info.Height != 48 || info.FrameCount != 3 {
+		t.Errorf("%dx%d, %d frames, want 64x48 and 3", info.Width, info.Height, info.FrameCount)
+	}
+	if info.Background != bg || info.LoopCount != 3 {
+		t.Errorf("background %v, loop count %d, want %v and 3", info.Background, info.LoopCount, bg)
+	}
+	if got := a.Metadata().ICCProfile; !bytes.Equal(got, icc) {
+		t.Errorf("ICC profile of %d bytes, want the original's %d", len(got), len(icc))
 	}
 }
