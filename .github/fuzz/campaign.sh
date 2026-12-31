@@ -166,7 +166,7 @@
 # pause the updates for the campaign anyway.
 #
 # First check the script on the machine: campaign_test.sh, next to it,
-# runs it with a fake go (a minute or two, no fuzzing) and must pass.
+# runs it with a fake go (a few minutes, no fuzzing) and must pass.
 #
 # On the machine, in tmux or screen. Fuzz a git checkout of the release
 # commit, so that the summary can say it is that commit, unchanged (a tree
