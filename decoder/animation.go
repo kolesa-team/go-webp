@@ -427,7 +427,7 @@ func (a *AnimationDecoder) checkMemory(dm *container.Demuxed, crop image.Rectang
 	if a.render.SrcW > 0 {
 		sum += 4*uint64(w)*uint64(h) + 4*posterBatch*uint64(crop.Dx())
 		if a.render.ScaleW > 0 {
-			sum += 4 * uint64(resample.BufferSize(w, 4))
+			sum += resample.BufferBytes(w, 4)
 		}
 	}
 	var lossless, plane uint64

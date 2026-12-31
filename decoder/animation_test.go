@@ -839,7 +839,7 @@ func TestAnimationAddressSpace(t *testing.T) {
 		}
 		want := 4*uint64(c.canvas+c.out+posterBatch*c.cropW) + lossless + plane
 		if c.scaleW > 0 {
-			want += 4 * uint64(resample.BufferSize(c.scaleW, 4))
+			want += resample.BufferBytes(c.scaleW, 4)
 		}
 		pipeline.SetAddressSpaceCapForTest(want - 1)
 		if _, err := NewAnimationDecoder(bytes.NewReader(small), &c.o); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
