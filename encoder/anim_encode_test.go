@@ -42,6 +42,7 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1250,6 +1251,74 @@ func TestAnimationEncoderErrors(t *testing.T) {
 		if err := e.Encode(io.Discard); err != ErrReleased {
 			t.Errorf("still=%v: Encode after Release: %v", still, err)
 		}
+	}
+}
+
+// TestAnimationEncoderFrameIndex checks the N of "encoder: frame N: ..."
+// (README, "Telling errors apart"): the number of earlier AddFrame and
+// AddFrameContext calls that succeeded, a frame merged into the previous
+// one included. The calls rejected without failing the encoder (a nil
+// frame, a wrong size, an invalid duration, a context done before any
+// work) do not count. It is checked on the three errors that name a
+// frame: a failed encode, and the RIFF size limit reached by a kept frame
+// and by the filler of a merge.
+func TestAnimationEncoderFrameIndex(t *testing.T) {
+	o, _ := NewLosslessEncoderOptions(PresetDefault, 0)
+	f0, f1 := image.NewNRGBA(image.Rect(0, 0, 16, 16)), image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for i := range f1.Pix {
+		f1.Pix[i] = byte(i)
+	}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	defer func(f func(*image.NRGBA, *Config, func() bool) (payload, error)) { animEncodeFrame = f }(animEncodeFrame)
+	limit := animRIFFLimit
+	defer func() { animRIFFLimit = limit }()
+	tooLarge := func() string {
+		return "VP8_STATUS_OUT_OF_MEMORY: animation too large (its file would exceed " + strconv.FormatUint(animRIFFLimit+8, 10) + " bytes)"
+	}
+	for _, c := range []struct {
+		name string
+		fail func(e *AnimationEncoder) (cause string, err error)
+	}{
+		{"encode", func(e *AnimationEncoder) (string, error) {
+			animEncodeFrame = func(*image.NRGBA, *Config, func() bool) (payload, error) { return payload{}, errors.New("boom") }
+			return "boom", e.AddFrame(f1, time.Second)
+		}},
+		{"RIFF limit, kept frame", func(e *AnimationEncoder) (string, error) {
+			animRIFFLimit = e.riff
+			return tooLarge(), e.AddFrame(f1, time.Second)
+		}},
+		{"RIFF limit, filler", func(e *AnimationEncoder) (string, error) {
+			animRIFFLimit = e.riff
+			return tooLarge(), e.AddFrame(f0, maxFrameDuration*time.Millisecond)
+		}},
+	} {
+		e, err := NewAnimationEncoder(16, 16, o, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.AddFrame(f0, 30*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		for i, err := range []error{
+			e.AddFrame(nil, 0),
+			e.AddFrame(image.NewNRGBA(image.Rect(0, 0, 1, 1)), 0),
+			e.AddFrameContext(context.Background(), f1, -1),
+			e.AddFrameContext(done, f1, time.Second),
+		} {
+			if err == nil || e.err != nil {
+				t.Fatalf("%s: rejected call %d: %v, sticky error %v", c.name, i, err, e.err)
+			}
+		}
+		if err := e.AddFrame(f0, 30*time.Millisecond); err != nil || len(e.frames) != 1 {
+			t.Fatalf("%s: a frame to merge: %v, %d frames", c.name, err, len(e.frames))
+		}
+		cause, err := c.fail(e)
+		if want := "encoder: frame 2: " + cause; err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %q", c.name, err, want)
+		}
+		animEncodeFrame, animRIFFLimit = encodeFrame, limit
+		e.Release()
 	}
 }
 

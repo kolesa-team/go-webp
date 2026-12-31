@@ -56,8 +56,10 @@ var animRIFFLimit = func() uint64 {
 	return container.MaxRIFFPayload
 }()
 
-// errAnimTooLarge returns the error of the frame of the n-th AddFrame
-// (from 0) that would take the animation past animRIFFLimit.
+// errAnimTooLarge returns the error of a frame that would take the
+// animation past animRIFFLimit, where n is e.added: the number of earlier
+// AddFrame and AddFrameContext calls that succeeded (a frame merged into
+// the previous one included; calls that returned an error do not count).
 func errAnimTooLarge(n int) error {
 	return fmt.Errorf("encoder: frame %d: %w", n, status.New(utils.Vp8StatusOutOfMemory,
 		"animation too large (its file would exceed "+strconv.FormatUint(animRIFFLimit+8, 10)+" bytes)"))
@@ -130,7 +132,7 @@ type AnimationEncoder struct {
 	// each frame, at most animRIFFLimit.
 	riff     uint64
 	hasAlpha bool // an input pixel had an alpha below 0xff
-	added    int  // AddFrame calls that added a frame (or merged it)
+	added    int  // AddFrame calls that added a frame (or merged it): the N of "encoder: frame N"
 	// The running total of the durations added, in whole milliseconds and
 	// the nanoseconds over them; the frames kept so far end at its value
 	// rounded to the millisecond (endMs).
