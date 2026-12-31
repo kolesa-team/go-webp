@@ -107,6 +107,7 @@
 #                            flags, cores and memory
 #   campaign.log             what the script did, as it printed it
 #   campaign.conf, plan.tsv  the options and the plan; state/ the progress
+#                            (on Windows also state/tmp, see below)
 #
 # On Windows, run the script in Git Bash, on a clone made with
 # core.autocrlf off, so that the tree is that of the commit byte for byte
@@ -128,7 +129,11 @@
 # (below) on Linux or macOS, where anim_raw builds against libwebp: copy
 # gocache/fuzz and crashers/ there. A campaign started detached, without
 # a console (through Win32_Process from an ssh session), survives the
-# session; stop it with the STOP file or with SIGTERM from Git Bash.
+# session; stop it with the STOP file or with SIGTERM from Git Bash. A
+# terminated test binary leaves its workers' shared memory files (100 MB
+# each) and go its build directory behind, so the script points TMP, TEMP
+# and GOTMPDIR at state/tmp, and removes what is left there when a session
+# starts and when it ends.
 #
 # First check the script on the machine: campaign_test.sh, next to it,
 # runs it with a fake go (a minute or two, no fuzzing) and must pass.
@@ -995,6 +1000,37 @@ if [[ -e ${STOPFILE} ]]; then
   say "removed the stop file ${STOPFILE} of an earlier session"
 fi
 
+# On Windows, go and the test binaries put their temporary files in TMP,
+# TEMP and GOTMPDIR, which Git Bash points at the user's temporary
+# directory. A test binary that is terminated leaves its fuzzing workers'
+# shared memory files there (100 MB each), and go its build directory:
+# keep them in state/tmp, where clean_tmp removes them.
+TMPD=${OUT}/state/tmp
+if [[ ${WINDOWS} == true ]]; then
+  mkdir -p "${TMPD}" || die "cannot make ${TMPD}"
+  TMP=$(cygpath -w "${TMPD}") || die "cannot convert the path ${TMPD}"
+  TEMP=${TMP}
+  GOTMPDIR=${TMP}
+  export TMP TEMP GOTMPDIR
+fi
+
+# clean_tmp removes what stopped jobs left in state/tmp, when none of this
+# campaign's go commands runs. A file still in use stays.
+clean_tmp() {
+  local f n=0
+  [[ -d ${TMPD} ]] || return 0
+  for f in "${TMPD}"/fuzz-* "${TMPD}"/go-build*; do
+    [[ -e ${f} ]] || continue
+    rm -rf "${f}" 2> /dev/null
+    if ! [[ -e ${f} ]]; then
+      n=$((n + 1))
+    fi
+  done
+  if [[ ${n} -gt 0 ]]; then
+    say "removed ${n} temporary files of stopped jobs from ${TMPD}"
+  fi
+}
+
 HEAD=$(head_commit)
 if [[ ${conf_exists} == false ]]; then
   if ! plan=$(make_plan); then
@@ -1423,6 +1459,7 @@ for ((j = 0; j < NJ; j++)); do
     finish_job "${j}" 1 "${el}"
   fi
 done
+clean_tmp
 
 # write_summary rewrites summary.tsv and summary.md.
 write_summary() {
@@ -1722,6 +1759,8 @@ while :; do
 done
 
 echo "$((consumed0 + SECONDS))" > "${OUT}/state/consumed.tmp" && mv "${OUT}/state/consumed.tmp" "${OUT}/state/consumed"
+# No job runs now.
+clean_tmp
 RESULT_FAIL=0
 RESULT_OPEN=0
 VERDICT=

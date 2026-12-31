@@ -108,6 +108,7 @@ EOF
 # seconds. FuzzCrash writes a failing input after 2 s and fails.
 export FAKE_TICK=0.2
 export FAKE_PIDS=${work}/pids
+export FAKE_ENV_SEEN=${work}/env-seen
 cat > "${work}/bin/go" << 'EOF'
 #!/usr/bin/env bash
 case $1 in
@@ -145,6 +146,7 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+echo "${TMP:-}|${TEMP:-}|${GOTMPDIR:-}" > "${FAKE_ENV_SEEN}"
 echo "$$" > "${FAKE_PIDS}/$$"
 stopped=false
 trap 'stopped=true' INT
@@ -388,7 +390,8 @@ fi
 no_fakes run-crash
 
 # A stop file written during the setup stops the session; one there before
-# a session starts is old and goes.
+# a session starts is old and goes. The temporary files that stopped jobs
+# leave in state/tmp go at the start of a session.
 o9=${work}/c9
 export FAKE_SETUP_STOP=${o9}/STOP
 cmp_run run-setup-stop 143 -d 60 -t core -f '^a\.FuzzA1$' -j 1 -w 1 -o "${o9}"
@@ -402,9 +405,31 @@ else
   ok 'run-setup-stop: STOP removed'
 fi
 touch "${o9}/STOP"
+mkdir -p "${o9}/state/tmp/go-build123" || exit 1
+: > "${o9}/state/tmp/fuzz-123"
+: > "${o9}/state/tmp/go-build123/a.test"
 cmp_run run-stale-stop 0 -o "${o9}"
 has 'run-stale-stop: removed' "${o9}/campaign.log" 'removed the stop file .* of an earlier session'
 has 'run-stale-stop: PASSED' "${o9}/summary.md" 'Result: \*\*PASSED'
+has 'run-stale-stop: tmp cleaned' "${o9}/campaign.log" 'removed 2 temporary files of stopped jobs'
+if [[ -e ${o9}/state/tmp/fuzz-123 || -e ${o9}/state/tmp/go-build123 ]]; then
+  bad 'run-stale-stop: state/tmp keeps files'
+else
+  ok 'run-stale-stop: state/tmp is empty'
+fi
+case $(uname -s) in
+  MINGW* | MSYS* | CYGWIN*)
+    # go's temporary files are in state/tmp, not in the user's.
+    w=$(cygpath -w "${o9}/state/tmp")
+    seen=$(cat "${FAKE_ENV_SEEN}")
+    if [[ ${seen} == "${w}|${w}|${w}" ]]; then
+      ok 'run-stale-stop: TMP, TEMP and GOTMPDIR in state/tmp'
+    else
+      bad "run-stale-stop: TMP|TEMP|GOTMPDIR is ${seen}, want ${w}|${w}|${w}"
+    fi
+    ;;
+  *) ;;
+esac
 no_fakes run-stale-stop
 
 printf '%d passed, %d failed\n' "${passed}" "${failed}"
