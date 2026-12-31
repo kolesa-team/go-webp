@@ -40,7 +40,12 @@
 //
 // and a source alpha of 255 keeps the source pixel, one of 0 the
 // destination pixel. Blocks whose source alphas are all 255 or all 0 are
-// copied or skipped without arithmetic.
+// copied or skipped without arithmetic, and so are the other blocks whose
+// source alphas are each 0 or 255, as in animations converted from GIF.
+// A byte is 0 or 255 when its eight bits are equal, so when, for each
+// half w of the alpha plane, w^(w>>1) has none of the low seven bits of
+// any byte set. The plane is then its own mask, and VBIT takes each pixel
+// from the source (alpha 255) or the destination (alpha 0).
 //
 // Instructions the Go assembler does not know are emitted with WORD; each
 // macro names the instruction, the encodings were checked against clang.
@@ -165,6 +170,19 @@ loop:
 	ORR     R7, R8, R9
 	CBZ     R9, next
 	VLD4    (R0), [V4.B16, V5.B16, V6.B16, V7.B16]
+	EOR     R7>>1, R7, R9
+	EOR     R8>>1, R8, R10
+	ORR     R9, R10, R9
+	TST     $0x7f7f7f7f7f7f7f7f, R9
+	BNE     blend
+	VBIT    V3.B16, V0.B16, V4.B16
+	VBIT    V3.B16, V1.B16, V5.B16
+	VBIT    V3.B16, V2.B16, V6.B16
+	VORR    V3.B16, V7.B16, V7.B16
+	VST4    [V4.B16, V5.B16, V6.B16, V7.B16], (R0)
+	B       next
+
+blend:
 	BLEND16
 	VST4    [V12.B16, V13.B16, V14.B16, V15.B16], (R0)
 	B       next
