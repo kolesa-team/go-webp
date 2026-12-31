@@ -124,7 +124,12 @@
 # as the fuzzer writes each new input when it finds it; only the seconds
 # since the log's last progress line are not counted. Replay the corpus
 # (below) on Linux or macOS, where anim_raw builds against libwebp: copy
-# gocache/fuzz and crashers/ there.
+# gocache/fuzz and crashers/ there. A campaign started detached, without
+# a console (through Win32_Process from an ssh session), survives the
+# session; stop it with the STOP file or with SIGTERM from Git Bash.
+#
+# First check the script on the machine: campaign_test.sh, next to it,
+# runs it with a fake go (a minute or two, no fuzzing) and must pass.
 #
 # On the machine, in tmux or screen. Fuzz a git checkout of the release
 # commit, so that the summary can say it is that commit, unchanged (a tree
