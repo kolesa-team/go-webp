@@ -1,8 +1,7 @@
 name: Fuzz
 
 # Fuzzing on demand: Actions > Fuzz > Run workflow. There is no schedule on
-# purpose. The project's Actions budget cannot pay for fuzzing every night
-# or every week. A release is gated instead by one fuzz campaign of at most
+# purpose: a release is gated instead by one fuzz campaign of at most
 # 24 hours on a dedicated machine, run with .github/fuzz/campaign.sh (see
 # the comment at its top). Use this workflow to take a quick look at a
 # branch, a target or an architecture, or to test the failure report.
