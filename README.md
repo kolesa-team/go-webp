@@ -1591,12 +1591,16 @@ The fuzz campaign (below) keeps its corpora in `<out>/gocache/fuzz`
 failing inputs in `<out>/crashers`. For a campaign set `C` to
 `<out>/gocache/fuzz/github.com/kolesa-team/go-webp/v2` and `X` to
 `<out>/crashers`: the loop then adds the crashers of these targets too.
-Do not list `<out>/crashers` itself. It may hold only the crashers of
-targets that take numbers only, and those give no input. `go test -fuzz`
-writes its failing inputs into the checkout, where the test reads them
-anyway. Corpus files without a `[]byte` or `string` value (of the
-targets that take numbers only) are skipped and counted, so `$C` itself
-also works, though it replays the byte inputs of every other target too.
+Replay on Linux or macOS, where anim_raw builds against libwebp; from a
+Windows machine, copy `<out>/gocache/fuzz` and `<out>/crashers` there
+first. Do not list `<out>/crashers` itself: the campaign makes it when
+it starts, so it is empty when the campaign found nothing, and it may
+hold only the crashers of targets that take numbers only, which give no
+input. `go test -fuzz` writes its failing inputs into the checkout,
+where the test reads them anyway. Corpus files without a `[]byte` or
+`string` value (of the targets that take numbers only) are skipped and
+counted, so `$C` itself also works, though it replays the byte inputs of
+every other target too.
 
 `TestInteropXImage` builds a program that also links in
 `golang.org/x/image/webp` (fetched through `GOPROXY` unless the module
