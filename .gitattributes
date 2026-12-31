@@ -1,0 +1,3 @@
+# The shell scripts keep LF line ends in every checkout: Git for Windows
+# turns core.autocrlf on by default, and bash cannot run a CRLF script.
+*.sh text eol=lf

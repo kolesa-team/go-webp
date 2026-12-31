@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # campaign.sh runs one fuzz campaign of at most 24 hours on a dedicated
-# machine (Linux; any architecture Go runs on). It is the release gate of
+# machine (Linux, macOS, or Windows in Git Bash, the bash of Git for
+# Windows; any architecture Go runs on). It is the release gate of
 # go-webp: before a release is tagged, one campaign over the final code of
 # the release branch, covering every fuzz target, must end without a new
 # failure. The Fuzz workflow (.github/workflows/fuzz.yml) has no schedule,
@@ -65,12 +66,12 @@
 # so the checkout stays as it was.
 #
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
-# keeps what it found) and ends the campaign; running the same command, or
-# just "campaign.sh -o dir", resumes it: the finished jobs are skipped and
-# a stopped job runs for the rest of its time. Resuming refuses other
-# options or another commit than those the campaign started with. Do not
-# stop it with SIGKILL: its go test processes would go on running (the next
-# run stops them).
+# keeps what it found; on Windows see below) and ends the campaign; running
+# the same command, or just "campaign.sh -o dir", resumes it: the finished
+# jobs are skipped and a stopped job runs for the rest of its time.
+# Resuming refuses other options or another commit than those the campaign
+# started with. Do not stop it with SIGKILL: its go test processes would go
+# on running (the next run stops them).
 #
 # Exit status: 0 when every job fuzzed at least 90% of its planned time
 # without a failure; 1 when a job found a failing input or failed (the gate
@@ -94,6 +95,26 @@
 #                            flags, cores and memory
 #   campaign.log             what the script did, as it printed it
 #   campaign.conf, plan.tsv  the options and the plan; state/ the progress
+#
+# On Windows, run the script in Git Bash, on a clone made with
+# core.autocrlf off, so that the tree is that of the commit byte for byte
+# (.gitattributes keeps the scripts' LF line ends in any case):
+#
+#	git clone -c core.autocrlf=false https://github.com/kolesa-team/go-webp.git
+#
+# The targets there are those that build for windows: a target behind a
+# linux or darwin build constraint (FuzzKernelsGuarded, which needs guard
+# pages) is fuzzed on those systems only. go and the test binaries are
+# native Windows programs, which no signal from bash stops gracefully: go
+# ignores SIGINT and waits for the test binary, which gets no Ctrl-C, and
+# SIGTERM (coreutils' timeout too) ends the fuzzing workers before the test
+# binary, which then reports the worker it lost as a failing input. So
+# there a stop terminates the test binary (the fuzzing coordinator) first,
+# then its workers, then go, through PowerShell. The corpus loses nothing,
+# as the fuzzer writes each new input when it finds it; only the seconds
+# since the log's last progress line are not counted. Replay the corpus
+# (below) on Linux or macOS, where anim_raw builds against libwebp: copy
+# gocache/fuzz and crashers/ there.
 #
 # On the machine, in tmux or screen. Fuzz a git checkout of the release
 # commit, so that the summary can say it is that commit, unchanged (a tree
@@ -169,6 +190,24 @@ readonly STOP_WAIT=30      # seconds a stopped job has to exit before it is kill
 prog=${0##*/}
 LOGFILE=
 
+# Git Bash (MSYS2) or Cygwin: go is a native Windows program there, which
+# changes how paths are handed to it and how its processes are stopped.
+WINDOWS=false
+case $(uname -s 2> /dev/null) in
+  MINGW* | MSYS* | CYGWIN*) WINDOWS=true ;;
+  *) ;;
+esac
+
+# native_path PATH prints the absolute PATH as go reads it: on Windows
+# C:/dir/file rather than /c/dir/file.
+native_path() {
+  if [[ ${WINDOWS} == true ]]; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 die() {
   printf '%s: %s\n' "${prog}" "$*" >&2
   exit 2
@@ -222,7 +261,8 @@ is_percent() {
 }
 
 ncpu() {
-  nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 1
+  nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null ||
+    echo "${NUMBER_OF_PROCESSORS:-1}"
 }
 
 cpu_model() {
@@ -314,10 +354,18 @@ command -v go > /dev/null 2>&1 || die 'no go command in PATH'
 
 script_dir=$(cd "$(dirname "$0")" && pwd -P) || die "cannot find the directory of $0"
 
-# The script changes to the checkout: make the paths given absolute.
+# The script changes to the checkout: make the paths given absolute (on
+# Windows, C:\dir becomes /c/dir).
 absolute() {
   case $1 in
     '' | /*) printf '%s\n' "$1" ;;
+    [A-Za-z]:[\\/]*)
+      if [[ ${WINDOWS} == true ]]; then
+        cygpath -u "$1"
+      else
+        printf '%s/%s\n' "${PWD}" "$1"
+      fi
+      ;;
     *) printf '%s/%s\n' "${PWD}" "$1" ;;
   esac
 }
@@ -459,13 +507,15 @@ if ! [[ -f ${TARGETS} ]]; then
 fi
 [[ -f ${TARGETS} ]] || die "no targets.sh in ${MODULE}/.github/fuzz or ${script_dir}"
 
+# Paths given to go and git (native programs on Windows) in their form.
+MODULE_NATIVE=$(native_path "${MODULE}") || die "cannot convert the path ${MODULE}"
 GIT=false
-if git -C "${MODULE}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+if git -C "${MODULE_NATIVE}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
   GIT=true
 fi
 head_commit() {
   if [[ ${GIT} == true ]]; then
-    git -C "${MODULE}" rev-parse HEAD 2> /dev/null || echo unknown
+    git -C "${MODULE_NATIVE}" rev-parse HEAD 2> /dev/null || echo unknown
   else
     echo unknown
   fi
@@ -674,6 +724,13 @@ END {
 make_plan() {
   local tmp list pure targets arch cgo pkg target class haspure slug n ncore times t p_time name nslots
   tmp=$(mktemp -d) || die 'cannot make a temporary directory'
+  # A copy without carriage returns: a checkout made with git's
+  # core.autocrlf (on by default in Git for Windows) has CRLF line ends,
+  # which bash cannot run.
+  if ! tr -d '\r' < "${TARGETS}" > "${tmp}/targets.sh"; then
+    rm -rf "${tmp}"
+    die "cannot read ${TARGETS}"
+  fi
   list=${tmp}/list
   pure=${tmp}/purego
   targets=${tmp}/targets
@@ -685,13 +742,13 @@ make_plan() {
   # The targets go test builds here: with this machine's cgo setting,
   # which targets.sh would otherwise set to 1, as on the CI runners.
   cgo=$(go env CGO_ENABLED) || die 'go env CGO_ENABLED failed'
-  if ! CGO_ENABLED=${cgo} bash "${TARGETS}" "${args[@]}" -a "${arch}" > "${list}"; then
+  if ! CGO_ENABLED=${cgo} bash "${tmp}/targets.sh" "${args[@]}" -a "${arch}" > "${list}"; then
     rm -rf "${tmp}"
     die 'listing the fuzz targets failed'
   fi
   : > "${pure}"
   if [[ ${PUREGO_PCT} -gt 0 ]]; then
-    if ! CGO_ENABLED=${cgo} bash "${TARGETS}" "${args[@]}" -a "${arch}" -T purego > "${pure}"; then
+    if ! CGO_ENABLED=${cgo} bash "${tmp}/targets.sh" "${args[@]}" -a "${arch}" -T purego > "${pure}"; then
       rm -rf "${tmp}"
       die 'listing the fuzz targets with -tags purego failed'
     fi
@@ -784,6 +841,9 @@ elif [[ ${GUESS} -lt ${MIN_FUZZ} ]]; then
   GUESS=${MIN_FUZZ}
 fi
 
+# The GOOS and GOARCH of the jobs, for the plan.
+PLATFORM=$(go env GOOS GOARCH | awk 'NR == 1 { os = $0 } NR == 2 { print os "/" $0 }') || die 'go env GOOS GOARCH failed'
+
 # count_targets prints the number of targets of a plan on standard input,
 # and with "core" as its argument the number of core targets.
 count_targets() {
@@ -806,8 +866,8 @@ plan_report() {
   ns=$(slots "${nt}" "${nc}")
   fit=$(printf '%s\n' "${plan}" | plan_fit "${ns}")
   read -r f end busy <<< "${fit}"
-  printf '%s targets (%s core), %s go test processes at once on %s cores (-parallel %s to %s); ' \
-    "${nt}" "${nc}" "${ns}" "${CORES}" "$((CORES / ns))" "$(((CORES + ns - 1) / ns))"
+  printf '%s targets (%s core) for %s, %s go test processes at once on %s cores (-parallel %s to %s); ' \
+    "${nt}" "${nc}" "${PLATFORM}" "${ns}" "${CORES}" "$((CORES / ns))" "$(((CORES + ns - 1) / ns))"
   printf 'with %s s per job besides fuzzing the jobs end at %s s of %s, the processes busy %s%% of the time\n' \
     "${GUESS}" "${end}" "$((DURATION - STOP_MARGIN))" "$((busy * 100 / (ns * (DURATION - STOP_MARGIN))))"
   if [[ ${f} -lt 10000 ]]; then
@@ -841,12 +901,24 @@ fi
 inside "${OUT}"
 mkdir -p "${OUT}/state/jobs" "${OUT}/logs" "${OUT}/crashers" "${OUT}/gocache" || die "cannot write to ${OUT}"
 LOGFILE=${OUT}/campaign.log
-export GOCACHE=${OUT}/gocache
+CACHE=${OUT}/gocache
+GOCACHE=$(native_path "${CACHE}") || die "cannot convert the path ${CACHE}"
+export GOCACHE
 
 # One campaign per directory at a time. The lock holds the pid of the
 # campaign and, on Linux, the id of the boot it runs in.
 boot_id() {
   cat /proc/sys/kernel/random/boot_id 2> /dev/null || true
+}
+# proc_args PID prints the command line of process PID: from /proc where
+# there is one (Linux, and Git Bash, whose ps has no -o), else from ps.
+proc_args() {
+  if [[ -r /proc/$1/cmdline ]]; then
+    tr '\0' ' ' < "/proc/$1/cmdline" 2> /dev/null
+    echo
+  else
+    ps -o args= -p "$1" 2> /dev/null
+  fi
 }
 # lock_live PID BOOT: the campaign that took the lock still runs. After a
 # restart, or once that script is gone, the number may belong to any other
@@ -859,7 +931,7 @@ lock_live() {
   if [[ -n $2 && $2 != "${boot}" ]]; then
     return 1
   fi
-  ps -o args= -p "$1" 2> /dev/null | grep -qF -- "${prog}"
+  proc_args "$1" | grep -qF -- "${prog}"
 }
 LOCK=${OUT}/state/lock
 if ! mkdir "${LOCK}" 2> /dev/null; then
@@ -897,8 +969,8 @@ if [[ ${conf_exists} == false ]]; then
   COMMIT=${HEAD}
   echo 0 > "${OUT}/state/consumed"
   if [[ -n ${SEED} ]]; then
-    mkdir -p "${GOCACHE}/fuzz" || die "cannot make ${GOCACHE}/fuzz"
-    cp -R "${SEED}/." "${GOCACHE}/fuzz/" || die "cannot copy the corpora of ${SEED}"
+    mkdir -p "${CACHE}/fuzz" || die "cannot make ${CACHE}/fuzz"
+    cp -R "${SEED}/." "${CACHE}/fuzz/" || die "cannot copy the corpora of ${SEED}"
     say "corpora copied from ${SEED}"
   fi
   report=$(plan_report "${plan}")
@@ -915,13 +987,14 @@ fi
 modified='not a git checkout'
 if [[ ${GIT} == true ]]; then
   modified=clean
-  changes=$(git -C "${MODULE}" status --porcelain --untracked-files=no 2> /dev/null || true)
+  changes=$(git -C "${MODULE_NATIVE}" status --porcelain --untracked-files=no 2> /dev/null || true)
   if [[ -n ${changes} ]]; then
     modified='modified (uncommitted changes)'
   fi
 fi
-branch=$(git -C "${MODULE}" rev-parse --abbrev-ref HEAD 2> /dev/null || echo unknown)
+branch=$(git -C "${MODULE_NATIVE}" rev-parse --abbrev-ref HEAD 2> /dev/null || echo unknown)
 gover=$(go version)
+system="$(uname -srm 2> /dev/null), bash ${BASH_VERSION}"
 goenv=$(go env GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED |
   awk 'BEGIN { split("GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED", k) } $0 != "" { printf "%s%s=%s", (n++ ? " " : ""), k[NR], $0 }')
 cpu=$(cpu_model)
@@ -936,6 +1009,7 @@ session_stamp=$(stamp)
   echo "## session ${session_stamp}, pid $$"
   echo "commit: ${HEAD} (${branch}), ${modified}"
   echo "go: ${gover}; ${goenv}"
+  echo "system: ${system}"
   echo "GODEBUG=${GODEBUG:-} GOFLAGS=${GOFLAGS:-}"
   echo "cpu: ${cpu}; ${allcpu} cores online, ${CORES} used; memory ${mem}"
   echo "simd: ${simd}"
@@ -1093,6 +1167,104 @@ finish_job() {
   fi
 }
 
+# ---- Stopping jobs.
+#
+# A job runs in a process group of its own: go, the test binary and its
+# fuzzing workers. On Linux and macOS, SIGINT to the group stops the
+# fuzzer gracefully, and SIGKILL ends whatever remains.
+#
+# In Git Bash, go and the test binaries are native Windows programs, and
+# no signal from bash stops them gracefully: go ignores SIGINT and waits
+# for the test binary, which gets no Ctrl-C; SIGTERM (and SIGKILL, though
+# less often) ends the workers before the test binary, which may then
+# record the input a lost worker had as a failing one, a false crash. So
+# on Windows a stop terminates, level by level from the top, the processes
+# below go: the test binary first, then its workers. stop-tree.ps1 does
+# it, as only Windows knows the parent of a native process. The fuzzer
+# writes each new corpus input when it finds it, so the corpus loses
+# nothing; only the seconds since the log's last progress line go
+# uncounted.
+STOP_PS1=
+
+# write_stop_ps1 FILE writes the PowerShell script that terminates the
+# processes below the Windows pids given as its arguments.
+write_stop_ps1() {
+  cat > "$1" << 'EOF'
+# Written by campaign.sh. Terminates the processes below the Windows pids
+# given as arguments (go test processes), level by level from the top:
+# the test binaries (the fuzzing coordinators) before their workers, so
+# that no coordinator sees a worker end and records that as a crash. The
+# given processes themselves are left to the script.
+$roots = @($args | ForEach-Object { [int]$_ })
+$all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate)
+$level = @($all | Where-Object { $roots -contains [int]$_.ProcessId })
+while ($level.Count -gt 0) {
+  $next = @()
+  foreach ($parent in $level) {
+    # A child starts after its parent: a process whose parent pid now
+    # names another process is not that one's child.
+    $next += @($all | Where-Object { $_.ParentProcessId -eq $parent.ProcessId -and $_.ProcessId -ne $parent.ProcessId -and $_.CreationDate -ge $parent.CreationDate })
+  }
+  foreach ($p in $next) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+  foreach ($p in $next) { Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }
+  $level = $next
+}
+EOF
+}
+
+# win_stop PID... terminates the jobs PID (pids of this bash) and every
+# process below them, the topmost first.
+win_stop() {
+  local p w ps1
+  local -a wins=()
+  for p in "$@"; do
+    w=$(cat "/proc/${p}/winpid" 2> /dev/null) || continue
+    if [[ ${w} =~ ^[0-9]+$ ]]; then
+      wins+=("${w}")
+    fi
+  done
+  if [[ ${#wins[@]} -gt 0 && -n ${STOP_PS1} ]] && ps1=$(cygpath -w "${STOP_PS1}"); then
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}" "${wins[@]}" < /dev/null > /dev/null 2>&1
+  fi
+  for p in "$@"; do
+    kill -KILL "${p}" 2> /dev/null
+  done
+  return 0
+}
+
+# job_stop PID... asks the jobs PID to stop, gracefully where that works.
+job_stop() {
+  local p
+  if [[ ${WINDOWS} == true ]]; then
+    win_stop "$@"
+    return 0
+  fi
+  for p in "$@"; do
+    kill -INT -- "-${p}" 2> /dev/null || kill -INT "${p}" 2> /dev/null || true
+  done
+}
+
+# job_kill PID... ends whatever remains of the jobs PID.
+job_kill() {
+  local p
+  if [[ ${WINDOWS} == true ]]; then
+    win_stop "$@"
+    return 0
+  fi
+  for p in "$@"; do
+    kill -KILL -- "-${p}" 2> /dev/null || kill -KILL "${p}" 2> /dev/null || true
+  done
+}
+
+if [[ ${WINDOWS} == true ]]; then
+  if command -v powershell.exe > /dev/null 2>&1; then
+    STOP_PS1=${OUT}/state/stop-tree.ps1
+    write_stop_ps1 "${STOP_PS1}" || die "cannot write ${STOP_PS1}"
+  else
+    say "warning: no powershell.exe in PATH: a stop ends go's processes in the order Git Bash picks, and a test binary may report a false crash"
+  fi
+fi
+
 # launch_job J SLOT FUZZTIME starts J in a process group of its own.
 launch_job() {
   local j=$1 k=$2 fz=$3 log dir t
@@ -1113,7 +1285,8 @@ launch_job() {
   printf '# %s: %s (run %d, started %s)\n' "${J_NAME[j]}" "${cmd[*]}" "${J_RUNS[j]}" "${t}" > "${log}"
   # With job control on, the job gets a process group of its own: a stop
   # signals the group (go, the test binary and its fuzzing workers), and
-  # a Ctrl-C at the terminal reaches only this script.
+  # a Ctrl-C at the terminal reaches only this script. (In a Windows
+  # console it reaches every program in it: the fuzzers stop as well.)
   set -m
   "${cmd[@]}" >> "${log}" 2>&1 < /dev/null &
   J_PID[j]=$!
@@ -1139,7 +1312,7 @@ stop_job() {
   fi
   J_REASON[j]=$2
   J_KILLAT[j]=$((SECONDS + STOP_WAIT))
-  kill -INT -- "-${J_PID[j]}" 2> /dev/null || kill -INT "${J_PID[j]}" 2> /dev/null || true
+  job_stop "${J_PID[j]}"
 }
 
 # A job left "running" by a session that ended without stopping it (the
@@ -1167,8 +1340,17 @@ set_overhead
 # ours J: J's process group still exists and runs its fuzz target (after
 # a restart of the machine, the number may belong to another program).
 ours() {
-  local pid=${J_PID[$1]}
+  local pid=${J_PID[$1]} g
   [[ ${pid} -gt 0 ]] || return 1
+  if [[ ${WINDOWS} == true ]]; then
+    # Git Bash's ps has no -o; its /proc has the group and the command
+    # line of the process that stands for the native go.
+    g=$(cat "/proc/${pid}/pgid" 2> /dev/null) || return 1
+    [[ ${g} == "${pid}" ]] || return 1
+    proc_args "${pid}" |
+      awk -v t="${J_TARGET[$1]}" 'index($0, "fuzz") && index($0, t) { f = 1 } END { exit !f }'
+    return
+  fi
   ps -ax -o pgid= -o command= 2> /dev/null |
     awk -v g="${pid}" -v t="${J_TARGET[$1]}" '$1 == g && index($0, "fuzz") && index($0, t) { f = 1 } END { exit !f }'
 }
@@ -1177,10 +1359,10 @@ for ((j = 0; j < NJ; j++)); do
   if [[ ${J_STATUS[j]} == running ]]; then
     if ours "${j}"; then
       say "${J_NAME[j]}: stopping the go test left running by an earlier session (process group ${J_PID[j]})"
-      kill -INT -- "-${J_PID[j]}" 2> /dev/null || true
+      job_stop "${J_PID[j]}"
       sleep 5
       if ours "${j}"; then
-        kill -KILL -- "-${J_PID[j]}" 2> /dev/null || true
+        job_kill "${J_PID[j]}"
       fi
     fi
     J_REASON[j]=recovered
@@ -1227,6 +1409,7 @@ write_summary() {
     echo "- Directory: \`${OUT}\`"
     echo "- Commit: ${COMMIT} (${branch}), ${modified}"
     echo "- Go: ${gover}; ${goenv}"
+    echo "- System: ${system}"
     echo "- CPU: ${cpu}; ${CORES} of ${allcpu} cores, ${SLOTS} go test processes at once; memory ${mem}"
     echo "- SIMD: ${simd}"
     echo "- Plan: tier ${TIER} (core ${CORE_PCT}%), purego ${PUREGO_PCT}%${FILTER:+, targets matching \`${FILTER}\`}; ${DURATION} s"
@@ -1281,20 +1464,17 @@ trap ':' PIPE
 # On any exit, leave no go test running and free the directory.
 # shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
-  local j any=false
+  local j
+  local -a pids=()
   for ((j = 0; j < NJ; j++)); do
     if [[ ${J_STATUS[j]} == running && ${J_PID[j]} -gt 0 ]]; then
-      kill -INT -- "-${J_PID[j]}" 2> /dev/null || true
-      any=true
+      pids+=("${J_PID[j]}")
     fi
   done
-  if [[ ${any} == true ]]; then
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    job_stop "${pids[@]}"
     sleep 3
-    for ((j = 0; j < NJ; j++)); do
-      if [[ ${J_STATUS[j]} == running && ${J_PID[j]} -gt 0 ]]; then
-        kill -KILL -- "-${J_PID[j]}" 2> /dev/null || true
-      fi
-    done
+    job_kill "${pids[@]}"
   fi
   rm -rf "${LOCK}"
 }
@@ -1352,8 +1532,9 @@ while :; do
     fi
     rc=0
     wait "${J_PID[j]}" || rc=$?
-    if [[ -n ${J_REASON[j]} ]]; then
-      # Whatever of the group outlived its leader.
+    if [[ -n ${J_REASON[j]} && ${WINDOWS} == false ]]; then
+      # Whatever of the group outlived its leader. (On Windows the stop
+      # ended the processes below go before go; its pid is free now.)
       kill -KILL -- "-${J_PID[j]}" 2> /dev/null || true
     fi
     finish_job "${j}" "${rc}" "$((t - J_START[j]))"
@@ -1377,7 +1558,7 @@ while :; do
       stop_job "${j}" timeout
     fi
     if [[ -n ${J_REASON[j]} ]] && { [[ ${t} -ge ${J_KILLAT[j]} ]] || [[ ${t} -ge ${END_AT} ]]; }; then
-      kill -KILL -- "-${J_PID[j]}" 2> /dev/null || kill -KILL "${J_PID[j]}" 2> /dev/null || true
+      job_kill "${J_PID[j]}"
     fi
   done
   if [[ ${t} -ge ${STOP_AT} ]]; then
