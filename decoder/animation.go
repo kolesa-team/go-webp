@@ -41,13 +41,13 @@ import (
 )
 
 // ErrReleased is returned by Next and NextContext of a released
-// AnimationDecoder. It carries no status code.
+// AnimationDecoder (since v2.3.0). It carries no status code.
 var ErrReleased = errors.New("decoder: AnimationDecoder used after Release")
 
-// AnimationInfo describes the file from its chunk headers alone. For a still
-// picture: FrameCount 1, LoopCount 1 and Background zero whatever the file
-// holds (libwebp reports an ANIM chunk placed after the image, and otherwise
-// loop 1 and opaque white), and Duration 0.
+// AnimationInfo describes the file from its chunk headers alone (since
+// v2.3.0). For a still picture: FrameCount 1, LoopCount 1 and Background
+// zero whatever the file holds (libwebp reports an ANIM chunk placed after
+// the image, and otherwise loop 1 and opaque white), and Duration 0.
 type AnimationInfo struct {
 	CanvasWidth, CanvasHeight int // as DecodeConfig reports
 	Width, Height             int // of the images Next returns (after Crop, Scale)
@@ -66,9 +66,9 @@ type AnimationInfo struct {
 	Duration time.Duration
 }
 
-// FrameInfo describes the image returned by Next. Fields may be added. For
-// a still picture it is Index 0, Start 0, Duration 0 and the whole picture
-// as Rect.
+// FrameInfo describes the image returned by Next (since v2.3.0). Fields
+// may be added. For a still picture it is Index 0, Start 0, Duration 0 and
+// the whole picture as Rect.
 type FrameInfo struct {
 	Index int // 0 for the first frame
 	// Start is the sum of the durations of the earlier frames, saturated
@@ -87,11 +87,12 @@ type FrameInfo struct {
 }
 
 // AnimationDecoder decodes the frames of an animated WebP one at a time,
-// composited on a single canvas. Its first image is the poster that Decode
-// returns with the same options. Its pixel memory does not depend on the
-// number of frames: one canvas (the size of Crop), and one more image with
-// Scale or Flip. It is not safe for concurrent use. The webp package and
-// image.Decode return the poster at most (see package webp).
+// composited on a single canvas (since v2.3.0). Its first image is the
+// poster that Decode returns with the same options. Its pixel memory does
+// not depend on the number of frames: one canvas (the size of Crop), and
+// one more image with Scale or Flip. It is not safe for concurrent use.
+// The webp package and image.Decode return the poster at most (see package
+// webp).
 //
 // How its images compare with libwebp 1.6.0 depends on the options:
 //
@@ -163,15 +164,16 @@ type AnimationDecoder struct {
 	err error
 }
 
-// NewAnimationDecoder is NewDecoder(r, options) followed by Animation(nil).
-// It reads r like NewDecoder: to EOF, so bound the size of untrusted input
-// (http.MaxBytesReader, io.LimitReader). An input that cannot be WebP is
-// read only until that shows, with NewDecoder's error; a reader with a Len
-// method is copied whole. An animated file whose headers are valid is read
-// to EOF whatever its canvas size: the limits are checked after reading
-// (NewDecoder applies none). Its errors are those of NewDecoder first (the
-// reader's, an empty input, a negative field of Limits, the headers), then
-// those of Animation (the options, then the frame headers and the limits).
+// NewAnimationDecoder is NewDecoder(r, options) followed by Animation(nil)
+// (since v2.3.0). It reads r like NewDecoder: to EOF, so bound the size of
+// untrusted input (http.MaxBytesReader, io.LimitReader). An input that
+// cannot be WebP is read only until that shows, with NewDecoder's error; a
+// reader with a Len method is copied whole. An animated file whose headers
+// are valid is read to EOF whatever its canvas size: the limits are checked
+// after reading (NewDecoder applies none). Its errors are those of
+// NewDecoder first (the reader's, an empty input, a negative field of
+// Limits, the headers), then those of Animation (the options, then the frame
+// headers and the limits).
 //
 // There is no NewAnimationDecoderBytes and no variant with a context. For
 // data already in memory, or to bound the read by a context, read the input
@@ -185,9 +187,9 @@ func NewAnimationDecoder(r io.Reader, options *Options) (*AnimationDecoder, erro
 	return d.Animation(nil)
 }
 
-// Animation returns an AnimationDecoder for d's input without copying it. A
-// nil options means the options d was created with, as NewDecoder or
-// NewDecoderBytes copied them.
+// Animation returns an AnimationDecoder for d's input without copying it
+// (since v2.3.0). A nil options means the options d was created with, as
+// NewDecoder or NewDecoderBytes copied them.
 //
 // An animated file is parsed like libwebp's WebPAnimDecoderNew: MaxPixels is
 // checked against the canvas right after VP8X, then the frames are validated

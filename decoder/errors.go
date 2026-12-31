@@ -28,8 +28,9 @@ import (
 
 // ErrEmptyInput is returned for an empty input by NewDecoder and
 // NewDecoderBytes (and so by NewAnimationDecoder and the webp decode
-// functions), webp.DecodeConfig and webp.GetFeatures. Its text is
-// "data is empty", as before; its status is VP8_STATUS_NOT_ENOUGH_DATA.
+// functions), webp.DecodeConfig and webp.GetFeatures (since v2.3.0). Its
+// text is "data is empty", as before; its status is
+// VP8_STATUS_NOT_ENOUGH_DATA.
 var ErrEmptyInput error = emptyInputError{}
 
 // emptyInputError is the type of ErrEmptyInput: v1's text, with the status
@@ -40,9 +41,9 @@ func (emptyInputError) Error() string { return "data is empty" }
 
 func (emptyInputError) StatusCode() utils.VP8StatusCode { return utils.Vp8StatusNotEnoughData }
 
-// StatusCode returns the libwebp status code carried by err or by an error it
-// wraps, and whether there is one. Errors of the reader (for example a
-// network failure) carry none: ok is false.
+// StatusCode returns the libwebp status code carried by err or by an error
+// it wraps, and whether there is one (since v2.3.0). Errors of the reader
+// (for example a network failure) carry none: ok is false.
 //
 // An error carries a code when it has a method
 //

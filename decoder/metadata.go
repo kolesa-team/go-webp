@@ -26,13 +26,13 @@ import (
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
-// Metadata returns the first ICCP, EXIF and XMP chunks of the file, each only
-// when its VP8X flag is set (libwebp's WebPDemuxGetChunk). A simple (non-VP8X)
-// file has none. Every call returns new copies, which belong to the caller:
-// they never alias the input, also for a Decoder of NewDecoderBytes, whose
-// data may be reused once the Decoders are done. Metadata allocates only when
-// called, at most three slices of the chunks' sizes. Like the decode calls,
-// it reads the input.
+// Metadata returns the first ICCP, EXIF and XMP chunks of the file, each
+// only when its VP8X flag is set (libwebp's WebPDemuxGetChunk; since
+// v2.3.0). A simple (non-VP8X) file has none. Every call returns new copies,
+// which belong to the caller: they never alias the input, also for a Decoder
+// of NewDecoderBytes, whose data may be reused once the Decoders are done.
+// Metadata allocates only when called, at most three slices of the chunks'
+// sizes. Like the decode calls, it reads the input.
 func (d *Decoder) Metadata() utils.Metadata {
 	iccp, exif, xmp := container.MetadataChunks(d.data)
 	return utils.Metadata{ICCProfile: copyChunk(iccp), EXIF: copyChunk(exif), XMP: copyChunk(xmp)}

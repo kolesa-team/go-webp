@@ -24,11 +24,11 @@ package encoder
 import "github.com/kolesa-team/go-webp/v2/internal/bufpool"
 
 // SetBufferLimit sets the budget of bytes that the encoders keep between
-// calls for reuse, and returns the previous setting. They keep their working
-// sets, alpha planes, the snapshots of source pictures that Encoder.Release
-// hands back, and the canvases that AnimationEncoder.Release hands back. The
-// budget is shared by the whole process: the main program sets it, not a
-// library.
+// calls for reuse, and returns the previous setting (since v2.2.0). They
+// keep their working sets, alpha planes, the snapshots of source pictures
+// that Encoder.Release hands back, and the canvases that
+// AnimationEncoder.Release hands back. The budget is shared by the whole
+// process: the main program sets it, not a library.
 //
 // A budget of 0 keeps nothing that the budget covers (RetainedBuffers says
 // what it does not cover); a negative one restores the default: 256 MiB
@@ -53,27 +53,27 @@ import "github.com/kolesa-team/go-webp/v2/internal/bufpool"
 // SetBufferLimit is safe for concurrent use, also while encodes run.
 func SetBufferLimit(bytes int64) int64 { return bufpool.SetLimit(bytes) }
 
-// BufferLimit returns the budget in effect: the one set with
+// BufferLimit returns the budget in effect (since v2.2.0): the one set with
 // SetBufferLimit, or the default, as computed from the Go memory limit
 // when it was last read. It is safe for concurrent use.
 func BufferLimit() int64 { return bufpool.Limit() }
 
 // RetainedBuffers returns the number of bytes that the encoders keep for
-// reuse under the budget, including the snapshots that Encoder.Release and
-// the canvases that AnimationEncoder.Release handed back, and the buffers
-// being handed back at the time of the call. It does not count the buffers
-// of the encodes in progress, nor the canvases of the AnimationEncoders not
-// yet released, nor what the encoders recycle through sync.Pools, outside
-// the budget: per-encode state of up to about 1 MiB, and the lossless
-// encoder's working set for pictures of up to 2 megapixels (in lossless
-// encodes, and for the alpha of lossy ones) when the budget does not take
-// it. The garbage collector empties those sync.Pools on its own, over two
-// collections. RetainedBuffers is safe for concurrent use.
+// reuse under the budget (since v2.2.0), including the snapshots that
+// Encoder.Release and the canvases that AnimationEncoder.Release handed
+// back, and the buffers being handed back at the time of the call. It does
+// not count the buffers of the encodes in progress, nor the canvases of the
+// AnimationEncoders not yet released, nor what the encoders recycle through
+// sync.Pools, outside the budget: per-encode state of up to about 1 MiB, and
+// the lossless encoder's working set for pictures of up to 2 megapixels (in
+// lossless encodes, and for the alpha of lossy ones) when the budget does
+// not take it. The garbage collector empties those sync.Pools on its own,
+// over two collections. RetainedBuffers is safe for concurrent use.
 func RetainedBuffers() int64 { return bufpool.Retained() }
 
 // ReleaseBuffers drops the buffers that the encoders keep under the budget
-// (those that RetainedBuffers counts), including the snapshots that
-// Encoder.Release and the canvases that AnimationEncoder.Release handed
+// (those that RetainedBuffers counts; since v2.2.0), including the snapshots
+// that Encoder.Release and the canvases that AnimationEncoder.Release handed
 // back, and leaves them to the garbage collector. The buffers of the encodes
 // in progress are not affected: they are kept or dropped under the budget
 // when those encodes end. Nor are the sync.Pools that RetainedBuffers names,

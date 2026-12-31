@@ -30,10 +30,10 @@ import (
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
-// ErrLimitExceeded is matched (errors.Is) by a *LimitError.
+// ErrLimitExceeded is matched (errors.Is) by a *LimitError (since v2.3.0).
 var ErrLimitExceeded = errors.New("decoder: input exceeds a limit")
 
-// Limit names a field of Limits.
+// Limit names a field of Limits (since v2.3.0).
 type Limit string
 
 const (
@@ -42,12 +42,12 @@ const (
 	LimitTotalPixels Limit = "MaxTotalPixels" // reported by AnimationDecoder
 )
 
-// LimitError reports which field of Options.Limits an input exceeds. Value
-// is the exact demand: once a limit is exceeded, the remaining frame headers
-// are counted without being stored. Max is the bound in effect, as
-// Limits.Effective reports it. Its status code is VP8_STATUS_OUT_OF_MEMORY,
-// as for the allocation cap; test errors.Is(err, ErrLimitExceeded) first and
-// do not retry the same input.
+// LimitError reports which field of Options.Limits an input exceeds (since
+// v2.3.0). Value is the exact demand: once a limit is exceeded, the
+// remaining frame headers are counted without being stored. Max is the bound
+// in effect, as Limits.Effective reports it. Its status code is
+// VP8_STATUS_OUT_OF_MEMORY, as for the allocation cap; test errors.Is(err,
+// ErrLimitExceeded) first and do not retry the same input.
 type LimitError struct {
 	Limit Limit
 	Value int64
@@ -75,16 +75,16 @@ func (e *LimitError) Is(target error) bool { return target == ErrLimitExceeded }
 // cap: a *LimitError is told apart by errors.Is(err, ErrLimitExceeded).
 func (e *LimitError) StatusCode() utils.VP8StatusCode { return utils.Vp8StatusOutOfMemory }
 
-// NoLimit, as the value of one field of Limits, turns that check off. Use it
-// for trusted input only: with MaxPixels set to NoLimit, an 84-byte file asks
-// on 64-bit platforms for about 16 GiB in one buffer. Where that memory is
-// missing, the process dies (Go's fatal out-of-memory error or the kernel's
-// OOM killer), and no recover can catch it.
+// NoLimit, as the value of one field of Limits, turns that check off (since
+// v2.3.0). Use it for trusted input only: with MaxPixels set to NoLimit, an
+// 84-byte file asks on 64-bit platforms for about 16 GiB in one buffer.
+// Where that memory is missing, the process dies (Go's fatal out-of-memory
+// error or the kernel's OOM killer), and no recover can catch it.
 const NoLimit = -1
 
-// Limits bound what an input may demand. A zero field takes the library
-// default; a positive field is the bound, above or below the default;
-// NoLimit turns that one check off; any other negative value is
+// Limits bound what an input may demand (since v2.3.0). A zero field takes
+// the library default; a positive field is the bound, above or below the
+// default; NoLimit turns that one check off; any other negative value is
 // VP8_STATUS_INVALID_PARAM from GetConfig, and so from NewDecoder,
 // NewDecoderBytes, the webp decode functions, webp.DecodeConfig,
 // (*Decoder).Animation and NewAnimationDecoder. The bounds are inclusive: a

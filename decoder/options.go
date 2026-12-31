@@ -54,10 +54,10 @@ type Options struct {
 	DitheringStrength      int
 	AlphaDitheringStrength int
 
-	// Limits bound the input of every decode call; the zero value means the
-	// defaults. image.Decode always uses the defaults when it decodes with
-	// package webp, which it does unless golang.org/x/image/webp is linked
-	// in (see package webp).
+	// Limits (since v2.3.0) bound the input of every decode call; the zero
+	// value means the defaults. image.Decode always uses the defaults when
+	// it decodes with package webp, which it does unless
+	// golang.org/x/image/webp is linked in (see package webp).
 	Limits Limits
 }
 

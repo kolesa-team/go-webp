@@ -21,7 +21,7 @@
 
 package utils
 
-// Metadata holds the metadata chunks of a WebP file: the payloads of its
-// ICCP (ICC profile), EXIF and XMP chunks, without the chunk headers and
-// padding. An empty slice means no chunk.
+// Metadata holds the metadata chunks of a WebP file (since v2.3.0): the
+// payloads of its ICCP (ICC profile), EXIF and XMP chunks, without the
+// chunk headers and padding. An empty slice means no chunk.
 type Metadata struct{ ICCProfile, EXIF, XMP []byte }

@@ -72,9 +72,10 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // documentation), always uses the default limits.
 //
 // For an animated file Decode (and so image.Decode, when it calls Decode)
-// returns the poster: the first frame on a transparent image of the canvas
-// size (see decoder.Decoder.Decode). GetFeatures().HasAnimation tells
-// animated files apart; decoder.AnimationDecoder decodes every frame.
+// returns the poster (since v2.3.0; up to v2.2.x it failed with
+// VP8_STATUS_UNSUPPORTED_FEATURE): the first frame on a transparent image of
+// the canvas size (see decoder.Decoder.Decode). GetFeatures().HasAnimation
+// tells animated files apart; decoder.AnimationDecoder decodes every frame.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {

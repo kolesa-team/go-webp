@@ -20,7 +20,9 @@
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 // Package encoder encodes images to WebP, lossy (VP8) or lossless (VP8L),
-// with a pure Go implementation of libwebp's encoders.
+// with a pure Go implementation of libwebp's encoders. An Encoder encodes a
+// still picture; an AnimationEncoder encodes an animation from full-canvas
+// frames.
 package encoder
 
 import (
