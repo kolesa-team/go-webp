@@ -876,8 +876,10 @@ call. For a service that decodes or encodes untrusted pictures:
   logs the panic with a hash of the input, keeps the input and answers
   500; then report the input privately, through GitHub's
   [private vulnerability reporting](https://github.com/kolesa-team/go-webp/security/advisories/new),
-  not in a public issue. Since v2.3.0 an animated file goes through a new
-  demuxer on the default `Decode` path.
+  not in a public issue: see [SECURITY.md](SECURITY.md), which also
+  covers an input that makes the decoder hang or use memory out of
+  proportion to the picture it declares. Since v2.3.0 an animated file
+  goes through a new demuxer on the default `Decode` path.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.
@@ -1553,7 +1555,7 @@ go test -tags interop ./...                # also compare with cwebp/dwebp (libw
 ANIM_RAW=/tmp/anim_raw make interop      # also animations against libwebp's WebPAnimDecoder
 REFINE_RECT=/tmp/refine_rect make interop  # also AnimationEncoder's rectangles against libwebp's
 go test -tags interop -run '^TestAnimSizeTable$' -v ./encoder  # AnimationEncoder's sizes next to img2webp's
-go test -run '^$' -fuzz FuzzDecode ./decoder
+go test -run '^$' -fuzz FuzzDecode -fuzztime 20s ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
@@ -1565,17 +1567,36 @@ go tool cover -html=coverage.txt           # browse that coverage report
 the seeds and committed corpora of the fuzz targets that read WebP files:
 the verdicts, the frame tables and the posters. `REPLAY_CORPUS` adds
 directories (a list like `PATH`) of corpus files or raw inputs, such as
-the corpora that fuzzing those targets leaves in the cache:
+the corpora that fuzzing those targets leaves in the cache. `go test
+-fuzz` leaves them in `$(go env GOCACHE)/fuzz`. The test fails unless
+each directory listed exists and gives at least one input (a `[]byte` or
+`string` value of a corpus file, or a raw file). A target that found
+nothing new has no directory in the cache, so list only the directories
+of these targets that exist:
 
 ```bash
-C=$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2
-REPLAY_CORPUS=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes:$C/decoder/FuzzAnimDecode:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse \
-  ANIM_RAW=/tmp/anim_raw go test -tags interop -run TestInteropReplayCorpus ./decoder
+C=$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2 X= R=
+for t in decoder/FuzzDecode decoder/FuzzNewDecoderStream decoder/FuzzNewDecoderBytes \
+    decoder/FuzzAnimDecode internal/container/FuzzDemux internal/container/FuzzParse; do
+    for d in "$C/$t" ${X:+"$X/${t%/*}/testdata/fuzz/${t##*/}"}; do
+        if [ -d "$d" ]; then R=$R${R:+:}$d; fi
+    done
+done
+CI=true ANIM_RAW=/tmp/anim_raw REPLAY_CORPUS=$R \
+  go test -count=1 -tags interop -run '^TestInteropReplayCorpus$' -v ./decoder
 ```
 
-Corpus files without a `[]byte` or `string` value (of the targets that
-take numbers only) are skipped and counted, so `$C` itself also works,
-though it replays the byte inputs of every other target too.
+The fuzz campaign (below) keeps its corpora in `<out>/gocache/fuzz`
+(`<out>` is its `-o` directory), not in `$(go env GOCACHE)`, and its new
+failing inputs in `<out>/crashers`. For a campaign set `C` to
+`<out>/gocache/fuzz/github.com/kolesa-team/go-webp/v2` and `X` to
+`<out>/crashers`: the loop then adds the crashers of these targets too.
+Do not list `<out>/crashers` itself. It may hold only the crashers of
+targets that take numbers only, and those give no input. `go test -fuzz`
+writes its failing inputs into the checkout, where the test reads them
+anyway. Corpus files without a `[]byte` or `string` value (of the
+targets that take numbers only) are skipped and counted, so `$C` itself
+also works, though it replays the byte inputs of every other target too.
 
 `TestInteropXImage` builds a program that also links in
 `golang.org/x/image/webp` (fetched through `GOPROXY` unless the module
@@ -1586,6 +1607,23 @@ CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the
 same as `go tool cover -html` shows, is at
 [kolesa-team.github.io/go-webp](https://kolesa-team.github.io/go-webp/).
+
+Before a release, one fuzz campaign of 21 to 24 hours runs every fuzz
+target that builds on a dedicated machine, under Linux, macOS or Windows
+(in Git Bash): [campaign.sh](.github/fuzz/campaign.sh) (the comment at
+its top says how; `campaign_test.sh` next to it checks the script with a
+fake `go`). A target that does not build there is fuzzed by a manual run
+of the Fuzz workflow. With a Windows/amd64 machine those are
+`FuzzKernelsGuarded` (Linux and macOS only) and `FuzzEncodeNEONMatchesGo`
+(arm64 only): tier `all`, targets
+`^internal/(resample\.FuzzKernelsGuarded|vp8enc\.FuzzEncodeNEONMatchesGo)$`,
+arch `both`, minutes `30`.
+The release ships only if these runs find no new failure. CI fuzzes only
+on demand, with no schedule: Actions > Fuzz > Run workflow
+([fuzz.yml](.github/workflows/fuzz.yml)) fuzzes a branch for a few
+minutes per target on linux/amd64 or linux/arm64, and opens an issue for
+each target that fails. `go run ./internal/cmd/fuzzraw` turns a fuzz
+corpus into raw files for other tools.
 
 ## License
 MIT licensed. See the LICENSE file for details.
