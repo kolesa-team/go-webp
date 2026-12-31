@@ -1380,6 +1380,38 @@ func TestAnimationEncoderCancel(t *testing.T) {
 			e.Release()
 		}
 
+		// A ctx done once the still picture is coded (a deadline that
+		// passes as its encode ends): EncodeContext returns ctx.Err() and
+		// writes nothing, but keeps the still, which a later Encode writes
+		// without coding it again.
+		{
+			e, err := NewAnimationEncoder(64, 48, o, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.AddFrame(part, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			encodes := 0
+			animEncodeFrame = func(img *image.NRGBA, cfg *Config, interrupt func() bool) (payload, error) {
+				encodes++
+				p, err := encodeFrame(img, cfg, interrupt)
+				cancel()
+				return p, err
+			}
+			var buf bytes.Buffer
+			if err := e.EncodeContext(ctx, &buf); err != context.Canceled || buf.Len() != 0 {
+				t.Errorf("lossless=%v, ctx done after the still: %v, %d bytes written", lossless, err, buf.Len())
+			}
+			got := cloneFile(t, e)
+			animEncodeFrame = encodeFrame
+			if encodes != 1 || !bytes.Equal(got, encoderFile(t, part, o)) {
+				t.Errorf("lossless=%v, ctx done after the still: %d encodes of the still, Encoder's bytes %v", lossless, encodes, bytes.Equal(got, encoderFile(t, part, o)))
+			}
+			e.Release()
+		}
+
 		// Encode of an animation: cancelled before any work, it leaves the
 		// frames open, and a later Encode writes the frame added after it
 		// too; past that check (WriteAnimation's), the frames are final.

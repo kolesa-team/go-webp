@@ -595,13 +595,17 @@ func (e *AnimationEncoder) encode(ctx context.Context, w io.Writer) error {
 		// is Encoder's file of that frame.
 		if !e.stillSet {
 			p, err := animEncodeFrame(e.ref, e.config, interruptOf(ctx))
+			if err == nil {
+				// Kept even if ctx is done by now: a later Encode writes
+				// it without coding it again.
+				e.still, e.stillSet = p, true
+			}
 			if cerr := ctx.Err(); cerr != nil && (err == nil || interrupted(err)) {
 				return cerr
 			}
 			if err != nil {
 				return e.fail(fmt.Errorf("encoder: still picture: %w", err))
 			}
-			e.still, e.stillSet = p, true
 		}
 		s.Image, s.ALPH = e.still.image(), e.still.alph
 	}
