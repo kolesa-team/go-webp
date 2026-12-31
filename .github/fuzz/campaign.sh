@@ -211,8 +211,9 @@
 # <out>/gocache/fuzz, not in $(go env GOCACHE). The test fails unless each
 # directory listed exists and gives at least one input (a []byte or string
 # value of a corpus file, or a raw file): a target that found nothing new
-# has no directory in the cache, and the crashers of a target that takes
-# numbers only give no input. So list the directories that exist, here
+# has no directory in the cache, crashers/ is empty when the campaign
+# found nothing, and the crashers of a target that takes numbers only
+# give no input. So list the directories that exist, here
 # those of the six targets that read WebP files, in the cache and in
 # crashers/:
 #
