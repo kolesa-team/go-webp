@@ -242,8 +242,15 @@ readonly REPLAY_STOP_WAIT=5 # seconds a replay the session stops has to exit bef
 
 prog=${0##*/}
 LOGFILE=
-# The signal that stops the session (INT, TERM or HUP), once one came.
+# The signal that stops the session (INT, TERM or HUP), once one came;
+# the stop file counts as TERM.
 SIGNALED=''
+# Whether a signal came that the jobs may have got as well: SIGTERM or
+# SIGHUP (a shutdown sends them to every process), or SIGINT on Windows (a
+# Ctrl-C in a console reaches every program in it). The stop file, and a
+# SIGINT elsewhere, reach this script only: the jobs run in process groups
+# of their own.
+JOBS_SIGNALED=false
 # The replay that runs (its process group), and the result of the last.
 REPLAY_PID=0
 REPLAY_RESULT=''
@@ -1704,9 +1711,13 @@ ours() {
 # so does the stop file (STOPFILE), as SIGTERM. From here on: the runs
 # that an earlier session left take replays, a build each, and minutes for
 # one that hangs (REPLAY_TIMEOUT).
-trap 'SIGNALED=${SIGNALED:-INT}' INT
-trap 'SIGNALED=${SIGNALED:-TERM}' TERM
-trap 'SIGNALED=${SIGNALED:-HUP}' HUP
+if [[ ${WINDOWS} == true ]]; then
+  trap 'SIGNALED=${SIGNALED:-INT}; JOBS_SIGNALED=true' INT
+else
+  trap 'SIGNALED=${SIGNALED:-INT}' INT
+fi
+trap 'SIGNALED=${SIGNALED:-TERM}; JOBS_SIGNALED=true' TERM
+trap 'SIGNALED=${SIGNALED:-HUP}; JOBS_SIGNALED=true' HUP
 # Output to a closed pipe (a tee that died) must not kill the campaign. A
 # handler rather than an ignored signal, which the jobs would inherit.
 trap ':' PIPE
@@ -1956,10 +1967,12 @@ while :; do
       # machine ends the jobs, their fuzzing workers and this script in no
       # set order: wait before the run counts, so that this script ends
       # first if that is what happens; the next session then checks what
-      # the run left. A run that ended with the signal that stops the
-      # campaign (all of a shutdown's processes get it) was stopped.
+      # the run left. A run that ended with a signal that may have reached
+      # it too (all of a shutdown's processes get SIGTERM) was stopped. The
+      # stop file, and a SIGINT outside Windows, reach this script only:
+      # then the run failed on its own.
       settle
-      if [[ -n ${SIGNALED} ]]; then
+      if [[ ${JOBS_SIGNALED} == true ]]; then
         J_REASON[j]=stop
       fi
     fi

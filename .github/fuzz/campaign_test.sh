@@ -124,7 +124,10 @@ EOF
 # FuzzLost, once (until FAKE_LOST_ONCE exists), writes an input after 2
 # fuzzing seconds and goes on: the test kills it then, as a restart would;
 # with FAKE_LOST_END set to panic or lost, it fails on its own instead, as
-# FuzzCrash does, once FAKE_LOST_GATE exists. Without -fuzz,
+# FuzzCrash does, once FAKE_LOST_GATE exists, or with quiet it ends without
+# a report, as when the test binary is killed. As it ends so, FAKE_LOST_STOP
+# stops the campaign in FAKE_LOST_OUT: "stopfile" writes its stop file, a
+# signal name sends that signal to the script alone. Without -fuzz,
 # "-run ^<Target>$/^<file>$" replays a corpus file as go test -v does: an
 # input that holds "crash" fails; with FAKE_REPLAY_HANG set, the replay
 # writes its pid there and hangs.
@@ -250,12 +253,17 @@ while [[ ${i} -lt ${fz} && ${stopped} == false ]]; do
   fi
   echo "fuzz: elapsed: ${i}s, execs: $((i * 1000)) (1000/sec), new interesting: 0 (total: 1)"
   if [[ ${lost} == true && ${i} -ge 2 && -n ${FAKE_LOST_END:-} && -e ${FAKE_LOST_GATE} ]]; then
-    if [[ ${FAKE_LOST_END} == lost ]]; then
-      report fedcba9876543210 lost
-    else
-      report fedcba9876543210 ''
-    fi
+    case ${FAKE_LOST_END} in
+      lost) report fedcba9876543210 lost ;;
+      quiet) echo 'signal: killed' && echo "FAIL	example.com/fake/${pkg}	2.0s" ;;
+      *) report fedcba9876543210 '' ;;
+    esac
     rm -f "${FAKE_PIDS}/$$"
+    case ${FAKE_LOST_STOP:-} in
+      '') ;;
+      stopfile) : > "${FAKE_LOST_OUT}/STOP" ;;
+      *) kill -"${FAKE_LOST_STOP}" "$(cat "${FAKE_LOST_OUT}/state/lock/pid")" ;;
+    esac
     exit 1
   fi
 done
@@ -756,6 +764,57 @@ export FAKE_LOST_END=lost FAKE_LOST_STATUS=2
 orphan "${o16}" run-orphan-fatal
 unset FAKE_LOST_END FAKE_LOST_STATUS
 orphan_failed "${o16}" run-orphan-fatal-resume
+
+# A job fails on its own just as the campaign is told to stop: the stop
+# file in the same tick, or a SIGINT, which reaches the script only (the
+# jobs have process groups of their own; on Windows a Ctrl-C in the
+# console reaches them, so there a SIGINT counts as their stop). The run
+# failed on its own: the session writes that down and leaves the input to
+# the next one, which counts it, though it passes when replayed and the
+# log shows no failure of the target. A shell that runs in the background
+# of one without job control ignores SIGINT, and so does every program it
+# starts: the campaign cannot trap it then, and the SIGINT case is left
+# out.
+hows=stopfile
+if [[ ${windows} == false ]]; then
+  if bash -c 'trap "exit 0" INT; kill -INT $$; sleep 1; exit 1' 2> /dev/null; then
+    hows='stopfile INT'
+  else
+    printf 'skip  run-own-stop-INT: SIGINT is ignored here\n'
+  fi
+fi
+for how in ${hows}; do
+  name=run-own-stop-${how}
+  out=${work}/c-own-${how}
+  sig=TERM want=143
+  if [[ ${how} == INT ]]; then
+    sig=INT want=130
+  fi
+  rm -f "${FAKE_LOST_ONCE}"
+  : > "${FAKE_LOST_GATE}"
+  export FAKE_LOST_END=quiet FAKE_LOST_STOP=${how} FAKE_LOST_OUT=${out}
+  set -m
+  bash "${campaign}" -C "${mod}" -d 120 -t all -f '^f\.' -j 1 -w 1 -o "${out}" > "${work}/out/${name}" 2>&1 < /dev/null &
+  pid=$!
+  set +m
+  wait_exit "${pid}" "${name}" 60
+  unset FAKE_LOST_END FAKE_LOST_STOP FAKE_LOST_OUT
+  rm -f "${FAKE_LOST_GATE}"
+  if [[ ${rc} -eq ${want} ]]; then
+    ok "${name}: exit ${rc}"
+  else
+    bad "${name}: exit ${rc}, want ${want}"
+    sed 's/^/      /' "${work}/out/${name}" | tail -n 15
+  fi
+  has "${name}: left" "${out}/campaign.log" "f\.FuzzLost: the session stops \(SIG${sig}\) before input fedcba9876543210 is replayed"
+  has "${name}: the end written down" "${out}/state/jobs/f.FuzzLost.ended" '^1 [0-9]+$'
+  cmp_run "${name}-resume" 1 -o "${out}"
+  has "${name}-resume: seen" "${out}/campaign.log" 'run 1 ended on its own \(exit 1\) before an earlier session replayed its inputs'
+  has "${name}-resume: counted" "${out}/campaign.log" 'input fedcba9876543210 passes when replayed, but the run failed on it on its own'
+  has "${name}-resume: FAILED" "${out}/summary.md" 'Result: \*\*FAILED'
+  has "${name}-resume: one run, no suspect" "${out}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	crash	1	0$'
+  no_fakes "${name}-resume"
+done
 
 # A stop while the session replays the input of a run that an earlier one
 # left, here a replay that hangs: SIGTERM, then the stop file. The session
