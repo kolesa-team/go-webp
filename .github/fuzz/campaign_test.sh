@@ -29,6 +29,13 @@ elif [[ $# -gt 0 ]]; then
   exit 2
 fi
 
+# Git Bash or Cygwin, where some results of campaign.sh differ.
+windows=false
+case $(uname -s) in
+  MINGW* | MSYS* | CYGWIN*) windows=true ;;
+  *) ;;
+esac
+
 work=$(mktemp -d) || exit 1
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
@@ -197,11 +204,14 @@ if [[ -z ${target} && ${run} == */* ]]; then
   exit 0
 fi
 # report FILE LOST prints what go test -fuzz prints when the target fails
-# on the input FILE: with LOST set, the message of a worker that died.
+# on the input FILE: with LOST set, the message of a worker that died, with
+# the exit status FAKE_LOST_STATUS (by default 0xffffffff, a worker
+# terminated from outside on Windows; 2 is Go's own, a panic or a fatal
+# error).
 report() {
   echo "--- FAIL: ${target} (2.00s)"
   if [[ -n $2 ]]; then
-    echo '    fuzzing process hung or terminated unexpectedly: exit status 0xffffffff'
+    echo "    fuzzing process hung or terminated unexpectedly: exit status ${FAKE_LOST_STATUS:-0xffffffff}"
   else
     echo "    --- FAIL: ${target} (0.00s)"
     echo '        fake_test.go:9: panic: runtime error: index out of range [7] with length 7'
@@ -573,6 +583,23 @@ orphan() {
   has "${name}: left running" "${out}/state/jobs/f.FuzzLost" '^running '
 }
 
+# orphan_failed OUT NAME: the session that resumes the campaign orphan
+# left in OUT counts the input as a failure, though it passes when
+# replayed, as the run's log shows the target failing on it.
+orphan_failed() {
+  local out=$1 name=$2
+  cmp_run "${name}" 1 -o "${out}"
+  has "${name}: counted" "${out}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\), but its log shows the target failing on it'
+  has "${name}: FAILED" "${out}/summary.md" 'Result: \*\*FAILED'
+  has "${name}: one run, no suspect" "${out}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	crash	1	0$'
+  if [[ -f ${out}/crashers/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+    ok "${name}: the input is in crashers/"
+  else
+    bad "${name}: no input in crashers/f/testdata/fuzz/FuzzLost"
+  fi
+  no_fakes "${name}"
+}
+
 # The input passes when replayed: a suspect, and the job resumes.
 o6=${work}/c6
 lost "${o6}" run-lost
@@ -695,33 +722,40 @@ o12=${work}/c12
 export FAKE_LOST_END=panic
 orphan "${o12}" run-orphan-crash
 unset FAKE_LOST_END
-cmp_run run-orphan-crash-resume 1 -o "${o12}"
-has 'run-orphan-crash-resume: counted' "${o12}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\), but its log shows the target failing on it'
-has 'run-orphan-crash-resume: FAILED' "${o12}/summary.md" 'Result: \*\*FAILED'
-has 'run-orphan-crash-resume: one run, no suspect' "${o12}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	1	crash	1	0$'
-if [[ -f ${o12}/crashers/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
-  ok 'run-orphan-crash-resume: the input is in crashers/'
-else
-  bad 'run-orphan-crash-resume: no input in crashers/f/testdata/fuzz/FuzzLost'
-fi
-no_fakes run-orphan-crash-resume
+orphan_failed "${o12}" run-orphan-crash-resume
 
-# The same, but the log shows the worker that died, as on Windows when a
-# restart ends the workers before their coordinator: a suspect.
+# The same, but the log shows only the worker that died, with the exit
+# status of one terminated from outside (0xffffffff). On Windows, where a
+# restart can end the workers before their coordinator, that is a suspect.
+# On Linux and macOS the fuzzer records no input for a worker that a
+# signal from outside ends, so the message there is a failure.
 o13=${work}/c13
 export FAKE_LOST_END=lost
 orphan "${o13}" run-orphan-lost
 unset FAKE_LOST_END
-cmp_run run-orphan-lost-resume 0 -o "${o13}"
-has 'run-orphan-lost-resume: a suspect' "${o13}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
-has 'run-orphan-lost-resume: PASSED' "${o13}/summary.md" 'Result: \*\*PASSED'
-has 'run-orphan-lost-resume: counted' "${o13}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
-if [[ -f ${o13}/suspect/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
-  ok 'run-orphan-lost-resume: the input is in suspect/'
+if [[ ${windows} == true ]]; then
+  cmp_run run-orphan-lost-resume 0 -o "${o13}"
+  has 'run-orphan-lost-resume: a suspect' "${o13}/campaign.log" 'input fedcba9876543210 passes when replayed, and the run did not end on its own \(recovered\): a suspect'
+  has 'run-orphan-lost-resume: PASSED' "${o13}/summary.md" 'Result: \*\*PASSED'
+  has 'run-orphan-lost-resume: counted' "${o13}/summary.tsv" '^f\.FuzzLost	other	-	[0-9]+	[0-9]+	[0-9]+	[0-9]+	2	ok	0	1$'
+  if [[ -f ${o13}/suspect/f/testdata/fuzz/FuzzLost/fedcba9876543210 ]]; then
+    ok 'run-orphan-lost-resume: the input is in suspect/'
+  else
+    bad 'run-orphan-lost-resume: no input in suspect/f/testdata/fuzz/FuzzLost'
+  fi
+  no_fakes run-orphan-lost-resume
 else
-  bad 'run-orphan-lost-resume: no input in suspect/f/testdata/fuzz/FuzzLost'
+  orphan_failed "${o13}" run-orphan-lost-resume
 fi
-no_fakes run-orphan-lost-resume
+
+# A worker that died with exit status 2, Go's own for a panic, a fatal
+# error (a stack overflow, out of memory) or a hang: a failure on every
+# system.
+o16=${work}/c16
+export FAKE_LOST_END=lost FAKE_LOST_STATUS=2
+orphan "${o16}" run-orphan-fatal
+unset FAKE_LOST_END FAKE_LOST_STATUS
+orphan_failed "${o16}" run-orphan-fatal-resume
 
 # A stop while the session replays the input of a run that an earlier one
 # left, here a replay that hangs: SIGTERM, then the stop file. The session
@@ -848,19 +882,16 @@ if [[ -e ${o9}/state/tmp/fuzz-123 || -e ${o9}/state/tmp/go-build123 ]]; then
 else
   ok 'run-stale-stop: state/tmp is empty'
 fi
-case $(uname -s) in
-  MINGW* | MSYS* | CYGWIN*)
-    # go's temporary files are in state/tmp, not in the user's.
-    w=$(cygpath -w "${o9}/state/tmp")
-    seen=$(cat "${FAKE_ENV_SEEN}")
-    if [[ ${seen} == "${w}|${w}|${w}" ]]; then
-      ok 'run-stale-stop: TMP, TEMP and GOTMPDIR in state/tmp'
-    else
-      bad "run-stale-stop: TMP|TEMP|GOTMPDIR is ${seen}, want ${w}|${w}|${w}"
-    fi
-    ;;
-  *) ;;
-esac
+if [[ ${windows} == true ]]; then
+  # go's temporary files are in state/tmp, not in the user's.
+  w=$(cygpath -w "${o9}/state/tmp")
+  seen=$(cat "${FAKE_ENV_SEEN}")
+  if [[ ${seen} == "${w}|${w}|${w}" ]]; then
+    ok 'run-stale-stop: TMP, TEMP and GOTMPDIR in state/tmp'
+  else
+    bad "run-stale-stop: TMP|TEMP|GOTMPDIR is ${seen}, want ${w}|${w}|${w}"
+  fi
+fi
 no_fakes run-stale-stop
 
 printf '%d passed, %d failed\n' "${passed}" "${failed}"

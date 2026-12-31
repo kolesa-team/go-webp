@@ -76,19 +76,23 @@
 # own, or when the run's log shows the target failing on it. One that
 # passes, from a run the campaign stopped or did not see end (the machine
 # restarted, the script was killed), and whose log shows no such failure
-# (the fuzzer reported none, or reported only that a fuzzing process "hung
-# or terminated unexpectedly") is a suspect: it goes to suspect/, does not
-# fail the gate, and the job resumes. The fuzzer can write such inputs when
-# its worker processes end before it: on Windows, where it cannot tell a
-# worker killed from outside from one that crashed, a restart of the
-# machine does that. A replay that ends without a result (a fatal error, a
-# hang) counts as a failure too, unless the session is stopping by then:
-# the next one replays it again. A session that is stopping ends the
-# replay that runs and starts no other; the next session replays those
-# inputs too. A run that fails on its own counts only
-# after a few seconds, so that a machine going down ends this script
-# first; from then on the state says that it ended on its own, so that a
-# session that dies during the replays leaves it counted the same.
+# (the fuzzer reported none, or, on Windows only, reported that a fuzzing
+# process "hung or terminated unexpectedly" with an exit status other than
+# 2) is a suspect: it goes to suspect/, does not fail the gate, and the job
+# resumes. The fuzzer can write such inputs when its worker processes end
+# before it: on Windows, where it cannot tell a worker killed from outside
+# from one that crashed, a restart of the machine does that. Exit status 2
+# is Go's own, for a panic, a fatal error or a hang, and on Linux and
+# macOS the fuzzer writes no input for a worker that a signal from outside
+# ends, so there that message is a failure of the target. A replay that
+# ends without a result (a fatal error, a hang) counts as a failure too,
+# unless the session is stopping by then: the next one replays it again.
+# A session that is stopping ends the replay that runs and starts no
+# other; the next session replays those inputs too. A run that fails on
+# its own counts only after a few seconds, so that a machine going down
+# ends this script first; from then on the state says that it ended on its
+# own, so that a session that dies during the replays leaves it counted
+# the same.
 #
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
 # keeps what it found; on Windows see below) and ends the campaign, and so
@@ -1292,10 +1296,15 @@ replay() {
 
 # fuzz_report J prints what the log of J's last run says of the failing
 # input the fuzzer wrote: none (no "Failing input written to" line: the
-# fuzzer did not get to report one), lost (the message before it is the
-# fuzzer's "fuzzing process hung or terminated unexpectedly", all it can
-# say of a worker that ended before it, as one killed from outside does on
-# Windows), or crash (any other message: the target failed on the input).
+# fuzzer did not get to report one), lost or crash. Lost: on Windows, the
+# message before that line is the fuzzer's "fuzzing process hung or
+# terminated unexpectedly" with an exit status other than 2, all it can
+# say there of a worker that ended before it, as one killed from outside
+# does. Crash: any other message, the target failed on the input. Exit
+# status 2 is Go's own, for a panic, a fatal error or a hang (the worker's
+# own panic after 60 s on one input). On Linux and macOS the fuzzer
+# records no input for a worker that a signal from outside ends ("no
+# crash will be recorded"), so there the message is always a crash.
 fuzz_report() {
   local log=${OUT}/logs/${J_NAME[$1]}.${J_RUNS[$1]}.log
   if ! [[ -f ${log} ]]; then
@@ -1304,13 +1313,15 @@ fuzz_report() {
   fi
   # The message is the first line after the "--- FAIL: <Target> (" line
   # that is not blank: "    fuzzing process hung or terminated
-  # unexpectedly: exit status 0xffffffff", or "    --- FAIL: <Target>
-  # (0.00s)" and the target's own output.
-  awk -v t="--- FAIL: ${J_TARGET[$1]} (" '
+  # unexpectedly: exit status 0xffffffff" (or "unexpectedly while
+  # minimizing: ..."), or "    --- FAIL: <Target> (0.00s)" and the
+  # target's own output.
+  awk -v t="--- FAIL: ${J_TARGET[$1]} (" -v win="${WINDOWS}" '
     index($0, t) == 1 { after = 1; msg = ""; next }
     /^[[:space:]]*Failing input written to / {
       found = 1
-      if (msg !~ /^[[:space:]]*fuzzing process hung or terminated unexpectedly/) crash = 1
+      if (msg !~ /^[[:space:]]*fuzzing process hung or terminated unexpectedly/ || win != "true" ||
+        msg ~ /exit status 2[[:space:]]*$/) crash = 1
       after = 0
       msg = ""
       next
