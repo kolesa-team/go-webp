@@ -89,7 +89,7 @@
 # does a file named STOP in the output directory (touch dir/STOP), which
 # needs no terminal or process id; the script removes it. A STOP that is
 # there when a session starts is left from an earlier one and goes; one
-# written later, during the setup too, stops the session. Running the same
+# written later, as soon as the script runs, stops the session. Running the same
 # command, or just "campaign.sh -o dir", resumes the campaign: the
 # finished jobs are skipped and a stopped job runs for the rest of its
 # time.
@@ -393,6 +393,13 @@ done
 shift $((OPTIND - 1))
 if [[ $# -gt 0 ]]; then
   usage
+fi
+
+# A stop file in the output directory now is left from before this
+# session; one that comes later stops it (see STOPFILE below).
+STOP_OLD=false
+if [[ -n ${opt_o} && -e ${opt_o}/STOP ]]; then
+  STOP_OLD=true
 fi
 
 command -v go > /dev/null 2>&1 || die 'no go command in PATH'
@@ -1013,11 +1020,13 @@ fi
 echo "$$" > "${LOCK}/pid" || die "cannot write ${LOCK}/pid"
 boot_id > "${LOCK}/boot"
 
-# The stop file, which stops the session as SIGTERM does. One there now is
-# left from an earlier session and would stop this one at once: it goes.
-# One written from now on, during the setup too, stops this session.
+# The stop file, which stops the session as SIGTERM does. One that was
+# there when the script started is left from an earlier session and would
+# stop this one at once: it goes, now that no other session can be
+# waiting for it. One written since, during the setup too, stops this
+# session.
 STOPFILE=${OUT}/STOP
-if [[ -e ${STOPFILE} ]]; then
+if [[ ${STOP_OLD} == true && -e ${STOPFILE} ]]; then
   rm -f "${STOPFILE}"
   say "removed the stop file ${STOPFILE} of an earlier session"
 fi

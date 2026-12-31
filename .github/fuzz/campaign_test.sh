@@ -125,6 +125,12 @@ cat > "${work}/bin/go" << 'EOF'
 case $1 in
   env)
     shift
+    # A stop file written before the campaign takes its lock: at the
+    # first go env, once.
+    if [[ -n ${FAKE_ENV_STOP:-} && ! -e ${FAKE_ENV_STOP%/*}.once ]]; then
+      : > "${FAKE_ENV_STOP}"
+      : > "${FAKE_ENV_STOP%/*}.once"
+    fi
     for v in "$@"; do
       case ${v} in
         GOOS) echo linux ;;
@@ -585,6 +591,16 @@ if [[ -e ${o9}/STOP ]]; then
 else
   ok 'run-setup-stop: STOP removed'
 fi
+# Before the lock is taken (go env runs first) as well.
+o10=${work}/c10
+mkdir -p "${o10}" || exit 1
+export FAKE_ENV_STOP=${o10}/STOP
+cmp_run run-early-stop 143 -d 60 -t core -f '^a\.FuzzA1$' -j 1 -w 1 -o "${o10}"
+unset FAKE_ENV_STOP
+has 'run-early-stop: seen' "${o10}/campaign.log" 'found the stop file .*: stopping as on SIGTERM'
+hasnt 'run-early-stop: not taken for an old one' "${o10}/campaign.log" 'removed the stop file'
+hasnt 'run-early-stop: no job started' "${o10}/campaign.log" ': started, '
+no_fakes run-early-stop
 touch "${o9}/STOP"
 mkdir -p "${o9}/state/tmp/go-build123" || exit 1
 : > "${o9}/state/tmp/fuzz-123"
