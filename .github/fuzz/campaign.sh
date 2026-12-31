@@ -73,9 +73,12 @@
 # so the checkout stays as it was.
 #
 # SIGINT (Ctrl-C), SIGTERM or SIGHUP stops the jobs gracefully (the fuzzer
-# keeps what it found; on Windows see below) and ends the campaign; running
-# the same command, or just "campaign.sh -o dir", resumes it: the finished
-# jobs are skipped and a stopped job runs for the rest of its time.
+# keeps what it found; on Windows see below) and ends the campaign, and so
+# does a file named STOP in the output directory (touch dir/STOP), which
+# needs no terminal or process id; the script removes it. Running the same
+# command, or just "campaign.sh -o dir", resumes the campaign: the
+# finished jobs are skipped and a stopped job runs for the rest of its
+# time.
 # Resuming refuses other options or another commit than those the campaign
 # started with. Do not stop it with SIGKILL: its go test processes would go
 # on running (the next run stops them).
@@ -1478,8 +1481,15 @@ remaining=$((DURATION - consumed0))
 END_AT=${remaining}
 STOP_AT=$((END_AT - STOP_MARGIN))
 
-# A signal makes the loop below stop the jobs and end the session.
+# A signal makes the loop below stop the jobs and end the session, and so
+# does the stop file, as SIGTERM. One left from before this session would
+# stop it at once: it goes.
 SIGNALED=''
+STOPFILE=${OUT}/STOP
+if [[ -e ${STOPFILE} ]]; then
+  rm -f "${STOPFILE}"
+  say "removed the stop file ${STOPFILE} of an earlier session"
+fi
 trap 'SIGNALED=${SIGNALED:-INT}' INT
 trap 'SIGNALED=${SIGNALED:-TERM}' TERM
 trap 'SIGNALED=${SIGNALED:-HUP}' HUP
@@ -1544,6 +1554,11 @@ fi
 while :; do
   t=${SECONDS}
   echo "$((consumed0 + t))" > "${OUT}/state/consumed.tmp" && mv "${OUT}/state/consumed.tmp" "${OUT}/state/consumed"
+  if [[ -z ${SIGNALED} && -e ${STOPFILE} ]]; then
+    rm -f "${STOPFILE}"
+    say "found the stop file ${STOPFILE}: stopping as on SIGTERM"
+    SIGNALED=TERM
+  fi
 
   # Collect the jobs that ended.
   running=0
