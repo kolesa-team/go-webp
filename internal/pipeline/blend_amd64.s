@@ -46,7 +46,13 @@
 // which may be 0: their division by 0 (to infinity, with the exceptions
 // masked as Go keeps them) is harmless, as their results are dropped.
 // Blocks whose source alphas are all 255 or all 0 are copied or skipped
-// without arithmetic.
+// without arithmetic, and so are the other blocks whose source alphas are
+// each 0 or 255, as in animations converted from GIF. PSRAD by 31 makes
+// each source pixel all ones where its alpha's top bit is set and zero
+// elsewhere; the alpha byte of that mask equals the source's exactly where
+// the alpha is 0 or 255, so PXOR and PTEST find such a block, which then
+// takes each pixel from the source (alpha 255) or the destination (alpha
+// 0) by one PBLENDVB under the mask.
 //
 // The SSE4.1 kernel uses legacy SSE encodings only; the AVX2 one uses VEX
 // encodings only and ends with VZEROUPPER.
@@ -206,11 +212,22 @@ sse_whole:
 	SHRQ $2, CX
 
 sse_loop:
-	MOVOU (SI), X1
-	PTEST X8, X1
-	JCS   sse_opaque
-	JEQ   sse_next
-	MOVOU (DI), X2
+	MOVOU    (SI), X1
+	PTEST    X8, X1
+	JCS      sse_opaque
+	JEQ      sse_next
+	MOVOU    (DI), X2
+	MOVO     X1, X0
+	PSRAL    $31, X0
+	MOVO     X0, X3
+	PXOR     X1, X3
+	PTEST    X8, X3
+	JNE      sse_blend
+	PBLENDVB X0, X1, X2
+	MOVOU    X2, (DI)
+	JMP      sse_next
+
+sse_blend:
 	BLEND4_SSE
 	MOVOU X6, (DI)
 	JMP   sse_next
@@ -306,11 +323,20 @@ avx2_whole:
 	SHRQ $3, CX
 
 avx2_loop:
-	VMOVDQU (SI), Y1
-	VPTEST  Y8, Y1
-	JCS     avx2_opaque
-	JEQ     avx2_next
-	VMOVDQU (DI), Y2
+	VMOVDQU   (SI), Y1
+	VPTEST    Y8, Y1
+	JCS       avx2_opaque
+	JEQ       avx2_next
+	VMOVDQU   (DI), Y2
+	VPSRAD    $31, Y1, Y0
+	VPXOR     Y1, Y0, Y3
+	VPTEST    Y8, Y3
+	JNE       avx2_blend
+	VPBLENDVB Y0, Y1, Y2, Y2
+	VMOVDQU   Y2, (DI)
+	JMP       avx2_next
+
+avx2_blend:
 	BLEND8_AVX2
 	VMOVDQU Y6, (DI)
 	JMP     avx2_next
