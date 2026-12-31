@@ -22,6 +22,7 @@
 package encoder
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"math"
@@ -167,7 +168,8 @@ func minOf(ps []float64) float64 {
 // (checkDriftBound). The same bound holds on the sprite, fade and
 // spritefade clips of the prototype corpus at those qualities, whose
 // lowest PSNR is logged (spritefade at quality 75 is gated at 30 dB by
-// TestAnimationEncoderLossyDrift).
+// TestAnimationEncoderLossyDrift), and at quality 75 the files have the
+// sizes of the prototype's (protoLossy75).
 func TestAnimationEncoderDriftLong(t *testing.T) {
 	if testing.Short() {
 		t.Skip("300 frames at 3 qualities")
@@ -218,6 +220,9 @@ func TestAnimationEncoderDriftLong(t *testing.T) {
 			if r.excess > 1e-9 {
 				t.Errorf("%s q%v: a pixel %.1f over maxdiff and the codec's error", name, q, r.excess)
 			}
+			if want := protoLossy75[name]; q == 75 && len(data) != want {
+				t.Errorf("%s q75: %d bytes, the prototype's file has %d (§7.5)", name, len(data), want)
+			}
 		}
 	}
 }
@@ -225,6 +230,10 @@ func TestAnimationEncoderDriftLong(t *testing.T) {
 // protoClips are the clips of the prototype corpus
 // (encoder_proto_judge), in its order.
 var protoClips = []string{"sprite", "fade", "spritefade"}
+
+// protoLossy75 are the sizes of the prototype's lossy files at quality 75
+// with the painted reference and without blending (§7.5).
+var protoLossy75 = map[string]int{"sprite": 20256, "fade": 50378, "spritefade": 61930}
 
 // protoSpriteFrames, protoFadeFrames and protoSpriteFadeFrames return the
 // clips of the prototype corpus, as its generator draws them, on bg (the
@@ -275,4 +284,32 @@ func protoSpriteFadeFrames(bg *image.NRGBA, n int) []*image.NRGBA {
 		}
 	}
 	return fs
+}
+
+// TestProtoCorpusFrames pins the frames of the prototype corpus clips to
+// the SHA-256 of the frames the prototype wrote (the PNG files of
+// encoder_proto_judge's out directory, decoded), so that the generators
+// keep giving the clips whose files TestAnimSizeTable compared with the
+// prototype's figures (§7.5). The sizes of the lossy files at quality 75
+// are checked too, by TestAnimationEncoderLossyDrift (spritefade) and
+// TestAnimationEncoderDriftLong (sprite and fade).
+func TestProtoCorpusFrames(t *testing.T) {
+	bg := corpusBackground(t, 480, 320)
+	for _, c := range []struct {
+		name   string
+		frames []*image.NRGBA
+		sha256 string
+	}{
+		{"sprite", protoSpriteFrames(bg, 24), "43f86f2b51c40a487d1d0360aa06a2a59f5f382fab49de71ff78f0bba5becde7"},
+		{"fade", protoFadeFrames(bg, 30), "b55516355b29a9f1f45e8aec2f2787053c462d39fbd8c543410db8d9da0b1a20"},
+		{"spritefade", protoSpriteFadeFrames(bg, 30), "d74710388e2489a4669b661b488250685f36da6d65209575e12faa169bba02d4"},
+	} {
+		h := sha256.New()
+		for _, f := range c.frames {
+			h.Write(f.Pix)
+		}
+		if got := fmt.Sprintf("%x", h.Sum(nil)); got != c.sha256 {
+			t.Errorf("%s: frames %s, the prototype's %s", c.name, got, c.sha256)
+		}
+	}
 }

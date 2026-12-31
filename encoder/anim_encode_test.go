@@ -377,9 +377,12 @@ func corpusBackground(t testing.TB, w, h int) *image.NRGBA {
 	return bg
 }
 
-// spriteFadeFrames returns the spritefade of the prototype corpus: a 60x60
-// square moving by (7, 5) a frame over a background that brightens by 1 a
-// frame; fade without the sprite.
+// spriteFadeFrames returns a spritefade like that of the prototype corpus
+// (protoSpriteFadeFrames, which the gate of TestAnimationEncoderLossyDrift
+// encodes): a 60x60 square moving by (7, 5) a frame over a background
+// that brightens by 1 a frame, here everywhere (the prototype keeps the
+// pixels of blue 200 and alpha 255 of the background too); fade without
+// the sprite, which is protoFadeFrames.
 func spriteFadeFrames(bg *image.NRGBA, n int, sprite bool) []*image.NRGBA {
 	w, h := bg.Rect.Dx(), bg.Rect.Dy()
 	var fs []*image.NRGBA
@@ -441,20 +444,18 @@ func lossyShown(t *testing.T, in *animFrames, groups [][]int, out *decodedAnim) 
 }
 
 // TestAnimationEncoderLossyDrift encodes the spritefade of the prototype
-// corpus lossy at quality 75: every input frame is shown within the
-// codec's tolerance, and the error does not grow along the animation, as
-// it does with the reference libwebp keeps (the source instead of what the
-// frames painted, 19.97 dB at the end of the 30 frames of the corpus,
-// §7.5). The fade alone collapses into a few frames.
+// corpus (protoSpriteFadeFrames) lossy at quality 75, the gate of row 4.4:
+// every input frame is shown at 30 dB or more, and the error does not
+// grow along the animation, as it does with the reference libwebp keeps
+// (the source instead of what the frames painted, 19.97 dB at the end of
+// the 30 frames of the corpus, §7.5), and the file is the prototype's,
+// 61,930 bytes. The fade alone collapses into a few frames.
 func TestAnimationEncoderLossyDrift(t *testing.T) {
-	n := 30
-	if testing.Short() {
-		n = 12
-	}
+	const n = 30 // the corpus's, also with -short
 	bg := corpusBackground(t, 480, 320)
 	o, _ := NewLossyEncoderOptions(PresetDefault, 75)
 	in := &animFrames{}
-	for _, f := range spriteFadeFrames(bg, n, true) {
+	for _, f := range protoSpriteFadeFrames(bg, n) {
 		in.add(f, 100*time.Millisecond)
 	}
 	data, _, groups := encodeAnim(t, 480, 320, o, nil, in)
@@ -472,6 +473,9 @@ func TestAnimationEncoderLossyDrift(t *testing.T) {
 	if lo < 30 {
 		t.Errorf("min PSNR %.2f dB along the spritefade, want at least 30 dB", lo)
 	}
+	if len(data) != 61930 {
+		t.Errorf("%d bytes, the prototype's file has 61930 (§7.5)", len(data))
+	}
 	// The background is kept for 6 frames, while it drifts by up to the
 	// tolerance, then coded again: the PSNR goes down and up with that
 	// period (36.5 to 32.7 dB), and its lows stay where they were.
@@ -480,7 +484,7 @@ func TestAnimationEncoderLossyDrift(t *testing.T) {
 	}
 
 	fade := &animFrames{}
-	for _, f := range spriteFadeFrames(bg, n, false) {
+	for _, f := range protoFadeFrames(bg, n) {
 		fade.add(f, 100*time.Millisecond)
 	}
 	_, _, fg := encodeAnim(t, 480, 320, o, nil, fade)
