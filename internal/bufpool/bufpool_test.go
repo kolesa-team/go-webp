@@ -374,7 +374,8 @@ func TestListTrimOnGC(t *testing.T) {
 // other (runtime.SetFinalizer), so once that finalizer has started, no run
 // of onGC is in progress, and none starts until the test ends. The
 // collections go on; the run of onGC they make due waits, with the other
-// finalizers of the test binary.
+// finalizers of the test binary. When the test ends, holdGCHook checks
+// that onGC did not run (GCTrims).
 func holdGCHook(t *testing.T) {
 	t.Helper()
 	held, release := make(chan struct{}), make(chan struct{})
@@ -388,6 +389,12 @@ func holdGCHook(t *testing.T) {
 		runtime.GC()
 		select {
 		case <-held:
+			runs := GCTrims()
+			t.Cleanup(func() { // before the release
+				if n := GCTrims() - runs; n != 0 {
+					t.Errorf("the GC hook ran %d times while held", n)
+				}
+			})
 			return
 		case <-time.After(time.Millisecond):
 		}
@@ -524,18 +531,23 @@ func setLimitTo(n int64) func(*testing.T) {
 
 // memoryLimitTo sets the Go memory limit to n and has the default budget
 // follow it at once, as the next Put or garbage collection would after
-// limitRefresh.
+// limitRefresh. The test must hold the GC hook (holdGCHook): a refresh
+// that the hook makes trims after it has released limitMu, and nothing
+// waits for the hook, so the test could check the bytes retained before
+// that trim. memoryLimitTo checks that its own call made the refresh. A
+// collection, and 1 ms, come before that call: the hook, were it not
+// held, would make the refresh first in nearly every call.
 func memoryLimitTo(n int64) func(*testing.T) {
 	return func(t *testing.T) {
 		t.Helper()
 		debug.SetMemoryLimit(n)
 		limitAt.Store(now() - limitRefresh)
-		refreshLimit(now())
-		// The GC hook may be making the refresh instead: wait for it.
-		limitMu.Lock()
-		limitMu.Unlock()
-		if Limit() != n/memLimitShare {
-			t.Fatalf("Limit = %d with a memory limit of %d", Limit(), n)
+		runtime.GC()
+		time.Sleep(time.Millisecond) // time for the hook to run, were it not held
+		at := now()
+		refreshLimit(at)
+		if l, by := Limit(), limitAt.Load(); l != n/memLimitShare || by != at {
+			t.Fatalf("Limit = %d with a memory limit of %d, refresh made by this call: %v", l, n, by == at)
 		}
 	}
 }
@@ -546,8 +558,9 @@ func budgetChanges() []budgetChange {
 	// then of 32 MiB (4 MiB).
 	byDefault := func(t *testing.T) {
 		fresh(t, -1, time.Hour)
+		holdGCHook(t) // see memoryLimitTo
 		prev := debug.SetMemoryLimit(-1)
-		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's
+		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's and the release
 		memoryLimitTo(64 << 20)(t)
 	}
 	return []budgetChange{
@@ -588,6 +601,11 @@ func registered(t trimmer) bool {
 // (registered after the add, an object could escape a trim that ran in
 // between, see TestFirstPutDuringLowering). A lowering undone before the
 // add must not make the Put drop the object.
+//
+// The memory-limit subtests hold the GC hook (see memoryLimitTo). Before,
+// they failed now and then under load, "lowered after the Put: Retained =
+// 6291456": the hook had made the refresh, and the check came before its
+// trim.
 func TestLoweredDuringPut(t *testing.T) {
 	big := make([]byte, lowSize)
 	for _, c := range budgetChanges() {
@@ -695,6 +713,12 @@ func TestLoweredDuringPut(t *testing.T) {
 // before it reads the bytes retained and trims: refreshLimit trimming
 // first failed the second subtest in every run, and TestLoweredDuringPut,
 // whose lowering runs whole before the check, does not see the order.
+//
+// The second subtest holds the GC hook. Under load, the hook sometimes made
+// the refresh before the test did, and the round checked the bytes
+// retained before the hook's trim, which comes after it releases limitMu:
+// the subtest failed in about 0.5% of its runs, in 1 round of 300. Once
+// the hook's trim had run, nothing was retained.
 func TestLowerLimitDuringPuts(t *testing.T) {
 	t.Run("SetLimit", func(t *testing.T) {
 		forgetNewPools(t)
@@ -704,16 +728,18 @@ func TestLowerLimitDuringPuts(t *testing.T) {
 	t.Run("memory limit", func(t *testing.T) {
 		forgetNewPools(t)
 		fresh(t, -1, time.Hour)
+		holdGCHook(t)
 		prev := debug.SetMemoryLimit(math.MaxInt64)
-		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's
+		t.Cleanup(func() { debug.SetMemoryLimit(prev) }) // before fresh's and the release
 		lowerDuringPuts(t, func() { SetLimit(-1) }, func() {
 			debug.SetMemoryLimit(0)
 			limitAt.Store(now() - limitRefresh)
 			refreshLimit(now())
 			// Restore the memory limit (at 0 the collector runs nonstop),
 			// but keep the budget at 0 until the next round. Taking
-			// limitMu waits for the refresh if a Put or the GC hook made
-			// it instead, and limitAt an hour ahead stops the next ones.
+			// limitMu waits for the refresh if a Put made it instead (the
+			// Put trims before it returns), and limitAt an hour ahead
+			// stops the next ones.
 			limitMu.Lock()
 			debug.SetMemoryLimit(math.MaxInt64)
 			limitAt.Store(now() + int64(time.Hour))
