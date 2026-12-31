@@ -206,13 +206,21 @@
 # decoders. It needs anim_raw (decoder/testdata/anim/anim_raw.c built
 # against libwebp 1.6.0, as ci.yml builds it) and the directories to
 # replay in REPLAY_CORPUS, a list like PATH. The campaign's corpora are in
-# <out>/gocache/fuzz, not in $(go env GOCACHE). Add crashers/ only if it
-# holds files: the test fails on a directory without inputs.
+# <out>/gocache/fuzz, not in $(go env GOCACHE). The test fails unless each
+# directory listed exists and gives at least one input (a []byte or string
+# value of a corpus file, or a raw file): a target that found nothing new
+# has no directory in the cache, and the crashers of a target that takes
+# numbers only give no input. So list the directories that exist, here
+# those of the six targets that read WebP files, in the cache and in
+# crashers/:
 #
-#	C=~/fuzz-v2.3.0/gocache/fuzz/github.com/kolesa-team/go-webp/v2
-#	R=$C/decoder/FuzzDecode:$C/decoder/FuzzNewDecoderStream:$C/decoder/FuzzNewDecoderBytes
-#	R=$R:$C/decoder/FuzzAnimDecode:$C/internal/container/FuzzDemux:$C/internal/container/FuzzParse
-#	if [ -n "$(find ~/fuzz-v2.3.0/crashers -type f)" ]; then R=$R:$HOME/fuzz-v2.3.0/crashers; fi
+#	C=~/fuzz-v2.3.0/gocache/fuzz/github.com/kolesa-team/go-webp/v2 X=~/fuzz-v2.3.0/crashers R=
+#	for t in decoder/FuzzDecode decoder/FuzzNewDecoderStream decoder/FuzzNewDecoderBytes \
+#	    decoder/FuzzAnimDecode internal/container/FuzzDemux internal/container/FuzzParse; do
+#	    for d in "$C/$t" "$X/${t%/*}/testdata/fuzz/${t##*/}"; do
+#	        if [ -d "$d" ]; then R=$R${R:+:}$d; fi
+#	    done
+#	done
 #	cd ../release && CI=true ANIM_RAW=/path/to/anim_raw REPLAY_CORPUS=$R \
 #	    go test -count=1 -tags interop -run '^TestInteropReplayCorpus$' -v ./decoder
 #
