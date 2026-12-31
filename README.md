@@ -901,8 +901,9 @@ call. For a service that decodes or encodes untrusted pictures:
   `MaxFrames` binds first only below about 366x366), then adjust them to
   its traffic. On a `*LimitError` for `MaxFrames` or `MaxTotalPixels` it
   can serve the poster instead: `Decode` checks `MaxPixels` only. The
-  limits bound the decoder's work; that of an encoder fed with the frames
-  is yours to bound, from `Info()` and with a deadline.
+  limits bound the decoder's work, and the pixels that an encoder fed
+  with the frames takes (the frames times the output); bound the time of
+  that encoder with a deadline.
 - An `AnimationDecoder` holds its memory from `Animation` to `Release` (or
   to the `io.EOF` or failing error of `Next`): count it as one call in the
   semaphore for that whole time, weighted by its memory. That is the input
@@ -932,8 +933,9 @@ call. For a service that decodes or encodes untrusted pictures:
   or another error that fails the decoder (a `NextContext` cancelled
   before any work on the frame does not).
 - `encoder.AnimationEncoder` has no limits of its own: bound the frames
-  you give it (from the decoder's `Info()`: frames times canvas), stop at
-  your own budget with `Size()`, the bytes `Encode` would write now as an
+  you give it (frames times canvas, which `MaxTotalPixels` bounds for the
+  frames of an `AnimationDecoder`), stop at your own budget with
+  `Size()`, the bytes `Encode` would write now as an
   animation (for example once the output reaches the size of the
   original: serve that instead), check the length of what `Encode` wrote
   before you serve it, and give `AddFrameContext` and `EncodeContext` a

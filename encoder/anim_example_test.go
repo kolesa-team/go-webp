@@ -100,10 +100,6 @@ var (
 	errNoGain   = errors.New("no smaller than the original")
 )
 
-// outputBudget is the most pixels, frames times canvas, that the service
-// encodes for one request; the decoder's limits bound the input only.
-const outputBudget = 1 << 28
-
 // fit returns the size of a w x h picture scaled down to fit in a square
 // of side maxSide, or w x h if it fits.
 func fit(w, h, maxSide int) (int, int) {
@@ -163,6 +159,9 @@ func transcodeWebP(ctx context.Context, data []byte, maxSide int, out io.Writer)
 		// takes sides up to 16383.
 		return errTooLarge
 	}
+	// The limits bound the encoder's work too: MaxTotalPixels counts the
+	// frames times the larger of the canvas and the Scale output, and
+	// each frame the encoder takes is the output canvas.
 	a, err := d.Animation(&decoder.Options{Scale: scale, Limits: decoder.Limits{
 		MaxPixels: 4096 * 4096, MaxFrames: 2000, MaxTotalPixels: 1 << 28,
 	}})
@@ -173,9 +172,6 @@ func transcodeWebP(ctx context.Context, data []byte, maxSide int, out io.Writer)
 	}
 	defer a.Release()
 	in := a.Info()
-	if int64(in.FrameCount)*int64(in.Width)*int64(in.Height) > outputBudget {
-		return errTooLarge
-	}
 	encOpts, _ := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 75)
 	encOpts.Metadata = &utils.Metadata{ICCProfile: a.Metadata().ICCProfile}
 	enc, err := encoder.NewAnimationEncoder(in.Width, in.Height, encOpts, &encoder.AnimationOptions{

@@ -170,3 +170,42 @@ func TestTranscodeWebPStillGrows(t *testing.T) {
 		t.Errorf("transcodeWebP: %v, %d bytes written; want errNoGain and nothing written", err, out.Len())
 	}
 }
+
+// TestTranscodeWebPLimits checks that an animation past any of the
+// decoder's limits that transcodeWebP sets is refused as errTooLarge, not
+// with the decoder's *LimitError. The frames times the canvas are bounded
+// by MaxTotalPixels: 17 frames on a 4096x4096 canvas are past 1<<28.
+func TestTranscodeWebPLimits(t *testing.T) {
+	o, _ := encoder.NewLosslessEncoderOptions(encoder.PresetDefault, 6)
+	px := stillPayload(t, image.NewNRGBA(image.Rect(0, 0, 1, 1)), o)
+	frames := func(n int) []container.AnimFrame {
+		fs := make([]container.AnimFrame, n)
+		for i := range fs {
+			fs[i] = container.AnimFrame{X: int32(2 * (i % 2)), Width: 1, Height: 1, Duration: 100, Lossless: true, Image: px}
+		}
+		return fs
+	}
+	for _, c := range []struct {
+		limit decoder.Limit
+		a     *container.Animation
+	}{
+		{decoder.LimitFrames, &container.Animation{Width: 3, Height: 1, Frames: frames(2001)}},
+		{decoder.LimitPixels, &container.Animation{Width: 4097, Height: 4096, Frames: frames(2)}},
+		{decoder.LimitTotalPixels, &container.Animation{Width: 4096, Height: 4096, Frames: frames(17)}},
+	} {
+		data := writeAnimation(t, c.a)
+		// The premise: the decoder refuses the file for that limit.
+		d, err := decoder.NewDecoderBytes(data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = d.Animation(&decoder.Options{Limits: decoder.Limits{MaxPixels: 4096 * 4096, MaxFrames: 2000, MaxTotalPixels: 1 << 28}})
+		var le *decoder.LimitError
+		if !errors.As(err, &le) || le.Limit != c.limit {
+			t.Fatalf("%dx%d, %d frames: %v, want a *LimitError for %s", c.a.Width, c.a.Height, len(c.a.Frames), err, c.limit)
+		}
+		if err := transcodeWebP(context.Background(), data, 4096, io.Discard); !errors.Is(err, errTooLarge) {
+			t.Errorf("%dx%d, %d frames (past %s): %v, want errTooLarge", c.a.Width, c.a.Height, len(c.a.Frames), c.limit, err)
+		}
+	}
+}
