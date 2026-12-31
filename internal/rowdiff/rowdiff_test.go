@@ -436,7 +436,9 @@ func TestLossyLimits(t *testing.T) {
 
 // TestSetKernelForTest checks the kernel selection that other packages'
 // tests use: every name of Kernels selects its kernel and the restore
-// function brings back the previous one; other names panic.
+// function brings back the previous one; other names panic, "avx512"
+// among them, as there is no AVX-512 kernel (the AVX2 one serves that
+// level).
 func TestSetKernelForTest(t *testing.T) {
 	names := Kernels()
 	if names[0] != "go" {
@@ -456,15 +458,19 @@ func TestSetKernelForTest(t *testing.T) {
 			t.Errorf("after restoring %s: kernel %s, want %s", k, got, def)
 		}
 	}
-	defer func() {
-		if recover() == nil {
-			t.Error("SetKernelForTest(\"mmx\") did not panic")
-		}
-		if got := kernel(); got != def {
-			t.Errorf("after the panic: kernel %s, want %s", got, def)
-		}
-	}()
-	SetKernelForTest("mmx")
+	for _, name := range []string{"mmx", "avx512"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("SetKernelForTest(%q) did not panic", name)
+				}
+				if got := kernel(); got != def {
+					t.Errorf("after the panic of %s: kernel %s, want %s", name, got, def)
+				}
+			}()
+			SetKernelForTest(name)
+		}()
+	}
 }
 
 // FuzzAnimRowDiffMatchesGo runs every kernel of Lossy on a row made from
