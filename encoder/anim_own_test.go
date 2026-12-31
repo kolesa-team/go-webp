@@ -38,8 +38,10 @@ import (
 	"image/color"
 	"image/draw"
 	"io"
+	"math"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -542,5 +544,135 @@ func TestAnimationEncoderAlphaHelpers(t *testing.T) {
 	}
 	if g := runtime.NumGoroutine(); g > goroutines {
 		t.Errorf("%d goroutines, %d before the encoders", g, goroutines)
+	}
+}
+
+// TestAnimationEncoderAlphaHelperMemory checks what the alpha plane of a
+// lossy frame takes while AddFrame runs against its term in the peak of
+// the design (§4.6, §7.6): k x ~18 bytes per pixel of the rectangle, with
+// k = 2 with ThreadLevel (two candidate filters coded at once, each with
+// its own lossless working set, and from 256K pixels the 4 bytes per pixel
+// of the parallel match search in each) and k = 1 with LowMemory.
+//
+// A call is measured by what it allocates, with the pools empty before it
+// (SetBufferLimit(0), bufpool.Trim, and two collections, the second of
+// which empties the victim caches of the sync.Pools) and the collector
+// off during it, so that no memory is collected and reused within the
+// call: the measure is at least the peak of its heap. The alpha plane's
+// part is what a frame with alpha takes more than the same frame made
+// opaque, over the frames of two encoders: the most with ThreadLevel, an
+// upper bound, and the least on one goroutine (and on the one helper of
+// LowMemory), the working set itself. A goroutine sometimes takes more
+// than its working set: when it moves to another P between the Put and
+// the Get of a sync.Pool, it misses the object it put and allocates it
+// again (a table of 1 MB, seen in Docker). The test checks that
+//   - with ThreadLevel, it is at most 2 x (that on one goroutine plus the
+//     search) x 1.2;
+//   - with ThreadLevel and LowMemory, at most that on one goroutine x 1.2;
+//   - without -short, that on one goroutine grows by at most 18 x 1.25
+//     bytes per pixel from 288x240 to 600x480. It also has a part that
+//     does not grow with the area (about 2 MB at these sizes), which the
+//     formula leaves out.
+//
+// Skipped under race, whose allocations upset the measure.
+func TestAnimationEncoderAlphaHelperMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector's allocations")
+	}
+	defer workers.SetLimitForTest(workers.SetLimitForTest(4))
+	defer SetBufferLimit(SetBufferLimit(0))
+	// 69120 pixels, from minParallelAlphaPixels; 288000, from the
+	// parallel match search of the lossless encoder (1<<18 pixels,
+	// vp8lenc's minParallelPixels).
+	sizes := [][2]int{{288, 240}}
+	if !testing.Short() {
+		sizes = append(sizes, [2]int{600, 480})
+	}
+	// allocs returns the least and the most bytes that one AddFrame of
+	// frames allocates, over two encoders.
+	allocs := func(w, h int, o *Options, frames []*image.NRGBA) (least, most uint64) {
+		least = math.MaxUint64
+		for range 2 {
+			e, err := NewAnimationEncoder(w, h, o, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range frames {
+				bufpool.Trim()
+				runtime.GC()
+				runtime.GC()
+				var before, after runtime.MemStats
+				gc := debug.SetGCPercent(-1)
+				runtime.ReadMemStats(&before)
+				err := e.AddFrame(f, 30*time.Millisecond)
+				runtime.ReadMemStats(&after)
+				debug.SetGCPercent(gc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := after.TotalAlloc - before.TotalAlloc
+				least, most = min(least, n), max(most, n)
+			}
+			e.Release()
+		}
+		return least, most
+	}
+	oneGoroutine := make([]float64, len(sizes)) // bytes per pixel
+	for i, sz := range sizes {
+		w, h := sz[0], sz[1]
+		// Every frame changes every pixel: each one is coded whole.
+		withAlpha := determinismFrames(t, w, h, 3)
+		opaque := make([]*image.NRGBA, len(withAlpha))
+		for k, f := range withAlpha {
+			opaque[k] = cloneNRGBA(f)
+			for p := 3; p < len(opaque[k].Pix); p += 4 {
+				opaque[k].Pix[p] = 0xff
+			}
+		}
+		// alphaPart returns the least and the most bytes per pixel that
+		// the alpha plane adds, against the least of the opaque frames.
+		alphaPart := func(threads, lowMemory bool) (least, most float64) {
+			o, _ := NewLossyEncoderOptions(PresetDefault, 75)
+			o.ThreadLevel, o.LowMemory = threads, lowMemory
+			if i == 0 {
+				// What the first encode of the process sets up.
+				allocs(w, h, o, withAlpha[:1])
+			}
+			a0, a1 := allocs(w, h, o, withAlpha)
+			b, _ := allocs(w, h, o, opaque)
+			return (float64(a0) - float64(b)) / float64(w*h), (float64(a1) - float64(b)) / float64(w*h)
+		}
+		started := workers.Started()
+		seq, _ := alphaPart(false, false)
+		_, pair := alphaPart(true, false)
+		lowSeq, _ := alphaPart(false, true)
+		lowThreads, _ := alphaPart(true, true)
+		if workers.Started() == started {
+			t.Fatalf("%dx%d: no helper started", w, h)
+		}
+		search := 0.0
+		if w*h >= 1<<18 {
+			search = 4
+		}
+		t.Logf("%dx%d: the alpha plane takes %.1f bytes per pixel on one goroutine, %.1f with ThreadLevel; with LowMemory %.1f and %.1f",
+			w, h, seq, pair, lowSeq, lowThreads)
+		if limit := 2 * (seq + search) * 1.2; pair > limit {
+			t.Errorf("%dx%d: with ThreadLevel the alpha plane takes %.1f bytes per pixel, past 2 x (%.1f + %.0f) x 1.2 = %.1f",
+				w, h, pair, seq, search, limit)
+		}
+		if limit := lowSeq * 1.2; lowThreads > limit {
+			t.Errorf("%dx%d: with ThreadLevel and LowMemory the alpha plane takes %.1f bytes per pixel, past %.1f x 1.2 = %.1f",
+				w, h, lowThreads, lowSeq, limit)
+		}
+		oneGoroutine[i] = seq
+	}
+	if len(sizes) == 2 {
+		a0, a1 := float64(sizes[0][0]*sizes[0][1]), float64(sizes[1][0]*sizes[1][1])
+		perPixel := (oneGoroutine[1]*a1 - oneGoroutine[0]*a0) / (a1 - a0)
+		t.Logf("on one goroutine, %.1f bytes per pixel more, and %.2f MB that do not grow with the area", perPixel, (oneGoroutine[0]-perPixel)*a0/1e6)
+		if perPixel > 18*1.25 {
+			t.Errorf("on one goroutine the alpha plane takes %.1f bytes per pixel more from %dx%d to %dx%d, past 18 x 1.25",
+				perPixel, sizes[0][0], sizes[0][1], sizes[1][0], sizes[1][1])
+		}
 	}
 }
