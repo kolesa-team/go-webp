@@ -565,10 +565,17 @@ func TestAnimationEncoderAlphaHelpers(t *testing.T) {
 // LowMemory), the working set itself. A goroutine sometimes takes more
 // than its working set: when it moves to another P between the Put and
 // the Get of a sync.Pool, it misses the object it put and allocates it
-// again (a table of 1 MB, seen in Docker). The test checks that
+// again. That object is the lossless encoder's hash table of 1 MiB
+// (seen in Docker, and on GitHub's runners in most calls at 600x480).
+// So the two measures on one goroutine run with GOMAXPROCS 1, where there
+// is one P and no such miss. The two with helpers cannot: on one P a
+// helper could finish before the next one starts, and reuse what a second
+// working set should have allocated. Their bounds allow one miss instead.
+// The test checks that
 //   - with ThreadLevel, it is at most 2 x (that on one goroutine plus the
-//     search) x 1.2;
-//   - with ThreadLevel and LowMemory, at most that on one goroutine x 1.2;
+//     search) x 1.2, plus one miss;
+//   - with ThreadLevel and LowMemory, at most that on one goroutine with
+//     LowMemory x 1.2, plus one miss;
 //   - without -short, that on one goroutine grows by at most 18 x 1.25
 //     bytes per pixel from 288x240 to 600x480. It also has a part that
 //     does not grow with the area (about 2 MB at these sizes), which the
@@ -643,9 +650,11 @@ func TestAnimationEncoderAlphaHelperMemory(t *testing.T) {
 			return (float64(a0) - float64(b)) / float64(w*h), (float64(a1) - float64(b)) / float64(w*h)
 		}
 		started := workers.Started()
+		procs := runtime.GOMAXPROCS(1)
 		seq, _ := alphaPart(false, false)
-		_, pair := alphaPart(true, false)
 		lowSeq, _ := alphaPart(false, true)
+		runtime.GOMAXPROCS(procs)
+		_, pair := alphaPart(true, false)
 		lowThreads, _ := alphaPart(true, true)
 		if workers.Started() == started {
 			t.Fatalf("%dx%d: no helper started", w, h)
@@ -654,15 +663,18 @@ func TestAnimationEncoderAlphaHelperMemory(t *testing.T) {
 		if w*h >= 1<<18 {
 			search = 4
 		}
+		// One miss of the hash table (vp8lenc's hashTablePool: 1<<18
+		// int32s), in bytes per pixel.
+		miss := float64(1<<20) / float64(w*h)
 		t.Logf("%dx%d: the alpha plane takes %.1f bytes per pixel on one goroutine, %.1f with ThreadLevel; with LowMemory %.1f and %.1f",
 			w, h, seq, pair, lowSeq, lowThreads)
-		if limit := 2 * (seq + search) * 1.2; pair > limit {
-			t.Errorf("%dx%d: with ThreadLevel the alpha plane takes %.1f bytes per pixel, past 2 x (%.1f + %.0f) x 1.2 = %.1f",
-				w, h, pair, seq, search, limit)
+		if limit := 2*(seq+search)*1.2 + miss; pair > limit {
+			t.Errorf("%dx%d: with ThreadLevel the alpha plane takes %.1f bytes per pixel, past 2 x (%.1f + %.0f) x 1.2 + %.1f = %.1f",
+				w, h, pair, seq, search, miss, limit)
 		}
-		if limit := lowSeq * 1.2; lowThreads > limit {
-			t.Errorf("%dx%d: with ThreadLevel and LowMemory the alpha plane takes %.1f bytes per pixel, past %.1f x 1.2 = %.1f",
-				w, h, lowThreads, lowSeq, limit)
+		if limit := lowSeq*1.2 + miss; lowThreads > limit {
+			t.Errorf("%dx%d: with ThreadLevel and LowMemory the alpha plane takes %.1f bytes per pixel, past %.1f x 1.2 + %.1f = %.1f",
+				w, h, lowThreads, lowSeq, miss, limit)
 		}
 		oneGoroutine[i] = seq
 	}
