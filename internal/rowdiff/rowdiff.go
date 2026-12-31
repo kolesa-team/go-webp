@@ -28,11 +28,11 @@
 // 16% of a steady lossy fade frame, in an arm64 profile of the Go code
 // before these kernels. So Lossy has SIMD kernels: NEON on arm64, SSE4.1
 // and AVX2 on amd64 (an AVX-512 machine runs the AVX2 one). Each one
-// gives the results of the Go code, lossyGo, for every input. The other part of the search that shows in
-// profiles is the exact compare it starts with, bytes.Equal (memequal) in
-// the encoder over the rows that did not change: about 36% of a steady
-// lossy sprite frame in the same kind of profile. That compare stays as
-// it is.
+// gives the results of the Go code, lossyGo, for every input. The
+// other part of the search that shows in profiles is the exact compare
+// it starts with, bytes.Equal (memequal) in the encoder over the rows
+// that did not change: about 36% of a steady lossy sprite frame in the
+// same kind of profile. That compare stays as it is.
 package rowdiff
 
 // Algorithm adapted from libwebp (BSD-3-Clause): src/mux/anim_encode.c
