@@ -160,7 +160,8 @@ func gifLikeClip(t *testing.T) sizeClip {
 
 // sizeClips returns the inputs of the size table: the prototype corpus of
 // the design (§7.5, 480 x 320), the animated fixtures of package decoder
-// (as AnimationDecoder composes them), and gifLikeClip.
+// but gif_ticker.webp (as AnimationDecoder composes them), and
+// gifLikeClip.
 func sizeClips(t *testing.T) []sizeClip {
 	t.Helper()
 	bg := corpusBackground(t, 480, 320)
@@ -187,6 +188,12 @@ func sizeClips(t *testing.T) []sizeClip {
 	for _, f := range files {
 		if strings.HasPrefix(filepath.Base(f), "craft_") {
 			continue // malformed on purpose
+		}
+		if filepath.Base(f) == "gif_ticker.webp" {
+			// A 480x40 fixture for the decoder's blend benchmark
+			// (BenchmarkAnimationDecoder/ticker480x40), not one of the
+			// small clips that the table's fixtures row sums.
+			continue
 		}
 		data, err := os.ReadFile(f)
 		if err != nil {

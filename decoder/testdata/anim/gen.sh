@@ -20,6 +20,11 @@
 #             lossy, lossless and mixed frames; spr_clear_opaque_* have
 #             no alpha flag and a transparent canvas around frame 1
 #   gif_lossy gif2webp
+#   gif_ticker
+#             gif2webp, lossless: a 480x40 text ticker, whose frames
+#             blend with alphas of 0 and 255 in runs of about 4 pixels
+#             (the select-only blocks of the SIMD blend kernels;
+#             BenchmarkAnimationDecoder/ticker480x40)
 #   craft_*   craft: malformed and unusual files (see craft/main.go)
 # The intermediate files stay in a temporary directory.
 #
@@ -134,6 +139,7 @@ img2webp -lossy clear_box0.png clear_box1.png -o ../spr_clear_opaque_lossy.webp
 img2webp -lossless clear_box0.png clear_box1.png -o ../spr_clear_opaque_lossless.webp
 
 gif2webp -quiet -lossy -q 60 anim.gif -o ../gif_lossy.webp
+gif2webp -quiet ticker.gif -o ../gif_ticker.webp
 
 (cd "$here" && go run ./craft "$tmp")
 
@@ -145,7 +151,7 @@ for f in \
 	craft_vp8l_alpha_hint_off craft_vp8l_alpha_hint_off_sub \
 	craft_vp8l_garbage_frame1 craft_vp8l_garbage_frame2 \
 	craft_vp8x_alpha_flag_off craft_zero_frames \
-	gif_lossy \
+	gif_lossy gif_ticker \
 	mux_bg_then_fa mux_blend_over_opaque mux_blend_translucent \
 	mux_durations_loop_bg mux_findblendrange mux_keyframe_chain \
 	mux_keyframe_dispose mux_keyframe_full mux_odd_offsets mux_wide_lossy \

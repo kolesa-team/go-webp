@@ -303,8 +303,8 @@ func decodeIdentityRun(t *testing.T, h hash.Hash, name string, data []byte, o *O
 // flipped, which declares a canvas of 356518912 pixels, with a
 // *LimitError (VP8_STATUS_OUT_OF_MEMORY) before the demuxer runs. The
 // hashes of the still pictures are those of 8f8f3bc; those of
-// mux_keyframe_chain.webp and spr_clear_opaque_*.webp, fixtures added
-// later, are those of their posters when they were added.
+// mux_keyframe_chain.webp, spr_clear_opaque_*.webp and gif_ticker.webp,
+// fixtures added later, are those of their posters when they were added.
 var decodeIdentity = map[string]string{
 	"decoder/testdata/alpha_bomb_vp8_truncated.webp":            "11b26fdadff761b6",
 	"decoder/testdata/alpha_truncated_both.webp":                "56a8693cdfa32c91",
@@ -324,6 +324,7 @@ var decodeIdentity = map[string]string{
 	"decoder/testdata/anim/craft_vp8x_alpha_flag_off.webp":      "8e057fa1dc13c4fa",
 	"decoder/testdata/anim/craft_zero_frames.webp":              "bebe86defb2dc3c6",
 	"decoder/testdata/anim/gif_lossy.webp":                      "4caa4944bfc82e0f",
+	"decoder/testdata/anim/gif_ticker.webp":                     "f41f1e313868ce61",
 	"decoder/testdata/anim/mux_bg_then_fa.webp":                 "120521c13a26f983",
 	"decoder/testdata/anim/mux_blend_over_opaque.webp":          "3ebf5adf1b5bdeab",
 	"decoder/testdata/anim/mux_blend_translucent.webp":          "cfd7ed200791e974",

@@ -1941,8 +1941,11 @@ func animBenchFile(t testing.TB, w, h, n int, lossless bool) []byte {
 
 // BenchmarkAnimationDecoder measures AnimationDecoder as a whole, from
 // Animation to io.EOF, on animations of lossy frames, of lossless
-// frames, of frames that blend (animBlendBench), and on all the fixtures
-// that libwebp decodes to the end, reporting the time and the
+// frames, of frames that blend (animBlendBench), of a GIF conversion
+// whose frames blend with alphas of only 0 and 255 in runs of about 4
+// pixels (gif_ticker.webp, the select-only blocks of the SIMD blend
+// kernels), and on all the fixtures that libwebp decodes to the end but
+// the ticker, which has its own row, reporting the time and the
 // allocations per frame: the baseline of the keep rule of SIMD kernels
 // (the first level 5% of the whole operation faster than Go, each higher
 // one 1% faster than the level below). ANIM_BENCH_BLEND names the kernel
@@ -1958,7 +1961,7 @@ func BenchmarkAnimationDecoder(b *testing.B) {
 	}
 	var fixtures [][]byte
 	for _, e := range readAnimManifest(b) {
-		if e.ErrFrame == animNoError {
+		if e.ErrFrame == animNoError && e.Name != "gif_ticker.webp" {
 			fixtures = append(fixtures, readPath(b, filepath.Join(animDir, e.Name)))
 		}
 	}
@@ -1970,6 +1973,7 @@ func BenchmarkAnimationDecoder(b *testing.B) {
 		{"lossy640x480", [][]byte{animBenchFile(b, 640, 480, 8, false)}, Options{}},
 		{"lossless640x480", [][]byte{animBenchFile(b, 640, 480, 8, true)}, Options{}},
 		{"blend480x360", [][]byte{animBlendBench(b)}, Options{}},
+		{"ticker480x40", [][]byte{readPath(b, filepath.Join(animDir, "gif_ticker.webp"))}, Options{}},
 		{"fixtures", fixtures, Options{}},
 		{"lossy640x480/scale", [][]byte{animBenchFile(b, 640, 480, 8, false)}, Options{Scale: image.Rect(0, 0, 320, 240)}},
 	} {

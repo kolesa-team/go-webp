@@ -20,19 +20,21 @@
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 // Command gen writes the source pictures of the animated WebP fixtures (PNG
-// frames and a GIF) to the directory given as its argument; gen.sh encodes
-// them with the libwebp 1.6.0 tools. Everything is computed with integers
-// (and one correctly rounded square root of an integer), so the pictures
-// are the same on every machine.
+// frames and two GIFs) to the directory given as its argument; gen.sh
+// encodes them with the libwebp 1.6.0 tools. Everything is computed with
+// integers (and one correctly rounded square root of an integer), so the
+// pictures are the same on every machine.
 package main
 
 import (
 	"image"
 	"image/color"
 	"image/color/palette"
+	"image/draw"
 	"image/gif"
 	"image/png"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -65,6 +67,7 @@ func main() {
 	save(dir, "clear_box0.png", clearBox(20, 12, color.NRGBA{200, 40, 40, 255}))
 	save(dir, "clear_box1.png", clearBox(24, 16, color.NRGBA{40, 200, 40, 255}))
 	saveGIF(dir, "anim.gif")
+	saveTicker(dir, "ticker.gif")
 }
 
 func fail(err error) {
@@ -242,6 +245,66 @@ func saveGIF(dir, name string) {
 	}
 	g.LoopCount = 3
 	g.Config = image.Config{ColorModel: pal, Width: 50, Height: 40}
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		fail(err)
+	}
+	if err := gif.EncodeAll(f, &g); err != nil {
+		fail(err)
+	}
+	if err := f.Close(); err != nil {
+		fail(err)
+	}
+}
+
+// saveTicker writes a 480x40 GIF of 60 frames, a text ticker: 40 random
+// 5x7 glyphs, scaled 4 times, scroll left by 2 pixels a frame over a
+// plain background, in the Plan 9 palette (a global colour table). gif2webp
+// makes the pixels that did not change transparent, so the frames blend
+// over rows the width of the canvas with alphas of only 0 and 255, in runs
+// of about 4 pixels.
+func saveTicker(dir, name string) {
+	const w, h, n = 480, 40, 60
+	r := rand.New(rand.NewPCG(3, 4))
+	glyphs := make([][7]uint8, 26)
+	for i := range glyphs {
+		for j := range 7 {
+			glyphs[i][j] = uint8(r.IntN(32))
+		}
+	}
+	text := make([]int, 40)
+	for i := range text {
+		text[i] = r.IntN(26)
+	}
+	pal := palette.Plan9
+	var g gif.GIF
+	for f := range n {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(img, img.Rect, image.NewUniform(color.RGBA{255, 255, 240, 255}), image.Point{}, draw.Src)
+		for i, gi := range text {
+			gx := i*24 - 2*f
+			for gy := range 7 {
+				for b := range 5 {
+					if glyphs[gi][gy]>>uint(4-b)&1 == 0 {
+						continue
+					}
+					for yy := range 4 {
+						for xx := range 4 {
+							x, y := gx+4*b+xx, 6+4*gy+yy
+							if x >= 0 && x < w {
+								img.SetRGBA(x, y, color.RGBA{10, 10, 80, 255})
+							}
+						}
+					}
+				}
+			}
+		}
+		p := image.NewPaletted(img.Rect, pal)
+		draw.Draw(p, img.Rect, img, image.Point{}, draw.Src)
+		g.Image = append(g.Image, p)
+		g.Delay = append(g.Delay, 4)
+	}
+	g.Config = image.Config{ColorModel: color.Palette(pal), Width: w, Height: h}
 	f, err := os.Create(filepath.Join(dir, name))
 	if err != nil {
 		fail(err)
