@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# campaign.sh runs one fuzz campaign of at most 24 hours on a dedicated
-# machine (Linux, macOS, or Windows in Git Bash, the bash of Git for
-# Windows; any architecture Go runs on). It is the release gate of
-# go-webp: before a release is tagged, one campaign over the final code of
-# the release branch, covering every fuzz target, must end without a new
-# failure. The Fuzz workflow (.github/workflows/fuzz.yml) has no schedule,
-# as the Actions budget cannot carry one; it fuzzes by hand only.
+# campaign.sh runs one fuzz campaign on a dedicated machine, for at most
+# the time the machine is lent for (24 hours unless -m says more), on
+# Linux, macOS, or Windows in Git Bash, the bash of Git for Windows, and
+# any architecture Go runs on. It is the release gate of go-webp: before
+# a release is tagged, one campaign over the final code of the release
+# branch, covering every fuzz target, must end without a new failure. The
+# Fuzz workflow (.github/workflows/fuzz.yml) has no schedule, as the
+# Actions budget cannot carry one; it fuzzes by hand only.
 #
 # Usage:
 #
 #	.github/fuzz/campaign.sh -d duration -o dir [options]
 #
 #   -d duration  wall-clock time of the whole campaign: 21h, 90m, 1h30m,
-#                3600s or 3600; at most 24h, anything longer is refused
+#                3600s or 3600; at most the machine's time (-m), anything
+#                longer is refused
 #   -o dir       output directory, outside the checkout (created if need
 #                be). Running the script again with the same directory
 #                resumes the campaign
@@ -29,13 +31,18 @@
 #                least (default 4)
 #   -s dir       start the corpora from those in dir: an earlier campaign's
 #                output directory, or a fuzz cache, $(go env GOCACHE)/fuzz
+#   -m duration  the time the machine is lent for (default 24h), which
+#                bounds this campaign and the ones it continues together
 #   -n           print the plan and exit, without writing anything
 #
-# The machine is lent for 24 hours in all, so the 24 hours bound every
-# campaign on it together. A campaign started with -s from an earlier
-# campaign's output directory counts the duration of that campaign, and of
-# the ones it continued, in full (they can still be resumed), and refuses a
-# -d that would take the sum past 24 hours.
+# The machine is lent for a time, 24 hours unless -m gives another, and
+# that time bounds every campaign on it together. A campaign started with
+# -s from an earlier campaign's output directory counts the duration of
+# that campaign, and of the ones it continued, in full (they can still be
+# resumed), keeps their -m unless given one, and refuses a -d that would
+# take the sum past the machine's time. The gate needs one campaign of
+# 21 to 24 hours; a machine lent for longer (-m 72h) can run a longer one,
+# or more after it.
 #
 # The targets are those targets.sh lists for this machine's GOOS, GOARCH
 # and cgo setting: the copy in the checkout being fuzzed, else the one next
@@ -127,9 +134,9 @@
 #	.github/fuzz/campaign.sh -C ../release -n -d 21h -o ~/fuzz-v2.3.0 -p 10
 #	.github/fuzz/campaign.sh -C ../release -d 21h -o ~/fuzz-v2.3.0 -p 10
 #
-# 21h, not 24h: the machine is lent for 24 hours in all, and the rest of
-# the day is for the setup, the replay of the corpus and a re-run of the
-# targets a fix touches. Keep the corpus for the next campaigns:
+# 21h, not 24h: on a machine lent for 24 hours in all, the rest of the day
+# is for the setup, the replay of the corpus and a re-run of the targets a
+# fix touches. Keep the corpus for the next campaigns:
 #
 #	tar -C ~/fuzz-v2.3.0/gocache -czf ~/corpus-v2.3.0.tgz fuzz
 #
@@ -179,7 +186,7 @@ set -u -o pipefail
 # clock to read in a subshell that a Ctrl-C could kill). The setup counts.
 SECONDS=0
 
-readonly MAX_SECONDS=86400 # 24 hours: the longest campaign allowed
+readonly MACHINE_DEFAULT=86400 # 24 hours: the machine's time without -m
 readonly TICK=2            # seconds between two looks at the jobs
 readonly MIN_FUZZ=5        # the shortest fuzzing time a job is started for
 readonly OVERHEAD_GUESS=30 # seconds a job spends besides fuzzing, until measured;
@@ -229,7 +236,7 @@ say() {
 
 usage() {
   printf 'usage: %s -d duration -o dir [-C dir] [-t core|all] [-c percent] [-p percent]\n' "${prog}" >&2
-  printf '       [-f regexp] [-j cores] [-w workers] [-s dir] [-n]\n' >&2
+  printf '       [-f regexp] [-j cores] [-w workers] [-s dir] [-m duration] [-n]\n' >&2
   printf 'See the comment at the top of %s.\n' "$0" >&2
   exit 2
 }
@@ -327,9 +334,9 @@ parse_log() {
 
 # ---- Options.
 
-opt_d='' opt_o='' opt_C='' opt_t='' opt_c='' opt_p='' opt_f='' opt_j='' opt_w='' opt_s=''
+opt_d='' opt_o='' opt_C='' opt_t='' opt_c='' opt_p='' opt_f='' opt_j='' opt_w='' opt_s='' opt_m=''
 dry=false
-while getopts ':d:o:C:t:c:p:f:j:w:s:nh' opt; do
+while getopts ':d:o:C:t:c:p:f:j:w:s:m:nh' opt; do
   case ${opt} in
     d) opt_d=${OPTARG} ;;
     o) opt_o=${OPTARG} ;;
@@ -341,6 +348,7 @@ while getopts ':d:o:C:t:c:p:f:j:w:s:nh' opt; do
     j) opt_j=${OPTARG} ;;
     w) opt_w=${OPTARG} ;;
     s) opt_s=${OPTARG} ;;
+    m) opt_m=${OPTARG} ;;
     n) dry=true ;;
     *) usage ;;
   esac
@@ -421,9 +429,15 @@ if [[ ${conf_exists} == true && ${dry} == false ]]; then
   COMMIT=$(conf_get commit)
   PRIOR=$(conf_get prior)
   [[ ${PRIOR} =~ ^[0-9]+$ ]] || PRIOR=0
+  MACHINE=$(conf_get machine)
+  [[ ${MACHINE} =~ ^[0-9]+$ ]] || MACHINE=${MACHINE_DEFAULT}
   if [[ -n ${opt_d} ]]; then
     d=$(parse_duration "${opt_d}") || die "invalid duration ${opt_d}"
     check_same -d "${d}s" "${DURATION}s"
+  fi
+  if [[ -n ${opt_m} ]]; then
+    m=$(parse_duration "${opt_m}") || die "invalid duration ${opt_m}"
+    check_same -m "${m}s" "${MACHINE}s"
   fi
   check_same -t "${opt_t}" "${TIER}"
   check_same -c "${opt_c}" "${CORE_PCT}"
@@ -439,13 +453,22 @@ if [[ ${conf_exists} == true && ${dry} == false ]]; then
     die "-s seeds a new campaign only; ${OUT} holds one already"
   fi
 else
-  [[ -n ${opt_d} ]] || die 'give the duration with -d (at most 24h)'
+  [[ -n ${opt_d} ]] || die 'give the duration with -d (at most 24h, or the time given with -m)'
   DURATION=$(parse_duration "${opt_d}") || die "invalid duration ${opt_d} (examples: 24h, 90m, 1h30m, 3600)"
-  if [[ ${DURATION} -gt ${MAX_SECONDS} ]]; then
-    die "a campaign runs at most 24h (${MAX_SECONDS} s), not ${opt_d}: the dedicated machine is lent for a day at most"
-  fi
   if [[ ${DURATION} -lt 10 ]]; then
     die "a duration of ${opt_d} is too short"
+  fi
+  # The machine's time: -m, else that of the campaign continued, else 24h.
+  MACHINE=
+  if [[ -n ${opt_m} ]]; then
+    MACHINE=$(parse_duration "${opt_m}") || die "invalid duration ${opt_m} for -m (examples: 24h, 72h, 3600)"
+    [[ ${MACHINE} -gt 0 ]] || die "-m ${opt_m} gives the machine no time"
+  elif [[ -n ${opt_s} && -f ${opt_s}/campaign.conf ]]; then
+    MACHINE=$(sed -n 's/^machine=//p' "${opt_s}/campaign.conf" | head -n 1)
+  fi
+  [[ ${MACHINE} =~ ^[0-9]+$ ]] || MACHINE=${MACHINE_DEFAULT}
+  if [[ ${DURATION} -gt ${MACHINE} ]]; then
+    die "a campaign runs at most the time the machine is lent for, ${MACHINE} s (24h unless -m gives another), not ${opt_d}: give -m if it is lent for longer"
   fi
   # The corpora to start from: an earlier campaign's, or a fuzz cache.
   SEED=
@@ -457,7 +480,7 @@ else
     [[ -d ${SEED} ]] || die "no corpus in ${opt_s}"
   fi
   # The campaigns this one continues: their durations count against the
-  # machine's 24 hours too.
+  # machine's time too.
   PRIOR=0
   if [[ -n ${opt_s} && -f ${opt_s}/campaign.conf ]]; then
     p_duration=$(sed -n 's/^duration=//p' "${opt_s}/campaign.conf" | head -n 1)
@@ -466,11 +489,11 @@ else
     [[ ${p_prior} =~ ^[0-9]+$ ]] || p_prior=0
     PRIOR=$((p_prior + p_duration))
   fi
-  if [[ $((PRIOR + DURATION)) -gt ${MAX_SECONDS} ]]; then
-    if [[ ${PRIOR} -ge ${MAX_SECONDS} ]]; then
-      die "${opt_s} and the campaigns it continues have planned all of the machine's 24h (${PRIOR} s): no time is left for another"
+  if [[ $((PRIOR + DURATION)) -gt ${MACHINE} ]]; then
+    if [[ ${PRIOR} -ge ${MACHINE} ]]; then
+      die "${opt_s} and the campaigns it continues have planned all of the machine's ${MACHINE} s (${PRIOR} s): no time is left for another (-m gives the machine more)"
     fi
-    die "${opt_s} and the campaigns it continues have planned ${PRIOR} s of the machine's 24h: -d may be at most $((MAX_SECONDS - PRIOR)) s, not ${opt_d}"
+    die "${opt_s} and the campaigns it continues have planned ${PRIOR} s of the machine's ${MACHINE} s: -d may be at most $((MACHINE - PRIOR)) s, not ${opt_d}"
   fi
   TIER=${opt_t:-all}
   case ${TIER} in
@@ -963,6 +986,7 @@ if [[ ${conf_exists} == false ]]; then
     echo "module=${MODULE}"
     echo "commit=${HEAD}"
     echo "prior=${PRIOR}"
+    echo "machine=${MACHINE}"
     echo "started=${started}"
   } > "${OUT}/campaign.conf.tmp" || die "cannot write ${OUT}/campaign.conf"
   mv "${OUT}/campaign.conf.tmp" "${OUT}/campaign.conf" || die "cannot write ${OUT}/campaign.conf"
@@ -1414,7 +1438,9 @@ write_summary() {
     echo "- SIMD: ${simd}"
     echo "- Plan: tier ${TIER} (core ${CORE_PCT}%), purego ${PUREGO_PCT}%${FILTER:+, targets matching \`${FILTER}\`}; ${DURATION} s"
     if [[ ${PRIOR} -gt 0 ]]; then
-      echo "- Continues earlier campaigns of ${PRIOR} s on this machine (-s): $((PRIOR + DURATION)) s of its 24 hours in all"
+      echo "- Continues earlier campaigns of ${PRIOR} s on this machine (-s): $((PRIOR + DURATION)) s of its ${MACHINE} s in all"
+    elif [[ ${MACHINE} -ne ${MACHINE_DEFAULT} ]]; then
+      echo "- The machine is lent for ${MACHINE} s (-m)"
     fi
     echo "- Time used: ${used} s of ${DURATION} s; fuzzed ${total_fuzz} s in all jobs, ${total_execs} executions"
     echo "- Result: **${verdict}**"
