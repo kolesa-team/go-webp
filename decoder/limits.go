@@ -30,7 +30,8 @@ import (
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
-// ErrLimitExceeded is matched (errors.Is) by a *LimitError (since v2.3.0).
+// ErrLimitExceeded is matched (errors.Is) by a *LimitError and by the
+// errors of the decode calls that wrap one (since v2.3.0).
 var ErrLimitExceeded = errors.New("decoder: input exceeds a limit")
 
 // Limit names a field of Limits (since v2.3.0).
