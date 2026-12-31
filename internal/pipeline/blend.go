@@ -46,8 +46,9 @@ import (
 
 // BlendKernels returns the names of the kernels of the blending of
 // animation frames that this machine can run: "go" first, the default
-// last ("sse41", "avx2" and "avx512" on amd64, "neon" on arm64; only "go"
-// with the purego tag and on other architectures).
+// last ("sse41" and "avx2" on amd64, where the AVX2 kernel also serves
+// AVX-512 machines; "neon" on arm64; only "go" with the purego tag and on
+// other architectures).
 func BlendKernels() []string { return blendKernels() }
 
 // SetBlendKernelForTest selects the blending kernel named name, one of

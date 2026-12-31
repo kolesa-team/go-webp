@@ -23,8 +23,8 @@
 
 #include "textflag.h"
 
-// SSE4.1, AVX2 and AVX-512 kernels of blendRowNonPremult, the blending of
-// an animation frame over its canvas. Algorithm adapted from libwebp
+// SSE4.1 and AVX2 kernels of blendRowNonPremult, the blending of an
+// animation frame over its canvas. Algorithm adapted from libwebp
 // (BSD-3-Clause): src/demux/anim_decode.c (BlendPixelRowNonPremult,
 // BlendPixelNonPremult), bit-exact with blendRowNonPremultGo; blend.go
 // explains the arithmetic (blendScale and blendDiv16), which
@@ -48,8 +48,8 @@
 // Blocks whose source alphas are all 255 or all 0 are copied or skipped
 // without arithmetic.
 //
-// The SSE4.1 kernel uses legacy SSE encodings only; the AVX2 and AVX-512
-// ones use VEX and EVEX encodings only and end with VZEROUPPER.
+// The SSE4.1 kernel uses legacy SSE encodings only; the AVX2 one uses VEX
+// encodings only and ends with VZEROUPPER.
 
 // PSHUFB masks broadcasting the low word of dwords 0 and 1 (blendLo),
 // their high word (blendLoH), and those of dwords 2 and 3 (blendHi,
@@ -330,127 +330,5 @@ avx2_next:
 	VMOVDQU Y6, (R8)
 
 avx2_done:
-	VZEROUPPER
-	RET
-
-// BLEND16_AVX512 is BLEND8_AVX2 on the 16 pixels in Z1 and Z2, into Z6,
-// with Z3 = sa and K2 = (sa == 255) (the caller computes them), Z8 =
-// blendAlpha, Z13 = blendF24, Z14 = blend256, Z15 = 0 and Z16-Z19 =
-// blendLo, blendLoH, blendHi, blendHiH. Z5 = dfa, Z4 = ba, Z7 = scale.
-// Clobbers Z4-Z7, Z9-Z11. The pixels whose source alpha is 0 get a
-// garbage value in Z6: the store, masked by K1 (sa != 0), drops them.
-// VPTERNLOGD $0xd8 takes the alpha bytes (blendAlpha) from Z4 and the rest
-// from Z6.
-#define BLEND16_AVX512 \
-	VPSRLD     $24, Z2, Z4 \
-	VPSUBD     Z3, Z14, Z5 \
-	VPMULLW    Z4, Z5, Z5 \
-	VPSRLD     $8, Z5, Z5 \
-	VPADDD     Z5, Z3, Z4 \
-	VCVTDQ2PS  Z4, Z9 \
-	VDIVPS     Z9, Z13, Z9 \
-	VCVTTPS2DQ Z9, Z7 \
-	VPUNPCKLBW Z15, Z1, Z6 \
-	VPSHUFB    Z16, Z3, Z9 \
-	VPMULLW    Z9, Z6, Z6 \
-	VPUNPCKLBW Z15, Z2, Z9 \
-	VPSHUFB    Z16, Z5, Z10 \
-	VPMULLW    Z10, Z9, Z9 \
-	VPADDW     Z9, Z6, Z6 \
-	VPSHUFB    Z16, Z7, Z9 \
-	VPMULHUW   Z9, Z6, Z9 \
-	VPSHUFB    Z17, Z7, Z10 \
-	VPMULLW    Z10, Z6, Z6 \
-	VPADDW     Z9, Z6, Z6 \
-	VPSRLW     $8, Z6, Z6 \
-	VPUNPCKHBW Z15, Z1, Z11 \
-	VPSHUFB    Z18, Z3, Z9 \
-	VPMULLW    Z9, Z11, Z11 \
-	VPUNPCKHBW Z15, Z2, Z9 \
-	VPSHUFB    Z18, Z5, Z10 \
-	VPMULLW    Z10, Z9, Z9 \
-	VPADDW     Z9, Z11, Z11 \
-	VPSHUFB    Z18, Z7, Z9 \
-	VPMULHUW   Z9, Z11, Z9 \
-	VPSHUFB    Z19, Z7, Z10 \
-	VPMULLW    Z10, Z11, Z11 \
-	VPADDW     Z9, Z11, Z11 \
-	VPSRLW     $8, Z11, Z11 \
-	VPACKUSWB  Z11, Z6, Z6 \
-	VPSLLD     $24, Z4, Z4 \
-	VPTERNLOGD $0xd8, Z8, Z4, Z6 \
-	VMOVDQU32  Z1, K2, Z6
-
-// func blendRowAVX512(dst, src *byte, n int)
-//
-// blendRowSSE41 for n >= 1, sixteen pixels at a time; the last block, if
-// not whole, loads and stores under a mask of its pixels (AVX-512 masked
-// loads do not fault on the bytes they skip). The pixels past the end
-// load as 0, transparent, so K1 excludes them from the store.
-//
-// DI dst, SI src, CX whole blocks left, DX the pixels of the last block.
-// Z20 = 255 per dword.
-TEXT ·blendRowAVX512(SB), NOSPLIT, $0-24
-	MOVQ            dst+0(FP), DI
-	MOVQ            src+8(FP), SI
-	MOVQ            n+16(FP), CX
-	MOVL            $0xff000000, AX
-	VPBROADCASTD    AX, Z8
-	MOVL            $0x4b800000, AX
-	VPBROADCASTD    AX, Z13
-	MOVL            $256, AX
-	VPBROADCASTD    AX, Z14
-	MOVL            $255, AX
-	VPBROADCASTD    AX, Z20
-	VPXORD          Z15, Z15, Z15
-	VBROADCASTI32X4 blendLo<>(SB), Z16
-	VBROADCASTI32X4 blendLoH<>(SB), Z17
-	VBROADCASTI32X4 blendHi<>(SB), Z18
-	VBROADCASTI32X4 blendHiH<>(SB), Z19
-	MOVQ            CX, DX
-	ANDQ            $15, DX
-	SHRQ            $4, CX
-	JZ              z_tail
-
-z_loop:
-	VMOVDQU32 (SI), Z1
-	VPTESTMD  Z8, Z1, K1
-	KORTESTW  K1, K1
-	JEQ       z_next
-	VPSRLD    $24, Z1, Z3
-	VPCMPEQD  Z20, Z3, K2
-	KORTESTW  K2, K2
-	JCS       z_opaque
-	VMOVDQU32 (DI), Z2
-	BLEND16_AVX512
-	VMOVDQU32 Z6, K1, (DI)
-	JMP       z_next
-
-z_opaque:
-	VMOVDQU32 Z1, (DI)
-
-z_next:
-	ADDQ $64, SI
-	ADDQ $64, DI
-	DECQ CX
-	JNZ  z_loop
-
-z_tail:
-	TESTQ       DX, DX
-	JZ          z_done
-	MOVL        DX, CX
-	MOVL        $1, AX
-	SHLL        CX, AX
-	DECL        AX
-	KMOVW       AX, K3
-	VMOVDQU32.Z (SI), K3, Z1
-	VMOVDQU32.Z (DI), K3, Z2
-	VPTESTMD    Z8, Z1, K1
-	VPSRLD      $24, Z1, Z3
-	VPCMPEQD    Z20, Z3, K2
-	BLEND16_AVX512
-	VMOVDQU32   Z6, K1, (DI)
-
-z_done:
 	VZEROUPPER
 	RET

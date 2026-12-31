@@ -24,7 +24,10 @@ package pipeline
 import (
 	"bytes"
 	"math/rand"
+	"runtime"
 	"testing"
+
+	"github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 )
 
 // Tests of the SIMD kernels of the blending of animation frames, at every
@@ -77,7 +80,7 @@ func blendExhaustiveRows(src, dst []byte, sa, da byte) {
 // splits its rows of 256 pixels into two calls, of 121 = 7*16+9 and 135 =
 // 8*16+7 pixels: neither is a whole number of blocks of any kernel (16, 8
 // or 4 pixels), so each call ends in the kernel's partial last block (the
-// stash of NEON, SSE4.1 and AVX2, the masked tail of AVX-512).
+// stash of NEON, SSE4.1 and AVX2).
 const blendExhaustiveSplit = 121
 
 // TestBlendKernelsExhaustive runs every kernel against the Go kernel on
@@ -198,7 +201,9 @@ func TestBlendKernelsMatchGo(t *testing.T) {
 
 // TestSetBlendKernelForTest checks the kernel selection that other
 // packages' tests use: every name of BlendKernels selects its kernel and
-// the restore function brings back the previous one; other names panic.
+// the restore function brings back the previous one; other names panic,
+// "avx512" among them, as there is no AVX-512 kernel (the AVX2 one serves
+// that level).
 func TestSetBlendKernelForTest(t *testing.T) {
 	names := BlendKernels()
 	if names[0] != "go" {
@@ -208,6 +213,7 @@ func TestSetBlendKernelForTest(t *testing.T) {
 	if def != names[len(names)-1] {
 		t.Fatalf("default kernel %s, want the last of %v", def, names)
 	}
+	t.Logf("%s, cpuinfo.Max %v: kernels %v, default %s", runtime.GOARCH, cpuinfo.Max, names, def)
 	for _, k := range names {
 		restore := SetBlendKernelForTest(k)
 		if got := blendKernel(); got != k {
@@ -218,15 +224,19 @@ func TestSetBlendKernelForTest(t *testing.T) {
 			t.Errorf("after restoring %s: kernel %s, want %s", k, got, def)
 		}
 	}
-	defer func() {
-		if recover() == nil {
-			t.Error("SetBlendKernelForTest(\"mmx\") did not panic")
-		}
-		if got := blendKernel(); got != def {
-			t.Errorf("after the panic: kernel %s, want %s", got, def)
-		}
-	}()
-	SetBlendKernelForTest("mmx")
+	for _, name := range []string{"mmx", "avx512"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("SetBlendKernelForTest(%q) did not panic", name)
+				}
+				if got := blendKernel(); got != def {
+					t.Errorf("after the panic of %s: kernel %s, want %s", name, got, def)
+				}
+			}()
+			SetBlendKernelForTest(name)
+		}()
+	}
 }
 
 // FuzzAnimBlendRowMatchesGo runs every blending kernel on a row made from

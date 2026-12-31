@@ -25,22 +25,27 @@ package pipeline
 
 import "github.com/kolesa-team/go-webp/v2/internal/cpuinfo"
 
+// blendMaxLevel is the highest level of blendRowNonPremult on this
+// machine: cpuinfo.Max, but at most cpuinfo.AVX2, whose kernel also
+// serves the AVX512 level. An AVX-512 kernel, 16 pixels per register,
+// made the whole decode of blending animations only 0.3-0.8% faster than
+// the AVX2 one on an AMD EPYC 4245P (Zen 5, full-width 512-bit units),
+// less than the 1% a level must add over the one below it.
+var blendMaxLevel = min(cpuinfo.Max, cpuinfo.AVX2)
+
 // blendLevel selects the x86 SIMD level of blendRowNonPremult; the tests
 // lower it to cover every level.
-var blendLevel = cpuinfo.Max
+var blendLevel = blendMaxLevel
 
-// blendRowSSE41, blendRowAVX2 and blendRowAVX512 blend the n pixels of src
-// over those of dst, into dst (blend_amd64.s): n >= 4, n >= 8 and n >= 1.
-// dst and src must not overlap.
+// blendRowSSE41 and blendRowAVX2 blend the n pixels of src over those of
+// dst, into dst (blend_amd64.s): n >= 4 and n >= 8. dst and src must not
+// overlap.
 //
 //go:noescape
 func blendRowSSE41(dst, src *byte, n int)
 
 //go:noescape
 func blendRowAVX2(dst, src *byte, n int)
-
-//go:noescape
-func blendRowAVX512(dst, src *byte, n int)
 
 // blendRowNonPremult blends the pixels of src over those of dst, into dst,
 // as blendRowNonPremultGo does, bit for bit, with the SIMD level of
@@ -50,8 +55,6 @@ func blendRowNonPremult(dst, src []byte) {
 	dst = dst[:len(src)]
 	n := len(src) / 4
 	switch {
-	case blendLevel >= cpuinfo.AVX512 && n > 0:
-		blendRowAVX512(&dst[0], &src[0], n)
 	case blendLevel >= cpuinfo.AVX2 && n >= 8:
 		blendRowAVX2(&dst[0], &src[0], n)
 	case blendLevel >= cpuinfo.SSE41 && n >= 4:
@@ -61,9 +64,21 @@ func blendRowNonPremult(dst, src []byte) {
 	}
 }
 
+// blendLevels returns the levels of blendRowNonPremult on this machine,
+// cpuinfo.Go first and blendMaxLevel last.
+func blendLevels() []cpuinfo.Level {
+	var ls []cpuinfo.Level
+	for _, l := range cpuinfo.Levels() {
+		if l <= blendMaxLevel {
+			ls = append(ls, l)
+		}
+	}
+	return ls
+}
+
 func blendKernels() []string {
 	var names []string
-	for _, l := range cpuinfo.Levels() {
+	for _, l := range blendLevels() {
 		names = append(names, l.String())
 	}
 	return names
@@ -72,7 +87,7 @@ func blendKernels() []string {
 func blendKernel() string { return blendLevel.String() }
 
 func setBlendKernel(name string) {
-	for _, l := range cpuinfo.Levels() {
+	for _, l := range blendLevels() {
 		if l.String() == name {
 			blendLevel = l
 			return
