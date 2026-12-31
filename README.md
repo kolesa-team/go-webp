@@ -571,17 +571,19 @@ of `AnimationDecoder.Next` to `AddFrameContext` as it is
   where libwebp would dispose of a frame that moved, or blend a frame
   whose changes are far apart (see the table below).
 - An invalid argument (a nil frame, a wrong size, a duration outside
-  [0, 16777215 ms]) and an `AddFrame` after `Encode` change nothing. Any
-  other error of `AddFrame` and `AddFrameContext`, cancellation included,
-  is sticky: every later `AddFrame`, `AddFrameContext`, `Encode` and
-  `EncodeContext` call returns it. `Encode` writes nothing until every
-  part of the file is coded, then writes it in several `Write` calls; it
-  may be called again and writes the same bytes, also after a failed
-  `Write` or a cancelled `EncodeContext`, neither of which fails the
-  encoder.
+  [0, 16777215 ms]), an `AddFrame` after `Encode` and an
+  `AddFrameContext` whose `ctx` is done before any work change nothing.
+  Any other error of `AddFrame` and `AddFrameContext`, a later
+  cancellation included, is sticky: every later `AddFrame`,
+  `AddFrameContext`, `Encode` and `EncodeContext` call returns it.
+  `Encode` writes nothing until every part of the file is coded, then
+  writes it in several `Write` calls; it may be called again and writes
+  the same bytes, also after a failed `Write` or a cancelled
+  `EncodeContext`, neither of which fails the encoder.
 - `ThreadLevel` and `LowMemory` apply to each frame as for `Encoder`. The
-  bytes do not depend on them, on `GOMAXPROCS`, on the CPU or on the
-  `purego` tag.
+  bytes do not depend on `ThreadLevel`, `GOMAXPROCS`, the CPU or the
+  `purego` tag; `LowMemory` changes them as for `Encoder` (token
+  partitions at `Method` >= 3, the LZ77 window of lossless).
 
 Sizes next to libwebp 1.6.0's tools, at the same settings (lossless:
 method 4, quality 75; lossy: quality 75, method 4; `go test -tags interop

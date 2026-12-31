@@ -248,8 +248,9 @@ func NewAnimationEncoder(width, height int, options *Options, anim *AnimationOpt
 // Some of a frame's encoding may be done by a later AddFrame or by Encode;
 // that work reads only the encoder's own memory, and its errors are
 // returned by that later call. A nil img, a wrong size or an invalid d is
-// reported without changing e, as is a call after Encode. Any other error,
-// a cancellation of AddFrameContext included, is sticky: every later
+// reported without changing e, as is a call after Encode, and a ctx of
+// AddFrameContext already done before any work. Any other error, a later
+// cancellation of AddFrameContext included, is sticky: every later
 // AddFrame, AddFrameContext, Encode and EncodeContext call returns it.
 // After Release, AddFrame returns ErrReleased.
 func (e *AnimationEncoder) AddFrame(img image.Image, d time.Duration) error {

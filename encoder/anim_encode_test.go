@@ -1624,6 +1624,43 @@ func TestAnimationEncoderDeterminism(t *testing.T) {
 	}
 }
 
+// TestAnimationEncoderLowMemory checks that LowMemory applies to each
+// frame as for Encoder, which the README says changes the bytes where it
+// changes Encoder's: with Partitions at Method >= 3, and in the searches
+// of the lossless encoder. A frame that covers the canvas is Encoder's
+// file with the same options, with LowMemory and without, and the two
+// files differ. -short leaves the lossless case out.
+func TestAnimationEncoderLowMemory(t *testing.T) {
+	lossy, _ := NewLossyEncoderOptions(PresetDefault, 75)
+	lossy.Partitions = 3
+	lossless, _ := NewLosslessEncoderOptions(PresetDefault, 6)
+	// The bottom half repeats the top half, 300 x 250 = 75000 pixels
+	// further, past the 65536 pixels within which LowMemory looks for
+	// matches.
+	img := determinismFrames(t, 300, 250, 1)[0]
+	img.Pix = append(img.Pix, img.Pix...)
+	img.Rect.Max.Y *= 2
+	for _, o := range []*Options{lossy, lossless} {
+		if o.Lossless && testing.Short() {
+			continue
+		}
+		var files [2][]byte
+		for k, low := range []bool{false, true} {
+			oo := *o
+			oo.LowMemory = low
+			one := &animFrames{}
+			one.add(img, time.Second)
+			files[k], _, _ = encodeAnim(t, 300, 500, &oo, nil, one)
+			if want := encoderFile(t, img, &oo); !bytes.Equal(files[k], want) {
+				t.Errorf("lossless=%v LowMemory=%v: %d bytes, Encoder's %d", o.Lossless, low, len(files[k]), len(want))
+			}
+		}
+		if bytes.Equal(files[0], files[1]) {
+			t.Errorf("lossless=%v: the same bytes with LowMemory", o.Lossless)
+		}
+	}
+}
+
 // TestAnimationEncoderBuffers checks how the canvases of an
 // AnimationEncoder meet the budget of SetBufferLimit: they are not counted
 // while the encoder holds them, Release hands both back (the reference and
