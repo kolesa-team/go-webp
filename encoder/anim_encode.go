@@ -87,9 +87,14 @@ type AnimationOptions struct {
 // GiB, or 2 GiB on 32-bit platforms and wasm: see AddFrame) and its copy
 // of Options.Metadata; and, once a frame other than an *image.NRGBA has
 // been added, a second canvas of 4 bytes per pixel into which such frames
-// are converted. After Encode it holds the same until Release, and, when the
-// frames reduced to one that does not cover the canvas, the still picture
-// that Encode coded. The two canvases come from the pools of
+// are converted. Each kept frame also costs a record of 72 bytes (48 on
+// 32-bit platforms and wasm), the spare capacity of the slice of records,
+// and the rounding of its payloads to the allocator's size classes, less
+// the 32 or so bytes of headers that Size counts for it: about 60 bytes
+// per frame in all, so that the frames of a few changed pixels each take
+// up to about twice the size of the file. After Encode it holds the same
+// until Release, and, when the frames reduced to one that does not cover
+// the canvas, the still picture that Encode coded. The two canvases come from the pools of
 // SetBufferLimit and go back to them with Release (they are not counted by
 // RetainedBuffers while the encoder holds them); the working memory of
 // each frame's encode comes from those pools too and goes back when the
@@ -160,10 +165,12 @@ var errAddAfterEncode = status.InvalidParam("AddFrame called after Encode")
 //
 // The encoder has no configurable limits: AddFrame refuses only a frame
 // that would take the file past what WebP or the address space allows
-// (see AddFrame), and counts the encoded frames only. On 32-bit platforms
-// and wasm, the canvases and the working memory of a frame's encode next
-// to nearly 2 GiB of encoded frames may still exhaust the address space,
-// which Go reports as a fatal error that recover does not catch.
+// (see AddFrame), and counts the encoded frames only, as Size does, not
+// the memory each frame costs on top of them (see AnimationEncoder). On
+// 32-bit platforms and wasm, the canvases, those costs and the working
+// memory of a frame's encode next to nearly 2 GiB of encoded frames may
+// still exhaust the address space, which Go reports as a fatal error that
+// recover does not catch.
 //
 // NewAnimationEncoder copies the bytes of options.Metadata, as NewEncoder
 // does; the chunks are written with the animation, or with the still
@@ -299,14 +306,20 @@ func (e *AnimationEncoder) EncodeContext(ctx context.Context, w io.Writer) error
 	return e.encode(ctx, w)
 }
 
-// Size returns the number of bytes Encode would write now (since v2.3.0):
-// the container headers and the frames encoded so far, as an animation
-// (with the metadata, and before the first frame the headers alone). When
-// the frames reduce to one, Encode writes a still picture of a different
-// size. A service can use it to stop at its own budget, for example once
-// the output reaches the size of the original. Size counts only frames
-// already encoded: a frame whose encoding AddFrame has deferred is counted
-// by the call that encodes it. The encoder has no configurable limits;
+// Size returns the number of bytes Encode would write now as an animation
+// (since v2.3.0): the container headers and the frames encoded so far
+// (with the metadata, and before the first frame the headers alone). For
+// two frames or more it is the file Encode writes. When the frames reduce
+// to one, Encode writes a still picture of a different size, which Size
+// does not count: if that frame does not cover the canvas, Encode codes
+// the whole canvas, with the time and working memory of Encoder's encode
+// of a picture of that size, and the still can be several times larger
+// than Size (lossy, every macroblock of the canvas is coded). A service
+// can use Size to stop at its own budget, for example once the output
+// reaches the size of the original, and checks the length of what Encode
+// wrote before it serves it. Size counts only frames already encoded: a
+// frame whose encoding AddFrame has deferred is counted by the call that
+// encodes it. The encoder has no configurable limits;
 // Size is at most the bound of AddFrame, about 4 GiB (2 GiB on 32-bit
 // platforms and wasm). An error that fails e changes nothing that Size
 // counts, so Size then reports the frames kept before it. After Release,

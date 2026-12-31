@@ -519,11 +519,19 @@ for _, f := range frames {
 	if err := e.AddFrameContext(ctx, f.img, f.duration); err != nil { // or AddFrame(f.img, f.duration)
 		return err
 	}
-	if e.Size() >= budget { // the bytes Encode would write now
+	if e.Size() >= budget { // the bytes Encode would write now, as an animation
 		return errTooLarge
 	}
 }
-return e.EncodeContext(ctx, out) // or Encode(out)
+var buf bytes.Buffer // a still picture can be larger than Size (below)
+if err := e.EncodeContext(ctx, &buf); err != nil { // or Encode(&buf)
+	return err
+}
+if int64(buf.Len()) >= budget {
+	return errTooLarge
+}
+_, err = buf.WriteTo(out)
+return err
 ```
 
 The package examples scale an animated WebP file down, passing the canvas
@@ -544,7 +552,13 @@ of `AnimationDecoder.Next` to `AddFrameContext` as it is
   one second. A frame of 0 ms that changes something is kept.
 - When the frames reduce to one, `Encode` writes a still picture, without
   the duration and the loop count: for an `*image.NRGBA` frame, the bytes
-  `Encoder` writes with the same options.
+  `Encoder` writes with the same options. `Size()` does not count that
+  still. When the frame does not cover the canvas, `Encode` codes the
+  whole canvas, with the time and the working memory of `Encoder` on a
+  picture of that size, and the file can be several times larger than
+  `Size()` (lossy, a 16x16 frame on a 512x384 canvas gives 510 bytes for
+  a `Size()` of 134): compare the length of what `Encode` wrote with your
+  budget, as above.
 - Every frame is compared and coded as non-premultiplied RGBA, as libwebp
   does: an `*image.NRGBA` is read in place, any other image is converted.
   An `*image.YCbCr` or `*image.NYCbCrA` frame (from `image/jpeg`, or
@@ -915,15 +929,25 @@ call. For a service that decodes or encodes untrusted pictures:
   before any work on the frame does not).
 - `encoder.AnimationEncoder` has no limits of its own: bound the frames
   you give it (from the decoder's `Info()`: frames times canvas), stop at
-  your own budget with `Size()`, the bytes `Encode` would write now (for
-  example once the output reaches the size of the original: serve that
-  instead), and give `AddFrameContext` and `EncodeContext` a deadline.
+  your own budget with `Size()`, the bytes `Encode` would write now as an
+  animation (for example once the output reaches the size of the
+  original: serve that instead), check the length of what `Encode` wrote
+  before you serve it, and give `AddFrameContext` and `EncodeContext` a
+  deadline. When the frames reduce to one that does not cover the canvas,
+  `Encode` codes the whole canvas as a still picture, with the time and
+  the working memory of `Encoder` on a picture of that size, and that
+  still, which `Size()` does not count, can be several times larger.
   Between its calls it holds 4 bytes per pixel of the canvas (what the
   animation shows so far), 4 more once a frame other than an
   `*image.NRGBA` has been added (the canvas it converts such frames into),
-  and the encoded frames, about the size of the file. Each frame's encode
-  takes the working memory of a still picture the size of the changed
-  rectangle and gives it back once the frame is encoded; with
+  and the encoded frames, about the size of the file. Each kept frame
+  also costs about 60 bytes that `Size()` does not count (a record of 72
+  bytes, 48 on 32-bit platforms and wasm, the spare capacity of the slice
+  of records and the rounding of its payloads to the allocator's size
+  classes, less the headers it adds to the file), so that frames of a few
+  changed pixels each take up to about twice the size of the file. Each
+  frame's encode takes the working memory of a still picture the size of
+  the changed rectangle and gives it back once the frame is encoded; with
   `ThreadLevel` and without `LowMemory`, a lossy rectangle with
   transparency from 64K pixels may hold two lossless working sets for its
   alpha plane at once, as in `Encoder`. A transcode of a 1920x1080
@@ -932,8 +956,12 @@ call. For a service that decodes or encodes untrusted pictures:
   decoder's memory. The file must fit in the 32-bit RIFF size, about
   4 GiB, and on 32-bit platforms and wasm in about 2 GiB: a frame that
   would take it past that fails with the code `VP8_STATUS_OUT_OF_MEMORY`,
-  an error that every later call returns. `Release` gives the canvases
-  back to the buffers kept under the budget of `SetBufferLimit` (below).
+  an error that every later call returns. On 32-bit platforms and wasm,
+  the canvases, those 60 bytes a frame and a frame's working memory next
+  to nearly 2 GiB of frames can still exhaust the address space, which Go
+  reports as a fatal error that no `recover` catches: bound the frames
+  and the output well below. `Release` gives the canvases back to the
+  buffers kept under the budget of `SetBufferLimit` (below).
 - Set `GOMEMLIMIT` to about 1.3-1.5x the expected working set (roughly
   4-5 bytes per pixel per concurrent decode, plus encodes), below the
   container's memory limit; the garbage collector then keeps large

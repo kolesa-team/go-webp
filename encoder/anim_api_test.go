@@ -523,9 +523,12 @@ func TestAnimationEncoderSize(t *testing.T) {
 }
 
 // TestAnimationEncoderSizeBudget runs the loop of the transcoding example
-// of the README: a service stops once Size reaches its budget. Size after
-// each AddFrame bounds the file Encode then writes (for two frames or
-// more, equals it).
+// of the README: a service stops once Size reaches its budget. For two
+// frames or more, Size after each AddFrame is the file Encode then writes.
+// For frames that reduce to one that does not cover the canvas, it is
+// not: Encode codes the whole canvas as a still picture, which Size does
+// not count, and which is larger here, as the godoc of Size and the README
+// warn.
 func TestAnimationEncoderSizeBudget(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	in := randomAnim(rng.Uint64(), 40, 30, 20)
@@ -554,7 +557,27 @@ func TestAnimationEncoderSizeBudget(t *testing.T) {
 	if err := e.EncodeContext(context.Background(), &buf); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.frames) > 1 && int64(buf.Len()) != e.Size() || buf.Len() >= len(full) {
+	if len(e.frames) < 2 || int64(buf.Len()) != e.Size() || buf.Len() >= len(full) {
 		t.Errorf("stopped at frame %d: %d bytes written, Size %d, %d for all the frames", stopped, buf.Len(), e.Size(), len(full))
 	}
+
+	// Three frames that merge into one 16x16 patch on a 512x384 canvas,
+	// lossy: the still codes every macroblock of the canvas. (Lossless, a
+	// transparent canvas costs next to nothing.)
+	patch := in.imgs[0].(*image.NRGBA).SubImage(image.Rect(0, 0, 16, 16))
+	canvas := image.NewNRGBA(image.Rect(0, 0, 512, 384))
+	draw.Draw(canvas, image.Rect(200, 100, 216, 116), patch, patch.Bounds().Min, draw.Src)
+	e, _ = NewAnimationEncoder(512, 384, o, nil)
+	defer e.Release()
+	for range 3 {
+		if err := e.AddFrame(canvas, 100*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := e.Size()
+	file := cloneFile(t, e)
+	if len(e.frames) != 1 || e.frames[0].Width != 16 || e.Size() != size || int64(len(file)) <= size {
+		t.Errorf("one frame on part of the canvas: %d frames, Size %d, a still of %d bytes", len(e.frames), size, len(file))
+	}
+	t.Logf("one frame on part of the canvas: Size %d, a still of %d bytes", size, len(file))
 }
