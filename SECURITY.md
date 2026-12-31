@@ -91,7 +91,7 @@ Out of scope:
   standard library.
 
 Crashes found by the project's own fuzzing are handled like other reports.
-That fuzzing is a campaign before each release
-([campaign.sh](.github/fuzz/campaign.sh)), plus runs started by hand
-([fuzz.yml](.github/workflows/fuzz.yml)), which file the issues
-themselves.
+That fuzzing is a campaign before each release on a dedicated Linux,
+macOS or Windows machine ([campaign.sh](.github/fuzz/campaign.sh)), plus
+runs started by hand ([fuzz.yml](.github/workflows/fuzz.yml)), which file
+the issues themselves.
