@@ -88,7 +88,8 @@ func qualityToMaxDiff(quality float32) int {
 // prev, and returns the empty rectangle if nothing in r differs. lossless
 // compares the pixels exactly (ComparePixelsLossless); otherwise two
 // pixels differ unless they are similar with maxDiff, as rowdiff.Lossy
-// compares them (PixelsAreSimilar, ComparePixelsLossy).
+// compares them (PixelsAreSimilar, ComparePixelsLossy). Only diff compares
+// the rows, which TestLossyDiffIsRowdiff checks on the source.
 //
 // libwebp drops the columns of r from the left while every pixel of the
 // column compares equal, then from the right, then the rows from the top

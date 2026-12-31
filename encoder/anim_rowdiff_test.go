@@ -22,6 +22,11 @@
 package encoder
 
 import (
+	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"os"
 	"slices"
 	"testing"
@@ -54,7 +59,9 @@ func absDiff(a, b uint8) int {
 // other tests use the one the CPU selects): TestRowDiff and libwebp's
 // RefineRect and frame sequence vectors, which pin the rectangles, the
 // only output that the kernel decides, and without -short the hashes of
-// TestAnimationEncoderIdentity and TestAnimationEncoderDeterminism.
+// TestAnimationEncoderIdentity and TestAnimationEncoderDeterminism. The
+// kernel reaches those outputs only if the encoder's lossy search calls
+// rowdiff.Lossy, which TestLossyDiffIsRowdiff checks.
 func TestAnimRowDiffKernels(t *testing.T) {
 	for _, k := range rowdiff.Kernels() {
 		t.Run(k, func(t *testing.T) {
@@ -75,7 +82,9 @@ func TestAnimRowDiffKernels(t *testing.T) {
 // go, and neon, sse41, avx2 or avx512 as the CPU has them; the default
 // when unset), so that runs of one binary with "go" and without compare a
 // SIMD kernel with the Go one under the same benchmark names. It returns
-// the function that restores the kernel.
+// the function that restores the kernel. The switch reaches the encoder's
+// lossy search because that search calls rowdiff.Lossy, which
+// TestLossyDiffIsRowdiff checks.
 func animBenchDiff(b *testing.B) (restore func()) {
 	k := os.Getenv("ANIM_BENCH_DIFF")
 	if k == "" {
@@ -85,4 +94,121 @@ func animBenchDiff(b *testing.B) (restore func()) {
 		b.Fatalf("ANIM_BENCH_DIFF=%s: not one of %v", k, rowdiff.Kernels())
 	}
 	return rowdiff.SetKernelForTest(k)
+}
+
+// TestLossyDiffIsRowdiff checks, on the source of anim_rect.go, that the
+// lossy search of minimizeChangeRect compares its rows with rowdiff.Lossy
+// and with nothing else:
+//   - the only assignments to diff are diff := rowdiff.Lossy and, under
+//     if lossless, diff = losslessDiff;
+//   - every call in the function is to diff, min or max, or to the
+//     methods row and empty;
+//   - every loop is a loop over the rows (for y := ...).
+//
+// The kernels give the results of the Go code, so a search that compared
+// its rows in some other way would pass every other test, and the kernel
+// that TestAnimRowDiffKernels and ANIM_BENCH_DIFF (animBenchDiff) select
+// would never run. A run-time probe cannot tell them apart from the
+// encoder: Lossy clamps large limits and sends negative ones to the Go
+// code, so every kernel gives the Go code's results for every limit. Any
+// new call or loop in minimizeChangeRect has to be added here.
+func TestLossyDiffIsRowdiff(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "anim_rect.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "minimizeChangeRect" {
+			fn = fd
+		}
+	}
+	if fn == nil {
+		t.Fatal("anim_rect.go: no func minimizeChangeRect")
+	}
+	text := func(n ast.Node) string {
+		var b bytes.Buffer
+		if err := printer.Fprint(&b, fset, n); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	// where names the statements around the last node of stack, from the
+	// outermost: "if <cond>: " for the body of an if, "else of if <cond>: "
+	// for its else, and the kind of any other statement with a body.
+	where := func(stack []ast.Node) string {
+		var s string
+		for i, n := range stack[:len(stack)-1] {
+			switch n := n.(type) {
+			case *ast.IfStmt:
+				if stack[i+1] == n.Else {
+					s += "else of "
+				}
+				s += "if " + text(n.Cond) + ": "
+			case *ast.ForStmt, *ast.RangeStmt:
+				s += "for: "
+			case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+				s += "switch: "
+			case *ast.FuncLit:
+				s += "func: "
+			}
+		}
+		return s
+	}
+	var assigns, bad []string
+	var stack []ast.Node
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range n.Lhs {
+				if isIdent(l, "diff") {
+					assigns = append(assigns, where(stack)+text(n))
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range n.Names {
+				if id.Name == "diff" {
+					assigns = append(assigns, where(stack)+"var "+text(n))
+				}
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && isIdent(n.X, "diff") {
+				assigns = append(assigns, where(stack)+text(n))
+			}
+		case *ast.CallExpr:
+			ok := false
+			switch fun := n.Fun.(type) {
+			case *ast.Ident:
+				ok = fun.Name == "diff" || fun.Name == "min" || fun.Name == "max"
+			case *ast.SelectorExpr:
+				ok = fun.Sel.Name == "row" || fun.Sel.Name == "empty"
+			}
+			if !ok {
+				bad = append(bad, "call "+text(n))
+			}
+		case *ast.ForStmt:
+			if a, ok := n.Init.(*ast.AssignStmt); !ok || a.Tok != token.DEFINE || len(a.Lhs) != 1 || !isIdent(a.Lhs[0], "y") {
+				bad = append(bad, "loop at "+fset.Position(n.Pos()).String())
+			}
+		case *ast.RangeStmt:
+			bad = append(bad, "loop over "+text(n.X))
+		}
+		return true
+	})
+	if want := []string{"diff := rowdiff.Lossy", "if lossless: diff = losslessDiff"}; !slices.Equal(assigns, want) {
+		t.Errorf("anim_rect.go: minimizeChangeRect: assignments to diff %q, want %q", assigns, want)
+	}
+	for _, b := range bad {
+		t.Errorf("anim_rect.go: minimizeChangeRect: %s; want only calls of diff, min, max, row and empty, and only loops over y", b)
+	}
 }
