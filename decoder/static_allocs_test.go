@@ -26,6 +26,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -275,13 +276,23 @@ func TestDecodeAllocsPinned(t *testing.T) {
 				call()
 				call()
 				allocs := testing.AllocsPerRun(5, call)
-				var m0, m1 runtime.MemStats
-				runtime.ReadMemStats(&m0)
-				for range 5 {
-					call()
+				// The least of two measures. With the collector off, a
+				// one-off allocation can still land in a measure: the
+				// next sentinel of package bufpool's GC hook (8 bytes, on
+				// the finalizer goroutine, when a collection of the setup
+				// ends just before the switch to one P), or one of the
+				// runtime's own. It lands in one of the two at most.
+				perCall := uint64(math.MaxUint64)
+				for range 2 {
+					var m0, m1 runtime.MemStats
+					runtime.ReadMemStats(&m0)
+					for range 5 {
+						call()
+					}
+					runtime.ReadMemStats(&m1)
+					perCall = min(perCall, (m1.TotalAlloc-m0.TotalAlloc)/5)
 				}
-				runtime.ReadMemStats(&m1)
-				got[in.name+"/"+opt.name+"/"+e.name] = staticPin{uint64(allocs), (m1.TotalAlloc - m0.TotalAlloc) / 5}
+				got[in.name+"/"+opt.name+"/"+e.name] = staticPin{uint64(allocs), perCall}
 			}
 		}
 	}
