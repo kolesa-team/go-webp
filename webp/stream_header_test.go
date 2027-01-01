@@ -3,8 +3,10 @@ package webp
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"testing"
+	"testing/iotest"
 )
 
 // A stream can return a short read before its next read blocks or fails.
@@ -39,5 +41,38 @@ func TestDecodeConfigFromAvailableHeader(t *testing.T) {
 	}
 	if got.Width != want.Width || got.Height != want.Height {
 		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// A reader can make no progress without returning EOF.
+type emptyHeaderReader struct{}
+
+func (emptyHeaderReader) Read([]byte) (int, error) { return 0, nil }
+
+func TestFeaturesNoProgress(t *testing.T) {
+	if _, err := GetFeatures(emptyHeaderReader{}); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("GetFeatures: got %v, want io.ErrNoProgress", err)
+	}
+	if _, err := DecodeConfig(emptyHeaderReader{}, nil); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("DecodeConfig: got %v, want io.ErrNoProgress", err)
+	}
+}
+
+func TestFeaturesOneByteReader(t *testing.T) {
+	for _, name := range []string{"100x150_lossless.webp", "100x150_lossy.webp", "webp-logo-lossy.webp"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile("../test_data/images/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := GetFeatures(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := GetFeatures(iotest.OneByteReader(bytes.NewReader(data)))
+			if err != nil || got != want {
+				t.Fatalf("GetFeatures: got %+v, %v; want %+v", got, err, want)
+			}
+		})
 	}
 }

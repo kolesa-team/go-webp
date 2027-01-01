@@ -125,7 +125,7 @@ func (img *Image) Chunk() []byte {
 // Errors are *status.Error with the code libwebp would return.
 func Parse(data []byte) (*Image, error) {
 	img := new(Image)
-	if err := parse(data, true, img, nil); err != nil {
+	if err := parse(data, true, img, nil, nil); err != nil {
 		return nil, err
 	}
 	return img, nil
@@ -136,7 +136,7 @@ func Parse(data []byte) (*Image, error) {
 // image payload is still accepted.
 func GetFeatures(data []byte) (Features, error) {
 	var img Image
-	if err := parse(data, false, &img, nil); err != nil {
+	if err := parse(data, false, &img, nil, nil); err != nil {
 		return Features{}, err
 	}
 	return img.Features, nil
@@ -161,8 +161,27 @@ func ValidRIFFSize(size uint32) bool {
 // of the whole input, the prefix must extend past the first partition
 // length declared in the frame header before the result is final.
 func GetFeaturesPrefix(prefix []byte) (f Features, done bool, err error) {
+	return getFeaturesPrefix(prefix, nil)
+}
+
+// FeaturesPrefixParser incrementally parses the features of a growing prefix.
+// Each call must extend the previous prefix without modifying its bytes.
+// The zero value is ready for use on a new stream. It retains offsets only,
+// not slices into the caller's growing buffer.
+type FeaturesPrefixParser struct {
+	nextOffset           int
+	totalSize            uint32
+	alphaStart, alphaEnd int
+}
+
+// Parse reports the features and completion status of the current prefix.
+func (p *FeaturesPrefixParser) Parse(prefix []byte) (Features, bool, error) {
+	return getFeaturesPrefix(prefix, p)
+}
+
+func getFeaturesPrefix(prefix []byte, progress *FeaturesPrefixParser) (f Features, done bool, err error) {
 	var img Image
-	err = parse(prefix, false, &img, &done)
+	err = parse(prefix, false, &img, &done, progress)
 	if err != nil {
 		return Features{}, status.CodeOf(err) != utils.Vp8StatusNotEnoughData, err
 	}
@@ -181,9 +200,9 @@ func tagIs(b []byte, tag string) bool {
 // parse mirrors ParseHeadersInternal (and WebPParseHeaders when haveAll is
 // set). haveAll selects the WebPDecode behaviour (headers != NULL,
 // have_all_data = 1) versus the WebPGetFeatures one (headers == NULL).
-func parse(data []byte, haveAll bool, img *Image, reached *bool) error {
+func parse(data []byte, haveAll bool, img *Image, reached *bool, progress *FeaturesPrefixParser) error {
 	var anim Features
-	err := parseHeaders(data, haveAll, img, &anim, reached)
+	err := parseHeaders(data, haveAll, img, &anim, reached, progress)
 	if haveAll && anim.HasAnimation && (err == nil || status.CodeOf(err) == utils.Vp8StatusNotEnoughData) {
 		// WebPParseHeaders reports UNSUPPORTED_FEATURE here; we hand back the
 		// VP8X features and let the caller decide.
@@ -194,7 +213,7 @@ func parse(data []byte, haveAll bool, img *Image, reached *bool) error {
 }
 
 // reached, if not nil, is set when the frame header has been parsed.
-func parseHeaders(data []byte, haveAll bool, img *Image, anim *Features, reached *bool) error {
+func parseHeaders(data []byte, haveAll bool, img *Image, anim *Features, reached *bool, progress *FeaturesPrefixParser) error {
 	if len(data) < riffHeaderSize {
 		return status.NotEnoughData("not enough data for a WebP header")
 	}
@@ -281,6 +300,14 @@ func parseHeaders(data []byte, haveAll bool, img *Image, anim *Features, reached
 		// chunk sizes close to MAX_CHUNK_PAYLOAD; do the same so that the
 		// same files are accepted.
 		totalSize := uint32(tagSize + chunkHeaderSize + vp8xChunkSize)
+		optional := data
+		if progress != nil && progress.nextOffset != 0 {
+			data = optional[progress.nextOffset:]
+			totalSize = progress.totalSize
+			if progress.alphaStart != 0 {
+				alpha = optional[progress.alphaStart:progress.alphaEnd:progress.alphaEnd]
+			}
+		}
 		for {
 			if len(data) < chunkHeaderSize {
 				return finish(status.NotEnoughData("truncated chunk header"), alpha)
@@ -302,8 +329,18 @@ func parseHeaders(data []byte, haveAll bool, img *Image, anim *Features, reached
 			}
 			if tagIs(data, "ALPH") {
 				alpha = data[chunkHeaderSize : chunkHeaderSize+int(chunkSize) : chunkHeaderSize+int(chunkSize)]
+				if progress != nil {
+					progress.alphaStart = len(optional) - len(data) + chunkHeaderSize
+					progress.alphaEnd = progress.alphaStart + int(chunkSize)
+				}
 			}
 			data = data[diskSize:]
+			// Commit progress only for complete optional chunks. The running
+			// total excludes the current incomplete chunk (or frame header).
+			if progress != nil {
+				progress.nextOffset = len(optional) - len(data)
+				progress.totalSize = totalSize
+			}
 		}
 	}
 

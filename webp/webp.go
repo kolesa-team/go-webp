@@ -118,10 +118,11 @@ func (e *featuresError) Unwrap() error { return e.err }
 func readFeatures(r io.Reader) (container.Features, error) {
 	buf := make([]byte, 0, 64)
 	var readErr error
+	var parser container.FeaturesPrefixParser
 	emptyReads := 0
 	for {
 		if len(buf) > 0 {
-			f, done, err := container.GetFeaturesPrefix(buf)
+			f, done, err := parser.Parse(buf)
 			if !done && readErr == io.EOF {
 				f, err = container.GetFeatures(buf)
 				done = true
