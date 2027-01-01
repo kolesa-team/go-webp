@@ -440,11 +440,20 @@ func classCases(t *testing.T) []classCase {
 		{name: "DecodeContext, deadline while reading", row: rowDeadline, code: userAbort, ok: true,
 			text: abortText + "context deadline exceeded", is: []error{context.DeadlineExceeded},
 			err: func(*testing.T) error {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-				defer cancel()
-				r := &hookReader{r: bytes.NewReader(lossy), hook: func() { <-ctx.Done() }}
-				_, err := DecodeContext(ctx, r, nil)
-				return err
+				// ctx.Err() itself, the first form, means that the
+				// deadline passed before DecodeContext looked at ctx (a
+				// stall of the runner for 1 ms): not the case under test,
+				// so try again.
+				for range 5 {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+					r := &hookReader{r: bytes.NewReader(lossy), hook: func() { <-ctx.Done() }}
+					_, err := DecodeContext(ctx, r, nil)
+					cancel()
+					if err != context.DeadlineExceeded {
+						return err
+					}
+				}
+				return context.DeadlineExceeded
 			}},
 		{name: "Decoder.DecodeContext, deadline", row: rowDeadline, code: userAbort, ok: true,
 			text: abortText + "context deadline exceeded", is: []error{context.DeadlineExceeded},

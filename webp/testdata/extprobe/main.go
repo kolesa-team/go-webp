@@ -289,11 +289,18 @@ func main() {
 			return err
 		}},
 		{"deadline while reading", func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-			defer cancel()
-			r := &hookReader{r: bytes.NewReader(lossy), hook: func() { <-ctx.Done() }}
-			_, err := webp.DecodeContext(ctx, r, nil)
-			return err
+			// ctx.Err() itself means that the deadline passed before
+			// DecodeContext looked at ctx: try again.
+			for range 5 {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				r := &hookReader{r: bytes.NewReader(lossy), hook: func() { <-ctx.Done() }}
+				_, err := webp.DecodeContext(ctx, r, nil)
+				cancel()
+				if err != context.DeadlineExceeded {
+					return err
+				}
+			}
+			return context.DeadlineExceeded
 		}},
 		{"encode canceled", func() error {
 			return webp.EncodeContext(canceled, io.Discard, img, nil)
