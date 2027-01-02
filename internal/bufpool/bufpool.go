@@ -65,6 +65,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -327,6 +328,14 @@ func (p *Pool[T]) elemSize() int64 { return int64(reflect.TypeFor[T]().Size()) }
 // buffer is not cleared). The buffer may be returned with Put when no
 // longer used.
 func (p *Pool[T]) Get(n int) []T {
+	b := p.get(n)
+	if poison.Load() {
+		fillPoison(b)
+	}
+	return b
+}
+
+func (p *Pool[T]) get(n int) []T {
 	if n <= 0 {
 		return nil
 	}
@@ -381,6 +390,44 @@ func (p *Pool[T]) Put(b []T) {
 	cl := classOf(c)
 	p.classes[cl] = append(p.classes[cl], entry[T]{buf: b[:0], at: at})
 	p.mu.Unlock()
+}
+
+// poison is the setting of SetPoisonForTest.
+var poison atomic.Bool
+
+// SetPoisonForTest makes Get fill every buffer it returns, reused or new,
+// with 0xAA bytes (on) or not (off), and returns the previous setting.
+// The contents of a buffer from Get are unspecified: a caller that reads
+// an element before writing it reads what an earlier user left, and the
+// poison makes that show in a test, whatever the pools hold. Only buffers
+// of integers and floating-point numbers (and arrays of them) are filled:
+// a bool or a pointer of 0xAA bytes is not a value an earlier user can
+// leave. Tests only.
+func SetPoisonForTest(on bool) bool { return poison.Swap(on) }
+
+// fillPoison fills b with 0xAA bytes if its elements are poisonable.
+func fillPoison[T any](b []T) {
+	if len(b) == 0 || !poisonable(reflect.TypeFor[T]()) {
+		return
+	}
+	n := uintptr(len(b)) * unsafe.Sizeof(b[0])
+	bs := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(b))), n)
+	for i := range bs {
+		bs[i] = 0xaa
+	}
+}
+
+// poisonable reports whether every pattern of bytes is a value of t.
+func poisonable(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	case reflect.Array:
+		return poisonable(t.Elem())
+	}
+	return false
 }
 
 func (p *Pool[T]) trim(cutoff int64) {

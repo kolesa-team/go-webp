@@ -32,10 +32,18 @@ import (
 
 // DecodeContext is Decode with cancellation: once ctx is cancelled or its
 // deadline has passed, decoding stops at the next batch of output rows (at
-// most 16 rows of the frame; a lossless picture first reads its headers),
-// and the error satisfies errors.Is(err, context.Canceled) (or
+// most 16 rows of the frame; a lossless picture first reads its headers;
+// for an animated file also while the frame headers are checked and while
+// the output is cleared), and the error satisfies
+// errors.Is(err, context.Canceled) (or
 // context.DeadlineExceeded); its status code is VP8_STATUS_USER_ABORT.
 // Helper goroutines (UseThreads) have exited when DecodeContext returns.
+//
+// Like Decode, DecodeContext fails with an error that wraps a *LimitError,
+// before allocating pixels, when the area of the input (the frame of a still
+// picture, the canvas of an animation) exceeds Options.Limits.MaxPixels;
+// DecodeConfig still reports that size. For an animated file it returns the
+// poster, as Decode does.
 func (d *Decoder) DecodeContext(ctx context.Context) (image.Image, error) {
 	img, err := d.decodeInto(call{ctx: ctx})
 	if err != nil {

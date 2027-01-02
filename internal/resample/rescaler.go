@@ -24,7 +24,17 @@
 // expanding, processed one source row at a time with O(width) state.
 //
 // Results are bit-exact with libwebp's C implementation
-// (src/utils/rescaler_utils.c, src/dsp/rescaler.c).
+// (src/utils/rescaler_utils.c, src/dsp/rescaler.c), also where its 32-bit
+// sums wrap: shrinking vertically, a destination sample adds up about
+// mean*X per source row over its srcHeight/dstHeight rows (X is srcWidth
+// when shrinking horizontally, dstWidth-1 when expanding), and from 2^32
+// on it comes out unrelated to the mean (255 over 16384x1029 pixels into
+// one row gives 0). libwebp's NEON rows differ from its C ones there, and
+// once the sums pass 2^31, and its SSE2 rows for destinations 65536
+// pixels wide and more; this package follows the C rows (wrap_test.go).
+// It also follows them where a source 1 pixel wide is enlarged
+// vertically to 1 or 2 pixels wide: the 32-bit fyScale, 2^32/xAdd, is 0
+// there, and so is every output sample.
 //
 // The horizontal geometry is the same for every row, so Init computes it
 // once into a column table (see initCols) and the row kernels in

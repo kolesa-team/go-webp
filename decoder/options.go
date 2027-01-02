@@ -30,11 +30,20 @@ import (
 // Crop uses libwebp's convention: Crop.Min is the top-left corner
 // (crop_left, crop_top) and Crop.Max holds the crop WIDTH and HEIGHT
 // (crop_width, crop_height), not the bottom-right corner. Cropping is enabled
-// when both Crop.Max.X and Crop.Max.Y are positive. For lossy images the
-// corner is rounded down to even coordinates, as libwebp does.
+// when both Crop.Max.X and Crop.Max.Y are positive. For lossy still pictures
+// the corner is rounded down to even coordinates, as libwebp does; the
+// canvas of an animation (its poster, and every frame of an
+// AnimationDecoder) is cropped exactly.
 //
 // Scale.Max holds the output width and height; scaling is enabled when both
-// are positive. Scaling is applied after cropping.
+// are positive. Scaling is applied after cropping. It follows libwebp's
+// portable C rescaler bit for bit, also where its 32-bit arithmetic
+// overflows: at extreme ratios, and for pictures 1 or 2 pixels wide
+// enlarged vertically (see "Running on a server" in the README).
+//
+// The Decode methods ignore a Crop or a Scale whose sizes are not both
+// positive; Animation and NewAnimationDecoder refuse one with a single size
+// set or a negative size (VP8_STATUS_INVALID_PARAM).
 type Options struct {
 	BypassFiltering        bool
 	NoFancyUpsampling      bool
@@ -44,6 +53,12 @@ type Options struct {
 	Flip                   bool
 	DitheringStrength      int
 	AlphaDitheringStrength int
+
+	// Limits (since v2.3.0) bound the input of every decode call; the zero
+	// value means the defaults. image.Decode always uses the defaults when
+	// it decodes with package webp, which it does unless
+	// golang.org/x/image/webp is linked in (see package webp).
+	Limits Limits
 }
 
 // Config is the decoding configuration built by Options.GetConfig. It mirrors
@@ -87,22 +102,28 @@ type Config struct {
 	// the calling goroutine. The output is identical either way. A panic
 	// in a helper is re-raised on the calling goroutine.
 	UseThreads bool
-	// DitheringStrength in [0, 100] dithers the chroma of lossy pictures.
+	// DitheringStrength in [0, 100] dithers the chroma of lossy pictures;
+	// values outside are clamped, as by libwebp.
 	DitheringStrength int
 	// Flip mirrors the output vertically.
 	Flip bool
-	// AlphaDitheringStrength in [0, 100] smooths quantized alpha planes.
+	// AlphaDitheringStrength in [0, 100] smooths quantized alpha planes;
+	// values outside are clamped, as by libwebp.
 	AlphaDitheringStrength int
 }
 
 // GetConfig builds the decoder configuration (the equivalent of libwebp's
 // WebPDecoderConfig options). A nil *Options yields the default
-// configuration.
+// configuration. It fails with VP8_STATUS_INVALID_PARAM when a field of
+// Limits is negative other than NoLimit.
 func (o *Options) GetConfig() (*Config, error) {
-	config := &Config{}
 	if o == nil {
-		return config, nil
+		return &Config{}, nil
 	}
+	if err := o.Limits.check(); err != nil {
+		return nil, err
+	}
+	config := &Config{}
 
 	config.BypassFiltering = o.BypassFiltering
 	config.NoFancyUpsampling = o.NoFancyUpsampling

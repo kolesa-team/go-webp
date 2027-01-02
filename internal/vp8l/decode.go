@@ -88,9 +88,9 @@ type decoder struct {
 	single      [maxAlphabetSize]int32 // offset+1 of the shared table per single symbol
 	singleSet   []uint16               // symbols with a non-zero single entry
 
-	arena       []uint32 // sub-images (transform data, entropy image)
-	argb        []uint32 // level-0 decoded pixels (whole image or sliding window)
-	rows        []uint32 // inverse transform output: 1 top row + numCacheRows rows
+	sub         [numSubRoles][]uint32 // sub-images, one buffer per role (allocSub)
+	argb        []uint32              // level-0 decoded pixels (whole image or sliding window)
+	rows        []uint32              // inverse transform output: 1 top row + numCacheRows rows
 	colorCache  *[1 << maxCacheBits]uint32
 	pal         [256]uint32 // RGBA palette for fused color-index output
 	palReady    bool
@@ -147,11 +147,17 @@ var decoderPool = sync.Pool{New: func() any { return new(decoder) }}
 
 func getDecoder() *decoder {
 	d := decoderPool.Get().(*decoder)
+	d.reset()
+	return d
+}
+
+// reset prepares d, fresh or used by an earlier decode, for a new decode,
+// keeping its buffers.
+func (d *decoder) reset() {
 	d.nTransforms = 0
 	d.seen = 0
 	d.tables = d.tables[:0]
 	d.packed = d.packed[:0]
-	d.arena = d.arena[:0]
 	d.lastRow = 0
 	d.inPixels = false
 	d.px = pixState{}
@@ -166,34 +172,21 @@ func getDecoder() *decoder {
 	d.useThreads = false
 	d.async = nil
 	d.probe = asyncProbe{}
-	return d
 }
 
 const maxPooledPixels = 4 << 20
 
 func putDecoder(d *decoder) {
-	d.sink = nil
-	d.alpha = nil
-	d.br.data = nil
-	for i := range d.transforms {
-		d.transforms[i].data = nil
-	}
+	d.drop()
 	if cap(d.argb) > maxPooledPixels {
 		d.argb = nil
 	}
-	if cap(d.arena) > maxPooledPixels {
-		d.arena = nil
-	}
+	d.trimSub(maxPooledPixels)
 	if cap(d.rows) > maxPooledPixels {
 		d.rows = nil
 	}
 	if cap(d.ib) > 4*maxPooledPixels {
 		d.ib = nil
-	}
-	d.buf = nil
-	d.md0 = metadata{}
-	for i := range d.groups {
-		d.groups[i] = htreeGroup{}
 	}
 	if cap(d.groups) > 1<<12 {
 		d.groups = nil
@@ -204,6 +197,99 @@ func putDecoder(d *decoder) {
 		d.packed = nil
 	}
 	decoderPool.Put(d)
+}
+
+// trimSub keeps the buffers of the sub-images, in the order of their
+// roles, while they hold up to limit pixels in all, and drops the others.
+func (d *decoder) trimSub(limit int) {
+	total := 0
+	for i, b := range d.sub {
+		if total+cap(b) > limit {
+			d.sub[i] = nil
+			continue
+		}
+		total += cap(b)
+	}
+}
+
+// drop clears the references of d, after a decode, to what it does not
+// own: the input, the sink and the alpha plane, and the views of its own
+// buffers that the next decode makes again. Its buffers stay.
+func (d *decoder) drop() {
+	d.sink = nil
+	d.alpha = nil
+	d.br.data = nil
+	for i := range d.transforms {
+		d.transforms[i].data = nil
+	}
+	d.buf = nil
+	d.md0 = metadata{}
+	for i := range d.groups {
+		d.groups[i] = htreeGroup{}
+	}
+	d.async = nil
+}
+
+// State is the working memory of the lossless decoder, kept from one
+// decode to the next by a caller that decodes a sequence of pictures (the
+// frames of an animation, and their alpha planes): the window of decoded
+// pixels, the sub-images of the transforms and of the meta Huffman codes
+// (one buffer for each), the rows of the inverse transforms and the
+// Huffman tables. Without a State every decode takes them from a package
+// pool, which drops any buffer above 4M pixels after the decode: each
+// frame of a large animation would then allocate them again, about 200
+// MB at 16384x16384, and the garbage of the frames would add up before
+// the collector runs. A State keeps them, whatever their size, until
+// Release; it holds no reference to an input or a sink between two
+// decodes. Its memory is that of the largest pictures decoded, whatever
+// their order and their transforms: at most MaxWorkingMemory of the
+// largest size, besides tables.
+//
+// The zero State is ready to use. It must not be used by two decodes at
+// once.
+type State struct {
+	d *decoder
+}
+
+// MaxWorkingMemory returns an upper bound of the bytes of the buffers
+// that grow with the size of the pictures in the working memory of
+// decodes of w x h pictures and alpha planes (a State): the window of
+// decoded pixels, in 4 bytes per pixel and in 1 for the 8-bit path of
+// alpha planes, the rows of the inverse transforms, and the sub-images,
+// which take 3*ceil(w/4)*ceil(h/4) pixels at most (a predictor, a
+// cross-colour transform and meta Huffman codes on tiles of 4 pixels) and
+// 512 pixels of palette. The Huffman tables, which grow with the
+// bitstream, and the tables of fixed size, a few dozen kilobytes, are not
+// counted.
+func MaxWorkingMemory(w, h int) uint64 {
+	x, y := uint64(max(w, 0)), uint64(max(h, 0))
+	window := max(maxPlaneDist, 7*x+8)
+	buf := min(window+window/2+(numCacheRows+2)*x+2*maxCopyLength, x*y)
+	rows := x * (numCacheRows + 1)
+	sub := 3*((x+3)/4)*((y+3)/4) + 2*256
+	return 4*(buf+rows+sub) + buf
+}
+
+// StateDecoderForTest returns an opaque value that identifies the working
+// memory that s holds (nil if none), so that a test of another package
+// can check that it is kept from one decode to the next. Tests only.
+func StateDecoderForTest(s *State) any {
+	if s.d == nil {
+		return nil
+	}
+	return s.d
+}
+
+// Release drops the memory of s, which may be used again.
+func (s *State) Release() { s.d = nil }
+
+// decoder returns the decoder of s, reset for a new decode.
+func (s *State) decoder() *decoder {
+	if s.d == nil {
+		s.d = new(decoder)
+	}
+	s.d.reset()
+	return s.d
 }
 
 // DecodeHeader parses the VP8L chunk payload header (signature byte 0x2f,
@@ -234,6 +320,9 @@ type Options struct {
 	// writes the rows into the sink. The output is the same either way.
 	// libwebp ignores use_threads for lossless images.
 	UseThreads bool
+	// State, if not nil, is the working memory of the decode, kept for
+	// the next decodes with the same State instead of the package pool.
+	State *State
 }
 
 // Decode decodes a VP8L chunk payload and writes non-premultiplied RGBA rows
@@ -261,8 +350,14 @@ func DecodeWithOptions(data []byte, sink pipeline.Sink, opts *Options) error {
 		return status.InvalidParam("vp8l: nil sink")
 	}
 	need := min(sink.NeedRows(), h)
-	d := getDecoder()
-	defer putDecoder(d)
+	var d *decoder
+	if opts != nil && opts.State != nil {
+		d = opts.State.decoder()
+		defer d.drop()
+	} else {
+		d = getDecoder()
+		defer putDecoder(d)
+	}
 	// The bit reader spans the header too: libwebp's end-of-stream limit
 	// depends on the total payload size.
 	d.br.init(data)
@@ -303,7 +398,7 @@ func DecodeAlpha(data []byte, width, height int, dst []byte) error {
 		return status.InvalidParam("vp8l: alpha buffer too small")
 	}
 	var a AlphaDecoder
-	if err := a.init(data, width, height); err != nil {
+	if err := a.init(data, width, height, nil); err != nil {
 		return err
 	}
 	defer a.Close()
@@ -316,6 +411,7 @@ func DecodeAlpha(data []byte, width, height int, dst []byte) error {
 // to be truncated, for example) never pays for decoding the whole plane.
 type AlphaDecoder struct {
 	d    *decoder
+	kept bool // d is the decoder of a State
 	rows int
 	err  error
 }
@@ -325,22 +421,49 @@ type AlphaDecoder struct {
 // codes) of a width x height plane. The decoder must be released with
 // Close.
 func NewAlphaDecoder(data []byte, width, height int) (*AlphaDecoder, error) {
+	return NewAlphaDecoderState(data, width, height, nil)
+}
+
+// NewAlphaDecoderState is NewAlphaDecoder with the working memory s (see
+// State), if not nil, instead of the package pool. s must not be used by
+// another decode until Close has returned; Close keeps the memory in s.
+func NewAlphaDecoderState(data []byte, width, height int, s *State) (*AlphaDecoder, error) {
 	a := new(AlphaDecoder)
-	if err := a.init(data, width, height); err != nil {
+	if err := a.init(data, width, height, s); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-func (a *AlphaDecoder) init(data []byte, width, height int) error {
+// Init is NewAlphaDecoderState into a, an AlphaDecoder that the caller
+// keeps from one plane to the next (the alpha planes of the frames of an
+// animation) instead of a new one for each plane. A decoder that a still
+// holds is closed first. After an error a is closed; it must be closed
+// after a success.
+func (a *AlphaDecoder) Init(data []byte, width, height int, s *State) error {
+	a.Close()
+	*a = AlphaDecoder{}
+	return a.init(data, width, height, s)
+}
+
+func (a *AlphaDecoder) init(data []byte, width, height int, s *State) error {
 	if width <= 0 || height <= 0 || width > maxDimension || height > maxDimension {
 		return status.InvalidParam("vp8l: invalid alpha dimensions")
 	}
-	d := getDecoder()
+	var d *decoder
+	if s != nil {
+		d = s.decoder()
+	} else {
+		d = getDecoder()
+	}
 	d.br.init(data)
 	d.out = outGreen
 	if err := d.readLevel0Header(width, height); err != nil {
-		putDecoder(d)
+		if s != nil {
+			d.drop()
+		} else {
+			putDecoder(d)
+		}
 		var se *status.Error
 		msg := err.Error()
 		if errors.As(err, &se) {
@@ -359,7 +482,7 @@ func (a *AlphaDecoder) init(data []byte, width, height int) error {
 	} else {
 		d.initBuffer32()
 	}
-	*a = AlphaDecoder{d: d}
+	*a = AlphaDecoder{d: d, kept: s != nil}
 	return nil
 }
 
@@ -413,10 +536,15 @@ func (a *AlphaDecoder) DecodeRowsAt(dst []byte, first, upTo int) error {
 	return nil
 }
 
-// Close releases the decoder's buffers.
+// Close releases the decoder's buffers: back to the package pool, or
+// kept in the State of NewAlphaDecoderState.
 func (a *AlphaDecoder) Close() {
 	if a.d != nil {
-		putDecoder(a.d)
+		if a.kept {
+			a.d.drop()
+		} else {
+			putDecoder(a.d)
+		}
 		a.d = nil
 	}
 }
@@ -582,7 +710,11 @@ func (d *decoder) readTransform(xsize *int, ysize int) error {
 	switch kind {
 	case predictorTransform, crossColorTransform:
 		t.bits = int(br.read(3)) + 2
-		data, err := d.decodeSubImage(subSampleSize(*xsize, t.bits), subSampleSize(ysize, t.bits))
+		role := subPredictor
+		if kind == crossColorTransform {
+			role = subCrossColor
+		}
+		data, err := d.decodeSubImage(role, subSampleSize(*xsize, t.bits), subSampleSize(ysize, t.bits))
 		if err != nil {
 			return err
 		}
@@ -601,13 +733,13 @@ func (d *decoder) readTransform(xsize *int, ysize int) error {
 		}
 		t.bits = bits
 		*xsize = subSampleSize(*xsize, bits)
-		data, err := d.decodeSubImage(numColors, 1)
+		data, err := d.decodeSubImage(subPalette, numColors, 1)
 		if err != nil {
 			return err
 		}
 		// Expand the delta-coded palette to its full size; unused
 		// entries are transparent black.
-		pal := d.allocArena(1 << (8 >> bits))
+		pal := d.allocSub(subFullPalette, 1<<(8>>bits))
 		clear(pal)
 		pal[0] = data[0]
 		for i := 1; i < numColors && i < len(pal); i++ {
@@ -618,27 +750,40 @@ func (d *decoder) readTransform(xsize *int, ysize int) error {
 	return nil
 }
 
-// allocArena returns n (not zeroed) pixels for a sub-image. Earlier
-// sub-images stay valid if the arena grows.
-func (d *decoder) allocArena(n int) []uint32 {
-	off := len(d.arena)
-	if cap(d.arena)-off < n {
-		na := make([]uint32, 0, max(2*cap(d.arena), off+n, 1024))
-		d.arena = na
-		off = 0
+// The roles of the sub-images: the data of the predictor and of the
+// cross-colour transform, the palette of the colour-indexing transform as
+// coded and expanded, and the entropy image of the meta Huffman codes. A
+// decode has at most one sub-image of each role (a transform occurs at
+// most once, and only the main image has meta Huffman codes).
+const (
+	subPredictor   = predictorTransform
+	subCrossColor  = crossColorTransform
+	subPalette     = 2
+	subFullPalette = 3
+	subEntropy     = 4
+	numSubRoles    = 5
+)
+
+// allocSub returns n (not zeroed) pixels for the sub-image of a role:
+// the buffer of that role, made larger if it holds fewer than n pixels.
+// The buffers stay for the next decode, so the memory of a sequence of
+// decodes (the frames of an animation, see State) is that of the largest
+// sub-image of each role, whatever the order of the layouts.
+func (d *decoder) allocSub(role, n int) []uint32 {
+	if cap(d.sub[role]) < n {
+		d.sub[role] = make([]uint32, n)
 	}
-	d.arena = d.arena[:off+n]
-	return d.arena[off : off+n : off+n]
+	return d.sub[role][:n:n]
 }
 
 // decodeSubImage decodes an entropy-coded sub-image (no transforms, no meta
-// Huffman codes).
-func (d *decoder) decodeSubImage(xsize, ysize int) ([]uint32, error) {
+// Huffman codes) of a role (allocSub).
+func (d *decoder) decodeSubImage(role, xsize, ysize int) ([]uint32, error) {
 	var md metadata
 	if err := d.readImageCodes(&md, xsize, ysize, false); err != nil {
 		return nil, err
 	}
-	buf := d.allocArena(xsize * ysize)
+	buf := d.allocSub(role, xsize*ysize)
 	var st pixState
 	if err := d.decodePixels(&md, buf, xsize, ysize, false, false, 0, &st); err != nil {
 		return nil, err

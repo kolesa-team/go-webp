@@ -22,7 +22,8 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
 - Decoder output is **bit-exact with libwebp 1.6** (`dwebp`), including fancy
   upsampling, `NoFancyUpsampling`, `BypassFiltering`, dithering, alpha
   dithering, cropping and flipping. Scaling uses libwebp's rescaler
-  (bit-exact with its portable C version).
+  (bit-exact with its portable C version, also where its 32-bit
+  arithmetic overflows: see [Running on a server](#running-on-a-server)).
 - Encoder follows libwebp's algorithms (segmentation, RD-optimised mode
   decision, trellis quantization, LZ77/color cache/meta-Huffman for lossless),
   but the bytes are not identical to `cwebp`'s. Measured against cwebp 1.6.0
@@ -41,8 +42,11 @@ builds use (see [Assembly and the `purego` tag](#assembly-and-the-purego-tag)).
 - Works everywhere Go does, including `CGO_ENABLED=0`, cross compilation and
   scratch/distroless containers.
 
-Animated WebP is not supported (as in v1, decoding reports
-`VP8_STATUS_UNSUPPORTED_FEATURE`).
+An animated WebP decodes to its poster, the first frame on a transparent
+canvas; v1 and v2.0.x to v2.2.x reported `VP8_STATUS_UNSUPPORTED_FEATURE`.
+`decoder.AnimationDecoder` returns every frame, by default byte for byte as
+libwebp's `WebPAnimDecoder`, and `encoder.AnimationEncoder` writes an
+animation from full-canvas frames (see [Animated WebP](#animated-webp)).
 
 ## Install
 ```bash
@@ -108,7 +112,13 @@ go run ./_examples/decode
 
 Importing `github.com/kolesa-team/go-webp/v2/webp` also registers the format
 with the standard library, so `image.Decode` and `image.DecodeConfig` work on
-WebP files.
+WebP files. A program that also links in `golang.org/x/image/webp`, imported
+anywhere in it, gets that package's decoder from them instead: both register
+`webp` with the same magic string, `image` uses the first registered format
+that matches, and Go initializes `golang.org/x/image/webp` first. The order
+of initialization follows from the import paths and the imports of the
+packages, not from the order or the place of the import declarations. Call
+`webp.Decode` directly to decode with go-webp in such a program.
 
 #### Encode
 ```go
@@ -166,6 +176,13 @@ go run ./_examples/encode
 Lossless: `encoder.NewLosslessEncoderOptions(encoder.PresetDefault, level)`
 with `level` from 0 (fastest) to 9 (smallest), like `cwebp -z`.
 
+To keep an ICC profile, EXIF or XMP (since v2.3.0), set
+`options.Metadata = &utils.Metadata{ICCProfile: icc, EXIF: exif, XMP: xmp}`
+before encoding: the encoder copies the bytes, and an empty slice writes
+no chunk. `Metadata()` of a `decoder.Decoder` returns those chunks of a
+file, still or animated, as new copies. Neither side converts colors
+with the profile.
+
 #### Decode into a reused buffer
 ```go
 var img *image.NRGBA // nil: the first decode allocates it
@@ -188,7 +205,10 @@ decode like `Decode`, but into `dst`:
 - `dst` is raw memory: its previous `Rect` and `Stride` are ignored. When
   `cap(dst.Pix) >= 4*w*h` for the output size `w`x`h` (after crop and
   scale), the pixels are written in place, with no allocation and no
-  clearing; otherwise a new buffer is allocated. When `dst.Pix` shares
+  clearing (for an animated file whose first frame does not cover the
+  canvas, the pixels around it are set to transparent black: the poster
+  is the first frame on a transparent canvas); otherwise a new buffer is
+  allocated. When `dst.Pix` shares
   memory with the `data` of `NewDecoderBytes`, only its bytes before
   `data` count, so that `data` is never written to.
 - On success `dst.Rect` is `(0,0)-(w,h)`, `dst.Stride` is `4*w`, the
@@ -205,11 +225,13 @@ errors, but the decoder reads `data` itself, where `NewDecoder` (and so
 `webp.DecodeInto`) first copies the whole input. Once `dst` has grown to
 the output size, `NewDecoderBytes` and `DecodeInto` together allocate a
 few hundred bytes per picture instead of about the size of the file
-(Apple M5 Pro: 66 080 → 496 bytes for `m4_q75.webp`, 74 576 → 800 for
-the lossy+alpha logo, 90 656 → 496 for the lossless logo; 2 allocations
-fewer; `UseThreads` adds up to 3 KB for its goroutines). The decoder
-never writes to `data` but reads it again on every decode (`Decode`,
-`DecodeInto`, `DecodeYCbCr` and their variants), so do not modify `data`
+(Apple M5 Pro, v2.3.0: 66 059 → 432 bytes for `m4_q75.webp`,
+74 528 → 752 for the lossy+alpha logo, 90 592 → 432 for the lossless
+logo; 2 allocations fewer; `UseThreads` adds up to 3 KB for its
+goroutines). The decoder never writes to `data` but reads it again on
+every decode (`Decode`, `DecodeInto`, `DecodeYCbCr` and their variants,
+`Metadata`, `Animation`, and the `Next` and `NextContext` calls of the
+`AnimationDecoder`s that `Animation` makes), so do not modify `data`
 until the last of these calls has returned; several decoders, on any
 goroutines, may read the same `data` at once. Then it can be reused, for
 example for the next picture: decoded images never share memory with it.
@@ -229,9 +251,10 @@ pixel; all 0xff for an opaque picture).
   plane mirrored), `BypassFiltering`, `DitheringStrength`,
   `AlphaDitheringStrength` (for `DecodeNYCbCrA`) and `UseThreads` apply;
   `Scale` is refused with `VP8_STATUS_INVALID_PARAM`.
-- Lossless pictures and animations, and pictures with alpha for
-  `DecodeYCbCr`, are refused with `VP8_STATUS_UNSUPPORTED_FEATURE`: check
-  `GetFeatures()` first.
+- Lossless pictures and animations (since v2.3.0 also a truncated or
+  damaged animation), and pictures with alpha for `DecodeYCbCr`, are
+  refused with `VP8_STATUS_UNSUPPORTED_FEATURE`: check `GetFeatures()`
+  first.
 - A lossy encode of the result (`webp.Encode`, `encoder.NewEncoder`) takes
   the planes without a conversion to RGB (see [Migrating from
   v1](#migrating-from-v1)) but reads them, like the `image` package, as
@@ -305,6 +328,312 @@ at all and converts the source straight into the encoder's working image,
 which saves 4 bytes per pixel (48 MB for a 12 MP picture). (`Encoder` now
 holds a `sync.RWMutex`: use it through a pointer, as `NewEncoder` returns
 it; `go vet` reports copies.)
+
+#### Telling errors apart
+`decoder.StatusCode(err)` (also `webp.StatusCode`) returns the libwebp
+status code that an error carries, and `ok == false` for an error without
+one, such as an error of the reader: a network failure does not look like a
+broken file. An error carries a code when it, or an error it wraps, has a
+method `StatusCode() utils.VP8StatusCode`; the decoder's errors show their
+code in their text (`cannot decode picture: VP8_STATUS_BITSTREAM_ERROR`,
+`decoder: frame 3: VP8_STATUS_BITSTREAM_ERROR` from `AnimationDecoder`),
+except `ErrEmptyInput` and `decoder.ErrReleased`. `Encoder`'s errors keep
+v1's texts, which show none (below); those of `AnimationEncoder` show
+their code (`VP8_STATUS_INVALID_PARAM: frame duration -1s (must be in
+[0, 16777215ms])`).
+For a service, check the rows in this order; the first that matches
+decides:
+
+```go
+img, err := webp.DecodeContext(ctx, body, nil)
+code, ok := webp.StatusCode(err)
+switch {
+case err == nil:
+case errors.Is(err, webp.ErrLimitExceeded):
+	// The input is larger than Options.Limits allows (VP8_STATUS_OUT_OF_MEMORY).
+	// Deterministic, do not retry; a 413 or 422.
+case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	// The client went away, or the time is up.
+case errors.As(err, new(*http.MaxBytesError)):
+	// 413: the body is larger than http.MaxBytesReader allows.
+case errors.Is(err, os.ErrDeadlineExceeded):
+	// The read deadline ended a Read of the body.
+case errors.Is(err, webp.ErrEmptyInput):
+	// No data at all.
+case !ok:
+	// Any other error of the reader (network).
+case code == utils.Vp8StatusOutOfMemory:
+	// The output exceeds the allocation cap, or the alpha chunk (ALPH) is
+	// too short or its header cannot be read: libwebp reports both as
+	// OUT_OF_MEMORY, with the same text. Deterministic, do not retry; not
+	// a 413.
+default:
+	// A truncated, broken or unsupported file, or invalid options (below).
+}
+```
+
+| Situation | How to tell | Code |
+|---|---|---|
+| input larger than `Options.Limits` allows (`MaxPixels`: the area of the picture, or of the canvas of an animation; also through `image.Decode`, which uses the default limits, unless `golang.org/x/image/webp` is linked in and decodes instead: then no `*decoder.LimitError`, see [Decode](#decode). `MaxFrames` and `MaxTotalPixels`: the frames of an animation and the pixels they make, from `Decoder.Animation` and `decoder.NewAnimationDecoder` only) | `errors.Is(err, webp.ErrLimitExceeded)` (the same error as `decoder.ErrLimitExceeded`); `errors.As` to a `*decoder.LimitError` gives the limit, the value and the bound (`cannot decode picture: VP8_STATUS_OUT_OF_MEMORY: decoder: input exceeds Limits.MaxPixels (4294901760 > 268435456)`, or `Limits.MaxFrames` and `Limits.MaxTotalPixels` in the same form). Deterministic: answer 413 or 422 and do not retry. Check it first: its code is that of the allocation cap | `VP8_STATUS_OUT_OF_MEMORY` |
+| `ctx` cancelled or past its deadline | `errors.Is(err, context.Canceled)`, `errors.Is(err, context.DeadlineExceeded)` | `VP8_STATUS_USER_ABORT` once reading or decoding has started (`cannot decode picture: VP8_STATUS_USER_ABORT: context canceled`), also when the `Read` that saw it returned an error or `io.EOF`; none from `webp.DecodeContext` and `webp.DecodeIntoContext` when `ctx` is done before the call, and from `EncodeContext` and `AddFrameContext`: they return `ctx.Err()` itself. The cause given to `context.WithCancelCause` is not part of the error: see `context.Cause(ctx)` |
+| body larger than `http.MaxBytesReader` allows | `errors.As(err, new(*http.MaxBytesError))`; answer 413. Only for a body that starts as a WebP file with valid headers: any other is refused before the limit, as a broken file | none |
+| read deadline (`http.ResponseController.SetReadDeadline`) | `errors.Is(err, os.ErrDeadlineExceeded)` | none |
+| empty input (`NewDecoder`, `NewDecoderBytes`, the `webp` decode functions, `webp.DecodeConfig`, `webp.GetFeatures`) | `errors.Is(err, decoder.ErrEmptyInput)` (the same error as `webp.ErrEmptyInput`); its text is `data is empty`, as in v1 | `VP8_STATUS_NOT_ENOUGH_DATA` |
+| `AnimationEncoder` failed (`NewAnimationEncoder`, `AddFrame`, `AddFrameContext`, `Encode`, `EncodeContext`) | `StatusCode`; the text shows the code. An invalid argument reads `VP8_STATUS_INVALID_PARAM: ...`, the failed encode of a frame `encoder: frame N: ...` (N is the number of earlier `AddFrame` and `AddFrameContext` calls that succeeded, a frame merged into the previous one included: calls that returned an error do not count) and that of the still picture `Encode` codes `encoder: still picture: ...`, each followed by the cause. `encoder: frame N: VP8_STATUS_OUT_OF_MEMORY: animation too large (its file would exceed N bytes)` means that the frame would take the file past the RIFF size limit (about 4 GiB, and 2 GiB - 64 KiB on 32-bit platforms and wasm), not that memory ran out: deterministic, do not retry | the code shown (`VP8_STATUS_OUT_OF_MEMORY` past the RIFF size limit) |
+| encoder used after `Release`, or `Next` and `NextContext` of a released `AnimationDecoder` | `errors.Is(err, encoder.ErrReleased)`, `errors.Is(err, decoder.ErrReleased)`; a bug of the caller, not of the input | none |
+| encode failed (`Encode`, `EncodeContext` and the `Encoder` methods, and `NewEncoder` for an `Options.Metadata` that no file can hold; the text is `cannot encode webppicture`, as in v1, and shows no code) | `StatusCode` gives the code of the cause, which `errors.Unwrap` returns. `VP8_STATUS_OUT_OF_MEMORY` here means that the picture needs too many coefficient tokens (near the maximum size, noise-like content, high quality), not the decoder's allocation cap | the cause's code (`VP8_STATUS_INVALID_PARAM` for a file over the RIFF size limit with its metadata), or none (a dimension out of range, an invalid `AlphaCompression`) |
+| output larger than the allocation cap (`Scale`; 16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and wasm), or an alpha chunk (ALPH) too short or with a header that cannot be read (a small, broken file) | `StatusCode`; deterministic, do not retry; not a 413. libwebp reports both as `VP8_STATUS_OUT_OF_MEMORY`, and the text is `cannot decode picture: VP8_STATUS_OUT_OF_MEMORY` for both: neither the code nor the text tells them apart | `VP8_STATUS_OUT_OF_MEMORY` |
+| animation to `DecodeYCbCr` or `DecodeNYCbCrA` | check `GetFeatures().HasAnimation` first | `VP8_STATUS_UNSUPPORTED_FEATURE` |
+| truncated file | `StatusCode` | `VP8_STATUS_NOT_ENOUGH_DATA` |
+| broken file, or not WebP at all (from a stream, reading stops at the first bytes that show it, so a later error of the reader is not seen) | `StatusCode` | `VP8_STATUS_BITSTREAM_ERROR` |
+| invalid options (`Crop` outside the picture, `Scale` with `DecodeYCbCr`, a field of `Options.Limits` negative other than `decoder.NoLimit`; for `Animation` and `NewAnimationDecoder` also a `Crop` or `Scale` with one size set or a negative size) | `StatusCode` | `VP8_STATUS_INVALID_PARAM` |
+| any other error of the reader (network) | returned as it is: `ok == false` after the rows above | none |
+
+`Encoder` keeps v1's texts: `cannot validate config` for invalid
+options (`NewEncoder`), without a code, and `cannot encode webppicture` for
+a failed encode (also from `NewEncoder`, for an `Options.Metadata` that no
+file can hold), which unwraps (`errors.Unwrap`) to the detailed cause:
+`StatusCode` reports the code of that cause, if it has one, although the
+text shows none.
+
+## Animated WebP
+
+Since v2.3.0 every call that decodes a single image returns the poster of
+an animated file: the first frame placed at its offset on a transparent
+black image of the canvas size, which is the first image libwebp's
+`WebPAnimDecoder` gives. Tell animated files apart with
+`GetFeatures().HasAnimation`, not by an error.
+
+| Entry point | Still file | Animation, v2.0.x to v2.2.x | Animation, since v2.3.0 |
+|---|---|---|---|
+| `image.Decode` | `*image.NRGBA`; when `golang.org/x/image/webp` is linked in, its result | `VP8_STATUS_UNSUPPORTED_FEATURE`; `webp: invalid format` when `golang.org/x/image/webp` is linked in | the poster, an `*image.NRGBA` of the canvas size; `webp: invalid format` when `golang.org/x/image/webp` is linked in, since `image.Decode` then uses it (see [Decode](#decode)) |
+| `webp.Decode`, `webp.DecodeInto`, `webp.DecodeContext`, `webp.DecodeIntoContext`; `Decode`, `DecodeInto`, `DecodeContext`, `DecodeIntoContext` of a `Decoder` from `NewDecoder` or `NewDecoderBytes` | `*image.NRGBA` | `VP8_STATUS_UNSUPPORTED_FEATURE` | the poster; options below |
+| `image.DecodeConfig`, `webp.DecodeConfig` | size of the picture, `color.RGBAModel`; when `golang.org/x/image/webp` is linked in, `image.DecodeConfig` gives its result: the size, and `color.YCbCrModel`, `color.NYCbCrAModel` or `color.NRGBAModel` (see [Decode](#decode)) | size of the canvas | the same, which is the size `webp.Decode` returns without `Crop` and `Scale`; no limit applies to `webp.DecodeConfig`, nor to `image.DecodeConfig` unless `golang.org/x/image/webp` is linked in: a canvas larger than `MaxPixels` is reported, and `webp.Decode` refuses it with an error that wraps a `*decoder.LimitError` |
+| `webp.GetFeatures` (reads the headers only) | size, alpha, format | canvas size, `HasAnimation`, `Format` undefined | the same; `Background` is zero; `HasAlpha` is the VP8X flag: the poster may be transparent even when it is false |
+| `GetFeatures` of a `Decoder` | the same | the same | the same, and `Background` is the color of the ANIM chunk |
+| `DecodeYCbCr`, `DecodeNYCbCrA` | the Y'CbCr planes of a lossy picture | `VP8_STATUS_UNSUPPORTED_FEATURE` (a truncated one: `VP8_STATUS_NOT_ENOUGH_DATA`; some chunk layouts: `VP8_STATUS_BITSTREAM_ERROR`) | `VP8_STATUS_UNSUPPORTED_FEATURE` for every file `GetFeatures` reports as animated, truncated or damaged ones included: a composited picture has no Y'CbCr form |
+| `NewDecoder`, `NewDecoderBytes` | success | success | the same verdict; no limit applies |
+
+The poster:
+
+- is refused exactly when libwebp refuses the file in
+  `WebPAnimDecoderNew` (its demuxer: the chunk layout, the bitstream
+  headers and the bounds of every frame) or in the decoding of the first
+  frame. A file shorter than its RIFF header says gives
+  `VP8_STATUS_NOT_ENOUGH_DATA`, the other refusals of the demuxer
+  `VP8_STATUS_BITSTREAM_ERROR`, and the first frame the code of its
+  decoder. The compressed data of the later frames is not read, so damage
+  there does not matter. With `Crop`, damage to the first frame outside
+  the cropped area may go unnoticed, as for still pictures.
+- takes `Crop`, `Scale` and `Flip` on the canvas (`Crop` is not rounded to
+  even coordinates, `Scale` works on premultiplied RGBA as for lossless
+  pictures, and filtering is not bypassed when scaling), and the other
+  options on the first frame. A `Crop` or `Scale` with a zero size is
+  ignored, as for still pictures.
+- fails with an error that wraps a `*decoder.LimitError` (find it with
+  `errors.As`) when the canvas exceeds `Options.Limits.MaxPixels`, before
+  anything else is read; `MaxFrames` and `MaxTotalPixels` do not apply to
+  it.
+- costs no more memory with more frames: with `NewDecoderBytes` and a
+  `dst` that has grown to the output size, `NewDecoderBytes` and
+  `DecodeInto` together allocate about what they do for a still picture
+  (under 1 KB without `Scale` and `Flip`). `DecodeContext` also stops
+  while the frame headers are checked and while the output is cleared.
+
+The poster is tested against libwebp 1.6.0: it is the first image of
+`WebPAnimDecoder`, refused exactly when that is, also on the fuzzing
+corpora; and with `Crop`, `Scale` and `Flip` it is what `dwebp -crop`,
+`-scale` and `-flip` make of a lossless copy of that image (`cwebp
+-lossless -exact`), byte for byte (`Scale` against libwebp's portable C
+rescaler, which `dwebp -noasm` runs on x86-64, as CI checks there:
+libwebp's NEON rescaler rounds by 1 differently in rare cases, and
+otherwise entirely at extreme ratios).
+
+#### Every frame: `AnimationDecoder`
+
+`decoder.AnimationDecoder` returns the frames one at a time, each
+composited on the canvas; a still picture is one frame:
+
+```go
+a, err := decoder.NewAnimationDecoder(r, nil) // or (*Decoder).Animation(opts)
+if err != nil {
+	return err
+}
+defer a.Release()
+for {
+	img, frame, err := a.Next() // NextContext(ctx) to cancel
+	if err == io.EOF {
+		break
+	}
+	if err != nil {
+		return err // "decoder: frame N: VP8_STATUS_…"; the frames before were correct
+	}
+	use(img, frame.Start, frame.Duration) // img is valid until the next call
+}
+```
+
+`Info()` gives the canvas and output sizes, the frame count, the loop count
+(plays, 0 for forever), the ANIM background (a hint: frames are composited
+on transparent black) and the total duration. The first image is the
+poster. The pixel memory does not grow with the frames: one canvas, and one
+more image with `Scale` or `Flip`. How the images compare with libwebp
+1.6.0:
+
+| Options | Images | Checked against |
+|---|---|---|
+| default, `UseThreads` | for animated files, those of `WebPAnimDecoder` (`MODE_RGBA`) byte for byte, including the RGB of transparent pixels; with `NoLimit` in every field of `Limits`, the same animated files refused and the same failing frame | `WebPAnimDecoder` (`anim_raw`) |
+| `BypassFiltering`, `NoFancyUpsampling`, `DitheringStrength`, `AlphaDitheringStrength` | each frame as `WebPDecode` gives it with the option (dithering restarts at every frame), composited as libwebp does | `dwebp` on each frame of `webpmux -get frame`, composited by a model of libwebp |
+| `Crop`, `Scale`, `Flip` | applied to the canvas, never to a frame: the exact rectangle (not rounded to even), `Scale` on premultiplied RGBA with the portable C rescaler | `dwebp -crop`, `-scale`, `-flip` on a lossless copy of each canvas, as for the poster |
+
+Where it differs from libwebp, on purpose:
+
+- `FrameInfo.Start + Duration` is libwebp's timestamp, but libwebp's is a C
+  `int` that overflows past 2^31−1 ms (about 24.8 days), while `Start` and
+  `Info().Duration` count in `int64` and saturate at the largest
+  `time.Duration`.
+- A still picture gives `Decode`'s image and verdict. `WebPAnimDecoder`
+  drops its ALPH chunk without the VP8X alpha flag and refuses a few files
+  that `WebPDecode` accepts.
+- Lossy frames are decoded at their own size: with `Crop` or `Scale`, an
+  animation of one lossy frame can differ from the same still picture,
+  whose crop is rounded to even and which is scaled in Y'CbCr, without
+  its loop filter below 3/4 of its width and height.
+- With `Crop`, a frame that does not reach the crop is not decoded (only
+  its headers are read): damaged data in it goes unnoticed, where
+  `WebPAnimDecoder` and `Next` without `Crop` fail at that frame.
+- The limits (`MaxFrames`, `MaxTotalPixels` and `MaxPixels`; libwebp has
+  none) refuse files libwebp decodes: see
+  [Running on a server](#running-on-a-server). `Animation` also refuses
+  (`VP8_STATUS_INVALID_PARAM`) a `Crop` or `Scale` with one size set or a
+  negative size, which `Decode` ignores, and a `Crop` outside the canvas
+  of an animation (a still picture gets `Decode`'s check of `Crop`).
+
+#### Encoding: `AnimationEncoder`
+
+`encoder.AnimationEncoder` (since v2.3.0) takes the frames one at a time,
+each the whole canvas, and writes the file at the end:
+
+```go
+opts, _ := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 75) // nil means the same
+e, err := encoder.NewAnimationEncoder(w, h, opts, &encoder.AnimationOptions{LoopCount: 0}) // 0: forever
+if err != nil {
+	return err
+}
+defer e.Release()
+for _, f := range frames {
+	if err := e.AddFrameContext(ctx, f.img, f.duration); err != nil { // or AddFrame(f.img, f.duration)
+		return err
+	}
+	if e.Size() >= budget { // the bytes Encode would write now, as an animation
+		return errTooLarge
+	}
+}
+var buf bytes.Buffer // a still picture can be larger than Size (below)
+if err := e.EncodeContext(ctx, &buf); err != nil { // or Encode(&buf)
+	return err
+}
+if int64(buf.Len()) >= budget {
+	return errTooLarge
+}
+_, err = buf.WriteTo(out)
+return err
+```
+
+The package examples scale an animated WebP file down, passing the canvas
+of `AnimationDecoder.Next` to `AddFrameContext` as it is
+(`ExampleAnimationEncoder_transcode`), and convert a GIF
+(`ExampleAnimationEncoder_gif`).
+
+- A frame is read during the call only: it may be changed or reused as
+  soon as `AddFrame` returns.
+- Each frame is coded as the rectangle that changed since the frame
+  before, found as libwebp's `WebPAnimEncoder` finds it: pixels that
+  differ, for lossless; for lossy, pixels whose alpha differs or whose
+  color differs by more than a tolerance that the quality sets (10 at
+  quality 50, 5 at 75, 3 at 90, scaled by alpha). A frame that changes
+  nothing is merged into the one before, which lasts longer, so the file
+  may have fewer frames than `AddFrame` calls. Durations are rounded to
+  milliseconds on the running total: 30 frames of `time.Second/30` last
+  one second. A frame of 0 ms that changes something is kept.
+- When the frames reduce to one, `Encode` writes a still picture, without
+  the duration and the loop count: for an `*image.NRGBA` frame, the bytes
+  `Encoder` writes with the same options. `Size()` does not count that
+  still. When the frame does not cover the canvas, `Encode` codes the
+  whole canvas, with the time and the working memory of `Encoder` on a
+  picture of that size, and the file can be several times larger than
+  `Size()` (lossy, a 16x16 frame on a 512x384 canvas gives 510 bytes for
+  a `Size()` of 134): compare the length of what `Encode` wrote with your
+  budget, as above.
+- Every frame is compared and coded as non-premultiplied RGBA, as libwebp
+  does: an `*image.NRGBA` is read in place, any other image is converted.
+  An `*image.YCbCr` or `*image.NYCbCrA` frame (from `image/jpeg`, or
+  `DecodeYCbCr` of a `Decoder`) therefore goes through RGB
+  (`color.YCbCrToRGB`), so
+  `UseSharpYuv`, `Preprocessing` 2 and 4 and `Exact` apply to it as to an
+  `*image.NRGBA` frame. `Encoder` codes such a picture lossy from its
+  planes and skips those options.
+- libwebp's encoder compares each frame with the frame given before it;
+  this one compares it with what the decoder will show, a canvas of the
+  pixels it has coded, as they were given. Lossy differences below the
+  tolerance therefore do not add up: a pixel shown differs from its input
+  by at most the tolerance plus the error of the last coding of that
+  pixel. libwebp's comparison with the frame before lets a slow change,
+  such as a fade, drift until the next keyframe. On the `spritefade` test
+  clip of `TestAnimSizeTable` (`encoder/anim_size_interop_test.go`: a
+  sprite over a fading 480x320 photo, 30 frames, quality 75),
+  `img2webp -lossy -q 75` writes 22 686 bytes with a lowest PSNR of
+  19.97 dB, this encoder 61 930 bytes and 32.67 dB, and `img2webp` with
+  keyframes (`-kmin 3 -kmax 5`) 80 698 bytes and 32.40 dB. Content that
+  changes a little everywhere costs more bytes than libwebp writes, to
+  show it right.
+- Frames are written without blending, disposal or keyframes (libwebp's
+  encoder tries blending and disposal on each frame). That costs bytes
+  where libwebp would dispose of a frame that moved, or blend a frame
+  whose changes are far apart (see the table below).
+- An invalid argument (a nil frame, a wrong size, a duration outside
+  [0, 16777215 ms]), an `AddFrame` after `Encode` and an
+  `AddFrameContext` whose `ctx` is done before any work change nothing.
+  Any other error of `AddFrame` and `AddFrameContext`, a later
+  cancellation included, is sticky: every later `AddFrame`,
+  `AddFrameContext`, `Encode` and `EncodeContext` call returns it.
+  `Encode` writes nothing until every part of the file is coded, then
+  writes it in several `Write` calls; it may be called again and writes
+  the same bytes, also after a failed `Write` or a cancelled
+  `EncodeContext`, neither of which fails the encoder.
+- `ThreadLevel` and `LowMemory` apply to each frame as for `Encoder`. The
+  bytes do not depend on `ThreadLevel`, `GOMAXPROCS`, the CPU or the
+  `purego` tag; `LowMemory` changes them as for `Encoder` (token
+  partitions at `Method` >= 3, the LZ77 window of lossless).
+
+Sizes next to libwebp 1.6.0's tools, at the same settings (lossless:
+method 4, quality 75; lossy: quality 75, method 4; `go test -tags interop
+-run '^TestAnimSizeTable$' -v ./encoder`, which prints every clip):
+
+| Clip | Mode | This encoder | `img2webp` | `img2webp -kmin 3 -kmax 5` | `gif2webp` |
+|---|---|---|---|---|---|
+| sprite over a photo, 480x320, 24 frames | lossless | 133 984 B | 132 224 B | | |
+| | lossy | 20 256 B, 35.11 dB | 20 174 B, 35.05 dB | 59 986 B, 36.25 dB | |
+| fading photo, 30 frames | lossless | 3 202 736 B | 3 295 666 B | | |
+| | lossy | 50 378 B, 32.77 dB | 50 628 B, 32.73 dB | 50 562 B, 32.73 dB | |
+| sprite over a fading photo, 30 frames | lossless | 3 150 040 B | 3 251 664 B | | |
+| | lossy | 61 930 B, 32.67 dB | 22 686 B, 19.97 dB | 80 698 B, 32.40 dB | |
+| GIF-like sticker on a transparent canvas, 240x180, 30 frames | lossless | 6 636 B | 5 988 B | | 6 256 B |
+| | lossy | 22 038 B, 35.41 dB | 21 600 B, 35.41 dB | 25 044 B, 35.35 dB | 25 044 B, 35.35 dB |
+| 18 animated fixtures of `decoder/testdata/anim`, 30x24 to 160x96 (all but the crafted ones and the 480x40 GIF ticker) | lossless | 0.4% more in total | | | |
+| | lossy | 4.4% more in total | | | |
+
+The PSNR is the lowest, over the input frames, of what the file shows
+during each, on premultiplied RGB; lossless files show every frame
+exactly. The fixtures are small clips made by libwebp's tools.
+libwebp's encoder also tries to blend each frame and to dispose of the
+one before, which this encoder does not. On the four `spr_clear_*`
+fixtures, a box with sharp edges that moves on a transparent canvas,
+libwebp can dispose of the box and code it again at its new place, where
+this encoder codes the old and the new place in one rectangle: up to 31%
+more bytes (294 B for 224 B) and a PSNR lower by 1.7 to 20 dB (39.5 dB
+at worst). On the other fixtures it costs up to 19% more bytes (1550 B
+for 1302 B), and on them and on the sticker the PSNR is within 0.1 dB of
+`img2webp`'s.
 
 ## Threads
 
@@ -458,20 +787,99 @@ goroutine; both before the NEON trellis quantization) and at method 4 in
 
 ## Running on a server
 
-The library sets no process-wide limits itself. For a service that decodes
-or encodes untrusted pictures:
+The library sets no process-wide limits itself: every call that decodes
+pixels has default limits (`decoder.Options.Limits`), which you change per
+call. For a service that decodes or encodes untrusted pictures:
 
 - Bound the size of every input: `decoder.NewDecoder` (and with it
-  `webp.Decode` and `image.Decode`) reads the whole input into memory
-  first; from an input read in pieces (a request body) it stops as soon
-  as the bytes read so far show that it is not a valid WebP file (a JPEG
-  after 12 bytes), from a file if its first 12 bytes show it.
-  `webp.DecodeConfig`, `image.DecodeConfig` and `webp.GetFeatures` stop
-  at the frame header, but in an extended file they still read every
-  chunk before it (ICC profile, alpha data, unknown chunks), up to the
-  RIFF size of about 4 GiB. Wrap request bodies in `http.MaxBytesReader`,
-  other readers in `io.LimitReader`, and bound the time spent reading
-  them (see [Cancellation](#cancellation)).
+  `webp.Decode`, and `image.Decode` unless `golang.org/x/image/webp` is
+  linked in) reads the whole input into memory first; from an input read
+  in pieces (a request body) it stops as soon as the bytes read so far
+  show that it is not a valid WebP file (a JPEG after 12 bytes), from a
+  file if its first 12 bytes show it. `webp.DecodeConfig`,
+  `webp.GetFeatures` and `image.DecodeConfig` (unless
+  `golang.org/x/image/webp` is linked in) stop at the frame header, but
+  in an extended file they still read every chunk before it (ICC
+  profile, alpha data, unknown chunks), up to the RIFF size of about
+  4 GiB. Wrap request bodies in `http.MaxBytesReader`, other readers in
+  `io.LimitReader`, and bound the time spent reading them (see
+  [Cancellation](#cancellation)). A body over the `http.MaxBytesReader`
+  limit gives `*http.MaxBytesError` only when it starts as a WebP file
+  with valid headers; any other is refused at its first bytes as a
+  broken file (`VP8_STATUS_BITSTREAM_ERROR`: a 422, not a 413).
+- Bound the area of every picture with `Options.Limits.MaxPixels`. The
+  default, 1<<28 pixels (16384x16384, the largest still picture, so it
+  refuses none), already stops an 84-byte file that declares a 65536x65535
+  canvas; a service sets its own, for example 4096x4096 (1<<24). Every
+  call that decodes pixels checks it before allocating them, on the area
+  of a still picture or on the canvas of an animation, and fails with an
+  error that wraps a `*decoder.LimitError` (test
+  `errors.Is(err, webp.ErrLimitExceeded)`, or `errors.As`, not a type
+  assertion): answer 413 or 422 and do not retry (see
+  [Telling errors apart](#telling-errors-apart)). It counts the input
+  only, whatever `Crop` and `Scale` are: bound `Scale` yourself.
+  `NewDecoder`, `NewDecoderBytes`, `DecodeConfig` and `GetFeatures` apply
+  no limit; they report the size (for an animation, the canvas, which is
+  the size of its poster), so checking `GetFeatures()` before decoding
+  (below) remains the way to apply other bounds, such as a maximum width.
+- Bound the ratio of `Scale` as well where wrong pixels matter. Like
+  libwebp's portable C rescaler, which it follows bit for bit, `Scale`
+  adds up each output pixel in 32 bits, and too many source pixels in one
+  output row overflow the sum: the pixels come out unrelated to the
+  picture. A picture W pixels wide and H high (for an animation, its
+  canvas; with `Crop`, the cropped area) scaled to w x h keeps its sums
+  in range, lossy or lossless, while W·max(H/h, 1) stays under 2^32/255,
+  about 16.8 million, or (w−1)·max(H/h, 1) when w > W. An opaque
+  16384x1029 picture scaled to 3x1 comes out transparent, 16384x16384 to
+  3x2 with alpha 0x1f, as with `dwebp -noasm` on x86-64; libwebp's NEON
+  rescaler, which `dwebp` runs on arm64, gives other wrong pixels there,
+  and differs from half that bound (2^31/255) on, where the C rescaler
+  can be 1 too low. Refuse such ratios, or scale in two steps.
+
+  The rescaler overflows in one more place, at any ratio: to enlarge the
+  height it multiplies by 2^32/x in 32 bits, where x is the source width
+  (w−1 when w > W), and for x = 1 that is 0. A picture or `Crop` 1 pixel
+  wide scaled to at most 2 pixels wide and to more than its height comes
+  out with every plane 0: transparent black if lossless, opaque 008800 if
+  lossy (Y = U = V = 0), with alpha 0 too if lossy with alpha. A lossy
+  picture or `Crop` 1 or 2 pixels wide, whose U and V planes are 1 pixel
+  wide, scaled to at most 2 pixels wide and more than ⌈H/2⌉ high loses
+  its chroma (U = V = 0), even at its own size: it comes out green,
+  00ff00 for mid tones such as c86432, 33ff00 for white, 00b800 for dark
+  gray. libwebp gives the same with each of its rescalers. Refuse such
+  sizes where they matter.
+- `image.Decode` always uses the default limits (none when
+  `golang.org/x/image/webp` is linked in and decodes instead, see
+  [Decode](#decode)); for others pass
+  `Options` to `webp.Decode`, `webp.DecodeIntoContext` or a
+  `decoder.Decoder`. To combine two sets of limits, take the stricter
+  field by field of their `Effective()` values, which replace 0 with the
+  current default and `decoder.NoLimit` with the largest value:
+  `min(a.Effective().MaxPixels, b.Effective().MaxPixels)`. The `min` of
+  the fields themselves would turn a bound and a 0 into 0, the default.
+- On 32-bit targets and wasm, lower `MaxPixels`, for example to 1<<26:
+  a picture of 1<<28 pixels is already 1 GiB of output, and with the
+  input and the codec's working memory the address space can run out,
+  which Go reports as a fatal error that no `recover` catches.
+- Command-line and batch tools on trusted files can raise the limits, or
+  set a field to `decoder.NoLimit`. Never for untrusted input: without
+  `MaxPixels`, that 84-byte file asks on 64-bit targets for about 16 GiB
+  in one buffer, and where the memory is missing the process dies.
+- Recover panics around every codec call on untrusted input: the library
+  swallows none. An input that triggers a bug panics on the goroutine that
+  made the call, also when the bug is in one of the codec's helper
+  goroutines (`UseThreads`, `ThreadLevel`), whose panic is raised again
+  there with the helper's stack. `net/http` recovers the panic of a
+  handler, but only logs it and drops the connection, and nothing
+  recovers a goroutine you start yourself: its panic ends the process. In
+  each worker (and handler), `defer` a function that calls `recover()`,
+  logs the panic with a hash of the input, keeps the input and answers
+  500; then report the input privately, through GitHub's
+  [private vulnerability reporting](https://github.com/kolesa-team/go-webp/security/advisories/new),
+  not in a public issue: see [SECURITY.md](SECURITY.md), which also
+  covers an input that makes the decoder hang or use memory out of
+  proportion to the picture it declares. Since v2.3.0 an animated file
+  goes through a new demuxer on the default `Decode` path.
 - Bound the number of concurrent codec calls to about `GOMAXPROCS` (a
   semaphore), and queue or shed the rest. Every call needs its working
   memory at once, and more concurrent calls than cores only add memory.
@@ -486,6 +894,86 @@ or encodes untrusted pictures:
   bytes however large the file, or a few KB with `UseThreads` (for its
   goroutines). `webp.DecodeIntoContext(ctx, r, dst, options)` decodes a
   reader in one call, without that check.
+- For animations (`decoder.AnimationDecoder`), bound `MaxFrames` (default
+  1<<16) and `MaxTotalPixels` too (default 1<<30, counted as the frames
+  times the larger of the canvas and the `Scale` output: 517 frames of
+  1920x1080, about 17 s at 30 fps). `Animation` and `NewAnimationDecoder`
+  check them while they read the frame headers, after `MaxPixels` and
+  before any pixel, and fail with an error that wraps a
+  `*decoder.LimitError` whose `Value` is the exact demand. A transcoding
+  service can start from `MaxPixels` 4096x4096 (1<<24), `MaxFrames` 2000
+  and `MaxTotalPixels` 1<<28 (about 129 frames of 1920x1080, 4.3 s at 30
+  fps, or 1024 frames of 512x512; `MaxFrames` binds first only below about
+  366x366), then adjust them to its traffic. When `errors.As` finds a
+  `*LimitError` for `MaxFrames` or `MaxTotalPixels`, it can serve the
+  poster instead: `Decode` checks `MaxPixels` only. The limits bound the
+  decoder's work, and the pixels that an encoder fed with the frames takes
+  (the frames times the output); bound the time of that encoder with a
+  deadline.
+- An `AnimationDecoder` holds its memory from `Animation` to `Release` (or
+  to the `io.EOF` or failing error of `Next`): count it as one call in the
+  semaphore for that whole time, weighted by its memory. That is the input
+  (once with `NewDecoderBytes`, twice with `NewDecoder` of a
+  `bytes.Reader`, which it copies) and the copies of its first ICCP, EXIF
+  and XMP chunks (up to the input's size again), 4 bytes per pixel of the
+  canvas (of the `Crop`), 4 per pixel of the output with `Scale` or
+  `Flip`, the working memory of the largest lossless frame or alpha
+  plane, 1 byte per pixel of the largest quantized alpha plane with
+  `AlphaDitheringStrength`, a few MB of rows, and about 48 bytes per
+  frame. The lossless working memory is buffers that grow with the area
+  (about 21 MB at 4096x4096, 212 MB at 16384x16384) and Huffman tables
+  that grow with the compressed data, as for a lossless still picture:
+  libwebp's encoder and this library's write at most 2600 groups of codes
+  (some tens of MB), but a crafted frame can have 65536, and one of 1 MB
+  needs about 2 GB of heap (libwebp's `dwebp`, 0.9 GB). So for a
+  4096x4096 canvas without `Scale` and `Flip`, count about 90 MB besides
+  the input, its metadata and the Huffman tables, and weigh a request by
+  its input size too (up to about 2 KB of heap per byte), or bound the
+  input size per pixel of the canvas. Only the frame table grows with the
+  number of frames, but the limits bound one request: concurrent ones
+  multiply the total. To decode without a copy
+  and with cancellation, read the body yourself (bounded as above), then
+  call `decoder.NewDecoderBytes`, `GetFeatures()`, `Animation(opts)` and
+  `NextContext(ctx)` for each frame. Leave the buffer untouched until
+  `Release` returns, or until `Next` or `NextContext` has returned `io.EOF`
+  or another error that fails the decoder (a `NextContext` cancelled
+  before any work on the frame does not).
+- `encoder.AnimationEncoder` has no limits of its own: bound the frames
+  you give it (frames times canvas, which `MaxTotalPixels` bounds for the
+  frames of an `AnimationDecoder`), stop at your own budget with
+  `Size()`, the bytes `Encode` would write now as an
+  animation (for example once the output reaches the size of the
+  original: serve that instead), check the length of what `Encode` wrote
+  before you serve it, and give `AddFrameContext` and `EncodeContext` a
+  deadline. When the frames reduce to one that does not cover the canvas,
+  `Encode` codes the whole canvas as a still picture, with the time and
+  the working memory of `Encoder` on a picture of that size, and that
+  still, which `Size()` does not count, can be several times larger.
+  Between its calls it holds 4 bytes per pixel of the canvas (what the
+  animation shows so far), 4 more once a frame other than an
+  `*image.NRGBA` has been added (the canvas it converts such frames into),
+  and the encoded frames, about the size of the file. Each kept frame
+  also costs about 60 bytes that `Size()` does not count (a record of 72
+  bytes, 48 on 32-bit platforms, the spare capacity of the slice of
+  records and the rounding of its payloads to the allocator's size
+  classes, less the headers it adds to the file), so that frames of a few
+  changed pixels each take up to about twice the size of the file. Each
+  frame's encode takes the working memory of a still picture the size of
+  the changed rectangle and gives it back once the frame is encoded; with
+  `ThreadLevel` and without `LowMemory`, a lossy rectangle with
+  transparency from 64K pixels may hold two lossless working sets for its
+  alpha plane at once, as in `Encoder`. A transcode of a 1920x1080
+  animation, frame by frame from an `AnimationDecoder`, thus holds about
+  8 MB of canvas in the encoder and the output so far, besides the
+  decoder's memory. The file must fit in the 32-bit RIFF size, about
+  4 GiB, and on 32-bit platforms and wasm in about 2 GiB: a frame that
+  would take it past that fails with the code `VP8_STATUS_OUT_OF_MEMORY`,
+  an error that every later call returns. On 32-bit platforms and wasm,
+  the canvases, those 60 bytes a frame and a frame's working memory next
+  to nearly 2 GiB of frames can still exhaust the address space, which Go
+  reports as a fatal error that no `recover` catches: bound the frames
+  and the output well below. `Release` gives the canvases back to the
+  buffers kept under the budget of `SetBufferLimit` (below).
 - Set `GOMEMLIMIT` to about 1.3-1.5x the expected working set (roughly
   4-5 bytes per pixel per concurrent decode, plus encodes), below the
   container's memory limit; the garbage collector then keeps large
@@ -493,10 +981,11 @@ or encodes untrusted pictures:
   measurements of 15 concurrent decodes `GOMEMLIMIT` alone cost 7-33%
   more CPU; together with `DecodeInto` it cost nothing measurable.
 - Between calls the encoders keep reusable buffers (the lossy and lossless
-  working sets, snapshots of released `Encoder`s, alpha planes) under one
-  process-wide budget: 256 MiB (64 MiB on 32-bit platforms), or an eighth of
-  the Go memory limit (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is
-  lower, re-read at most once a second. Buffers unused for 15 s are dropped
+  working sets, snapshots of released `Encoder`s, canvases of released
+  `AnimationEncoder`s, alpha planes) under one process-wide budget: 256 MiB
+  (64 MiB on 32-bit platforms), or an eighth of the Go memory limit
+  (`GOMEMLIMIT`, `debug.SetMemoryLimit`) when that is lower, re-read at
+  most once a second. Buffers unused for 15 s are dropped
   at the next garbage collection, which the runtime forces at least every
   two minutes. A single large encode may keep its whole working set for that
   long (about 200 MB after a 12 MP lossless encode): that is what makes
@@ -529,10 +1018,6 @@ or encodes untrusted pictures:
   a process confined to one L3 domain (cpuset, `taskset`); see
   [Threads](#threads).
 
-If an input makes the decoder panic, hang, or use memory out of proportion
-to the picture it declares, please report it privately: see
-[SECURITY.md](SECURITY.md).
-
 ## Assembly and the `purego` tag
 
 On arm64 (Linux, macOS, Windows) and amd64 (every operating system) the
@@ -547,6 +1032,8 @@ cgo):
   of lossy pictures the palette lookup and the horizontal and vertical
   unfilters;
 - scaling (`Scale`): libwebp's rescaler and the alpha premultiplication;
+- animation decoding: the blend of a frame over the canvas (NEON on
+  arm64, SSE4.1 and AVX2 on amd64);
 - lossy encoding: forward and inverse DCT, quantization, distortion
   metrics, intra prediction and the analysis histogram, the trellis
   quantization of method 6 (NEON on arm64, AVX2 and AVX-512 on amd64),
@@ -554,7 +1041,10 @@ cgo):
 - lossless encoding: predictor residuals, subtract-green, the entropy
   estimates, the hash-chain match search, the RLE, LZ77 and colour cache
   passes, the histograms and the entropy-coded writer, and on amd64 also
-  the cross-color estimate.
+  the cross-color estimate;
+- animation encoding: the lossy compare of a frame with the previous
+  canvas, in the search of the rectangle that changed (NEON on arm64,
+  SSE4.1 and AVX2 on amd64).
 
 Every arm64 CPU has NEON. On amd64 the kernels come in levels, and the
 highest one the CPU supports is picked once, at program start, from CPUID
@@ -563,9 +1053,9 @@ system saves the vector registers):
 
 | Level | CPUs | What runs at this level |
 |---|---|---|
-| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has no SSE4.1 version: at this level method 6 runs it as Go code |
-| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels; the trellis quantization of method 6, 8 blocks at a time |
-| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6), 16 blocks at a time, and the lossless encoder's hash chain search and RLE parse (the three measured on Zen 5 only); with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later): the lossless decoder's palette lookups, the rescaler's shrink of RGBA rows (scaled lossless decodes) and the fancy upsampling of lossy decodes to RGBA (the last two measured on Zen 5 only); every other kernel runs the code of the AVX2 level, as a wider one is kept only if it makes a whole encode or decode at least 5% faster |
+| SSE4.1 | x86-64 CPUs since about 2011 (Intel since 2008, AMD since Bulldozer) | every amd64 kernel but the trellis quantization, which has no SSE4.1 version: at this level method 6 runs it as Go code; among them the animation decoder's blend and the animation encoder's lossy frame compare (the two measured on Zen 5 only) |
+| AVX2 (x86-64-v3) | Intel Haswell (2013) and later, AMD Excavator and Zen and later: practically every x86 server in use | 256-bit versions where they measured faster: most decoder kernels, the rescaler, the lossy encoder's transforms, quantizer and distortion metrics, three of the lossless encoder's kernels; the trellis quantization of method 6, 8 blocks at a time; the animation decoder's blend and the animation encoder's lossy frame compare, 8 pixels at a time (the two measured on Zen 5 only) |
+| AVX-512 (x86-64-v4) | Intel Xeon since Skylake-SP, AMD Zen 4 and later | the lossy encoder's trellis quantization (method 6), 16 blocks at a time, and the lossless encoder's hash chain search and RLE parse (the three measured on Zen 5 only); with AVX-512 VBMI (Intel Ice Lake and later, AMD Zen 4 and later): the lossless decoder's palette lookups, the rescaler's shrink of RGBA rows (scaled lossless decodes) and the fancy upsampling of lossy decodes to RGBA (the last two measured on Zen 5 only); every other kernel runs the code of the AVX2 level, as a wider one is kept only if it makes a whole encode or decode at least 5% faster (for the animation decoder's blend and the animation encoder's lossy frame compare, at least 1% faster than their AVX2 version) |
 
 CPUs without SSE4.1 (or, for the lossy encoder, POPCNT) run the pure Go
 code.
@@ -614,9 +1104,18 @@ error messages such as `cannot decode picture: VP8_STATUS_BITSTREAM_ERROR` or
 
 Other differences worth knowing:
 
-- Errors returned by the decoder can be unwrapped (`errors.As`) to an error
-  carrying the libwebp status code and a detailed message; encoder errors
-  unwrap (`errors.Unwrap`) to the detailed cause.
+- v1 and v2.0.x to v2.2.x answered an animated WebP with
+  `VP8_STATUS_UNSUPPORTED_FEATURE`; since v2.3.0 `Decode`, `DecodeInto`,
+  their `Context` variants, `webp.Decode*` and `image.Decode` (unless
+  `golang.org/x/image/webp` is linked in, see [Decode](#decode)) return its
+  poster (see [Animated WebP](#animated-webp)). Code that relied on that
+  error, for example to pass the original file through or to flag it,
+  must check `GetFeatures().HasAnimation`.
+- `decoder.StatusCode` (and `webp.StatusCode`) returns the libwebp status
+  code of the decoder's errors, also when they are wrapped (see [Telling
+  errors apart](#telling-errors-apart)); the errors unwrap to one with a
+  detailed message. Encoder errors unwrap (`errors.Unwrap`) to the
+  detailed cause.
 - `webp.DecodeConfig` reads only the file headers instead of the whole input.
   As in v1 it reports `color.RGBAModel`, although decoded images are
   `*image.NRGBA`.
@@ -688,7 +1187,16 @@ Other differences worth knowing:
 - Allocations are limited like libwebp's `WEBP_MAX_ALLOCABLE_MEMORY`
   (16 GiB on 64-bit targets, just under 2 GiB on 32-bit ones and on wasm,
   whose heap is at most 4 GiB): a `Scale` or crop whose output would
-  exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`.
+  exceed it fails with `VP8_STATUS_OUT_OF_MEMORY`. So does the poster of
+  an animation whose canvas (4 bytes per pixel) would exceed it, whatever
+  the options, as libwebp allocates the canvas in `WebPAnimDecoderNew`;
+  only 32-bit targets and wasm can see this, with `MaxPixels` raised.
+  There, `Animation` and `NewAnimationDecoder` also refuse with that code
+  an animation whose canvas, `Scale` or `Flip` output and decoder working
+  memory exceed the cap together (a 16384x16384 canvas with `Flip`, for
+  example), which libwebp, checking each allocation alone, accepts: in
+  an address space of 4 GiB they could end `Next` in a fatal out of
+  memory.
 - Raw VP8/VP8L bitstreams without a RIFF header are accepted by
   `decoder.NewDecoder`, `decoder.NewDecoderBytes`, `webp.Decode`,
   `webp.DecodeConfig` and `webp.GetFeatures`, as in libwebp;
@@ -725,7 +1233,7 @@ allocated per operation. The CPU time that `UseThreads` and
 ### Apple M5 Pro (arm64)
 
 15 CPU cores, 24 GiB RAM, macOS 27.2.1, Go 1.27.1, darwin/arm64, Homebrew
-libwebp 1.6.0; measured on 2026-12-02.
+libwebp 1.6.0; measured on 2026-12-02, for v2.1.0.
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (NEON) |
 |---|---|---|---|
@@ -839,14 +1347,14 @@ pictures 1.7-3.4x faster, with far fewer allocations.
 A bare-metal server: AMD EPYC 4345P (Zen 5, 8 cores in one core complex
 with a 32 MB L3 cache, SMT off, `performance` frequency governor), 60 GiB
 RAM, Ubuntu 22.04 (Linux 5.15), Go 1.27.1, linux/amd64, libwebp 1.6.0
-built from source; measured on 2026-12-02 with nothing else running, the
-same method and the same `benchmarks/run.sh` as above. The CPU has
-AVX-512 with VBMI and full-width 512-bit units, so v2 runs its AVX-512
-level: the trellis quantization of method 6 and the lossless encoder's
-hash chain search and RLE parse run AVX-512 kernels, and with VBMI so do
-the lossless decoder's palette lookups, the rescaler's shrink of RGBA
-rows and the fancy upsampling; every other kernel runs the code of the
-AVX2 level.
+built from source; measured on 2026-12-02, for v2.1.0, with nothing else
+running, the same method and the same `benchmarks/run.sh` as above. The
+CPU has AVX-512 with VBMI and full-width 512-bit units, so v2 runs its
+AVX-512 level: the trellis quantization of method 6 and the lossless
+encoder's hash chain search and RLE parse run AVX-512 kernels, and with
+VBMI so do the lossless decoder's palette lookups, the rescaler's shrink
+of RGBA rows and the fancy upsampling; every other kernel runs the code of
+the AVX2 level.
 
 | Benchmark | v1 (libwebp) | v2, pure Go (`-tags purego`) | v2 (assembly) |
 |---|---|---|---|
@@ -1044,10 +1552,85 @@ benchmarks.
 go test ./...                              # unit, round-trip and conformance tests
 go test -tags purego ./...                 # the same on the pure Go code path
 go test -tags interop ./...                # also compare with cwebp/dwebp (libwebp tools in PATH)
+ANIM_RAW=/tmp/anim_raw make interop      # also animations against libwebp's WebPAnimDecoder
+REFINE_RECT=/tmp/refine_rect make interop  # also AnimationEncoder's rectangles against libwebp's
+go test -tags interop -run '^TestAnimSizeTable$' -v ./encoder  # AnimationEncoder's sizes next to img2webp's
 go test -run '^$' -fuzz FuzzDecode -fuzztime 20s ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
+
+`anim_raw` is `decoder/testdata/anim/anim_raw.c` built against libwebp
+1.6.0, as `decoder/testdata/anim/gen.sh` shows (`refine_rect` is
+`encoder/testdata/anim/refine_rect.c`, built as its comment shows). With
+`anim_raw`, `TestInteropReplayCorpus` compares libwebp and this package on
+the seeds and committed corpora of the fuzz targets that read WebP files:
+the verdicts, the frame tables and the posters. `REPLAY_CORPUS` adds
+directories (a list like `PATH`) of corpus files or raw inputs, such as
+the corpora that fuzzing those targets leaves in the cache. `go test
+-fuzz` leaves them in `$(go env GOCACHE)/fuzz`. The test fails unless
+each directory listed exists and gives at least one input (a `[]byte` or
+`string` value of a corpus file, or a raw file). A target that found
+nothing new has no directory in the cache, so list only the directories
+of these targets that exist:
+
+```bash
+C=$(go env GOCACHE)/fuzz/github.com/kolesa-team/go-webp/v2 X= R=
+for t in decoder/FuzzDecode decoder/FuzzNewDecoderStream decoder/FuzzNewDecoderBytes \
+    decoder/FuzzAnimDecode internal/container/FuzzDemux internal/container/FuzzParse; do
+    for d in "$C/$t" ${X:+"$X/${t%/*}/testdata/fuzz/${t##*/}"}; do
+        if [ -d "$d" ]; then R=$R${R:+:}$d; fi
+    done
+done
+CI=true ANIM_RAW=/tmp/anim_raw REPLAY_CORPUS=$R \
+  go test -count=1 -tags interop -run '^TestInteropReplayCorpus$' -v ./decoder
+```
+
+The fuzz campaign (below) keeps its corpora in `<out>/gocache/fuzz`
+(`<out>` is its `-o` directory), not in `$(go env GOCACHE)`, and its new
+failing inputs in `<out>/crashers`. For a campaign set `C` to
+`<out>/gocache/fuzz/github.com/kolesa-team/go-webp/v2` and `X` to
+`<out>/crashers`: the loop then adds the crashers of these targets too.
+Replay on Linux or macOS, where anim_raw builds against libwebp; from a
+Windows machine, copy `<out>/gocache/fuzz` and `<out>/crashers` there
+first. Do not list `<out>/crashers` itself: the campaign makes it when
+it starts, so it is empty when the campaign found nothing, and it may
+hold only the crashers of targets that take numbers only, which give no
+input. `go test -fuzz` writes its failing inputs into the checkout,
+where the test reads them anyway. Corpus files without a `[]byte` or
+`string` value (of the targets that take numbers only) are skipped and
+counted, so `$C` itself also works, though it replays the byte inputs of
+every other target too.
+
+For a replay of the corpora that fuzzing leaves, in the cache or after a
+campaign, build `anim_raw` against libwebp without its SIMD code. A
+default build of libwebp 1.6.0 (a prebuilt tarball, Homebrew's, or one
+built as in [Reproducing the measurements](#reproducing-the-measurements))
+runs SSE2 or NEON inverse DCTs. They work in 16-bit lanes and give the
+pixels of libwebp's C code for the coefficients an encoder produces, but
+fuzzed inputs can have much larger ones, and on some of those the C,
+SSE2 and NEON code give three different pictures. This package decodes
+as the C code does on every input, so against a SIMD build
+`TestInteropReplayCorpus` fails on such inputs with "the poster differs
+from libwebp's first canvas". The other interop tests, and this one on
+the seeds and committed corpora alone, pass against a default build: CI
+runs them against the linux-x86-64 and linux-aarch64 tarballs. To build
+libwebp 1.6.0 without SIMD, in the directory where its release tarball
+is unpacked:
+
+```bash
+cmake -S libwebp-1.6.0 -B /tmp/webp-build -DWEBP_ENABLE_SIMD=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/libwebp-c \
+  -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build /tmp/webp-build && cmake --install /tmp/webp-build
+```
+
+Then build `anim_raw` as `gen.sh` shows, with `LIBWEBP_DIR=/tmp/libwebp-c`.
+
+`TestInteropXImage` builds a program that also links in
+`golang.org/x/image/webp` (fetched through `GOPROXY` unless the module
+cache holds it) and checks what [Decode](#decode) and the tables say of
+`image.Decode` and `image.DecodeConfig` in such a program.
 
 CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the

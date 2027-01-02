@@ -1,0 +1,287 @@
+# The non-premultiplied blending of libwebp 1.6.0's WebPAnimDecoder
+# (BlendPixelRowNonPremult, src/demux/anim_decode.c), as
+# testdata/blendvec.c writes it; TestInteropBlendVectors checks that.
+#
+# vector SRC DST OUT WHAT
+#     SRC blended over DST gives OUT; pixels are 0xAABBGGRR
+# check NAME VALUE
+#     a property counted over every (src alpha, dst alpha)
+# sample V...
+#     the channel values of the table: every (src, dst) pair of
+#     them in each channel: for n values, pair k is
+#     (V[k / n], V[k % n]), and pixel p of a row has pair p in
+#     red, pair p + n*n/3 in green and pair p + 2*n*n/3 in blue
+#     (modulo n*n, divisions rounded down), 256 pixels
+# sa A fnv1a64 HEX
+#     for src alpha A: for each dst alpha from 0 to 255, the row of
+#     those pixels blended over the row of their dst pixels;
+#     64-bit FNV-1a of the bytes of all 256 rows (R, G, B, A)
+vector 0x80646464 0xff646464 0xff636363 same colour over opaque
+vector 0x37c8c8c8 0x00000000 0x37c7c7c7 translucent over transparent
+vector 0x40c8c8c8 0x00000000 0x40c8c8c8 alpha 64 (pow2) over transparent
+vector 0x00112233 0x00aabbcc 0x00aabbcc alpha 0 src over (rgb,a0) dst
+vector 0x80ff0000 0x8000ff00 0xc0a95400 translucent over translucent
+vector 0x01ffffff 0xff000000 0xff000000 a1 over opaque
+vector 0xfe000000 0xffffffff 0xff000000 a254 over opaque
+vector 0xff030201 0x06070809 0xff030201 opaque src replaces dst
+vector 0x010180ff 0x00070707 0x010180ff a1 over transparent
+vector 0x801e140a 0x01e6f0fa 0x801e140a a128 over a1
+check blend_a_overflow 0
+check opaque_kept 1
+sample 0 1 2 3 4 63 64 65 127 128 129 191 200 253 254 255
+sa 0 fnv1a64 7439bb84a4067925
+sa 1 fnv1a64 105f6e52ae9a0974
+sa 2 fnv1a64 d53f4adde564a288
+sa 3 fnv1a64 cdd1103cb6b4e426
+sa 4 fnv1a64 adfdc05af57d687d
+sa 5 fnv1a64 36d07017e60fabfc
+sa 6 fnv1a64 2c67144feed9fa74
+sa 7 fnv1a64 afb7ea334e603dea
+sa 8 fnv1a64 be6f769e16c40ac8
+sa 9 fnv1a64 fa243d2d2ca7a485
+sa 10 fnv1a64 0d992e518b760360
+sa 11 fnv1a64 28e1b1877708b241
+sa 12 fnv1a64 4c8b7b63523672ff
+sa 13 fnv1a64 7bca0e6ce7754d68
+sa 14 fnv1a64 49100a8efc36d2ae
+sa 15 fnv1a64 02ee65d93e0cafaa
+sa 16 fnv1a64 a30375c74655ceec
+sa 17 fnv1a64 ae80cb16084e233a
+sa 18 fnv1a64 1047db3e15d040f3
+sa 19 fnv1a64 9f5b418aa2519bbc
+sa 20 fnv1a64 e041da07bcf88ef1
+sa 21 fnv1a64 3f8682ce0dc2e258
+sa 22 fnv1a64 3b9c6a7ec382b694
+sa 23 fnv1a64 0c05c3078ff10ed3
+sa 24 fnv1a64 990cbdbeb6e4bb92
+sa 25 fnv1a64 b6b3e4cbbbe506c0
+sa 26 fnv1a64 0c4348c12a9c65eb
+sa 27 fnv1a64 e588963fa13aaef3
+sa 28 fnv1a64 5caf88905f1854c7
+sa 29 fnv1a64 0ee30e1fb1aa7a31
+sa 30 fnv1a64 3017f28f92fa24e9
+sa 31 fnv1a64 6788d98dda6fa2d3
+sa 32 fnv1a64 0fe1867a4fe81f83
+sa 33 fnv1a64 ad1d5c325faa4c77
+sa 34 fnv1a64 fbf65b1962b494dc
+sa 35 fnv1a64 5867a393d3201195
+sa 36 fnv1a64 55db2692cb52f6cf
+sa 37 fnv1a64 c4ab2650a0bbbf30
+sa 38 fnv1a64 4779ed6ae3bb798d
+sa 39 fnv1a64 f307faec0aaefb0b
+sa 40 fnv1a64 2215540dc71e5bc0
+sa 41 fnv1a64 1ced7b52e544ddf2
+sa 42 fnv1a64 94be8f7132afb460
+sa 43 fnv1a64 7915155ea5b1ddf1
+sa 44 fnv1a64 1f1391d59d9a132d
+sa 45 fnv1a64 b5e7a9b80803189d
+sa 46 fnv1a64 2e3414db4f059b32
+sa 47 fnv1a64 cc126cc1629c95a4
+sa 48 fnv1a64 41bc8a40b09dd1e4
+sa 49 fnv1a64 99de04d57d174672
+sa 50 fnv1a64 c54c3a6cb200aa37
+sa 51 fnv1a64 d21e2999e5b67b28
+sa 52 fnv1a64 6039a717ff76aeb3
+sa 53 fnv1a64 758d70a025d289ee
+sa 54 fnv1a64 31b4db5ab90cbced
+sa 55 fnv1a64 5560d36e948cdeb8
+sa 56 fnv1a64 5cd9a9425940d19c
+sa 57 fnv1a64 2fe6b6c03dc16fae
+sa 58 fnv1a64 f5b1c970e344a8c0
+sa 59 fnv1a64 42c64fb2ed95c9ba
+sa 60 fnv1a64 a3ba9705aa0c1328
+sa 61 fnv1a64 ea36719cf65048b0
+sa 62 fnv1a64 10cb1e1656b7ff78
+sa 63 fnv1a64 40a872d87e9a252f
+sa 64 fnv1a64 bf50d682c99059c5
+sa 65 fnv1a64 42045fa8f0dcfa3b
+sa 66 fnv1a64 288e4ea3fc56354f
+sa 67 fnv1a64 eadebd5a5081146a
+sa 68 fnv1a64 b30cc74d147f507d
+sa 69 fnv1a64 3cc9b6a75cee6769
+sa 70 fnv1a64 f7c4b994ec0f6616
+sa 71 fnv1a64 aaae5ff808b88138
+sa 72 fnv1a64 6aa0e08c01766288
+sa 73 fnv1a64 92f4b6dbbcb6a069
+sa 74 fnv1a64 01527a12fc0a13ca
+sa 75 fnv1a64 7179bc0de2cadcca
+sa 76 fnv1a64 6c4ea366daa1440e
+sa 77 fnv1a64 c5b2f74677418d34
+sa 78 fnv1a64 48a486163cdda5d3
+sa 79 fnv1a64 2add496e733dd768
+sa 80 fnv1a64 81fe6959cf307d68
+sa 81 fnv1a64 27b38ec387ad7a51
+sa 82 fnv1a64 98850748750a1735
+sa 83 fnv1a64 734dcf8dce65d8db
+sa 84 fnv1a64 efb41ea3e0abd196
+sa 85 fnv1a64 28cbb528985ed89a
+sa 86 fnv1a64 5bc62587539d016a
+sa 87 fnv1a64 67669624e54c2264
+sa 88 fnv1a64 133946d596442b54
+sa 89 fnv1a64 af423f99455e548b
+sa 90 fnv1a64 39ceb59c70ac6a3d
+sa 91 fnv1a64 f2e649ae53905c54
+sa 92 fnv1a64 776a734ef08dfe27
+sa 93 fnv1a64 432468729ea072df
+sa 94 fnv1a64 7804fc9f31691e86
+sa 95 fnv1a64 bec18a745e2eef9b
+sa 96 fnv1a64 8627488e7d3f6e2f
+sa 97 fnv1a64 06793015102441e3
+sa 98 fnv1a64 4b1aba72991682c9
+sa 99 fnv1a64 32c3e7ba8f3372d5
+sa 100 fnv1a64 68ed672fe32a46af
+sa 101 fnv1a64 4714ba1137e8b9ee
+sa 102 fnv1a64 2cfc06910777a77e
+sa 103 fnv1a64 3d23d8027ff009bd
+sa 104 fnv1a64 3ffdf5798fa2708a
+sa 105 fnv1a64 9c9f534ce22728e7
+sa 106 fnv1a64 316e3f3b0fac15ad
+sa 107 fnv1a64 27b6eea74c695872
+sa 108 fnv1a64 dac5e483c0c20b0e
+sa 109 fnv1a64 d630b5b9ba1a8a1f
+sa 110 fnv1a64 3e20d3052762e2c5
+sa 111 fnv1a64 c45f08944c3f741e
+sa 112 fnv1a64 4975d7192715afbb
+sa 113 fnv1a64 891f8b5918a3a8ca
+sa 114 fnv1a64 316f9f19051bf38d
+sa 115 fnv1a64 d7575fa3d5c55d33
+sa 116 fnv1a64 daf06d717504ed39
+sa 117 fnv1a64 febc70fc2fb8b009
+sa 118 fnv1a64 7df84f714474067e
+sa 119 fnv1a64 089298edc507b0fa
+sa 120 fnv1a64 7eb0b1e4dcb62c78
+sa 121 fnv1a64 381e32ee498e5e93
+sa 122 fnv1a64 e17cbd6f81cab1d0
+sa 123 fnv1a64 df2442d9ba0fc0a3
+sa 124 fnv1a64 327ddc20c923b1e9
+sa 125 fnv1a64 22fed3f09e1753c0
+sa 126 fnv1a64 ef540e82e8da472e
+sa 127 fnv1a64 87a32de0cd167153
+sa 128 fnv1a64 02fbe9c24330c7dd
+sa 129 fnv1a64 187fa80dad009d30
+sa 130 fnv1a64 32ab1d2fbd53c4a4
+sa 131 fnv1a64 35550cda2af8b510
+sa 132 fnv1a64 763324b66c7a1a4e
+sa 133 fnv1a64 437f5a44df8d99ea
+sa 134 fnv1a64 bfec5aebb55e7d11
+sa 135 fnv1a64 b354bf5b48a7f771
+sa 136 fnv1a64 35a369fa62784faf
+sa 137 fnv1a64 20809cc16a174a69
+sa 138 fnv1a64 0f104e910e250dca
+sa 139 fnv1a64 56334eb5630ef7aa
+sa 140 fnv1a64 a7d9245f8e4e8fc8
+sa 141 fnv1a64 3f0622db348d6a4c
+sa 142 fnv1a64 82ce93d9931bfd19
+sa 143 fnv1a64 be393ea851128b2f
+sa 144 fnv1a64 519044c9e79c8ef4
+sa 145 fnv1a64 c0df31ed11a3bae5
+sa 146 fnv1a64 c13d58cbf94e7ca4
+sa 147 fnv1a64 a30a17dd110e26d1
+sa 148 fnv1a64 493df37891fad516
+sa 149 fnv1a64 ea2e275773a848b8
+sa 150 fnv1a64 6c9a615e3643595f
+sa 151 fnv1a64 50b1a634ebc6b288
+sa 152 fnv1a64 83360c4423cb8188
+sa 153 fnv1a64 b18e608a52502533
+sa 154 fnv1a64 1f4b717a134afd1d
+sa 155 fnv1a64 6bc0600f4bb4ac61
+sa 156 fnv1a64 f6f2268a74d5e8c2
+sa 157 fnv1a64 2edb1cc89ff8c7a3
+sa 158 fnv1a64 407782ab4bafb2a0
+sa 159 fnv1a64 f8e7699be39a5122
+sa 160 fnv1a64 a9b06db2f39f33c2
+sa 161 fnv1a64 92469dc086dbaa66
+sa 162 fnv1a64 d327a3b097024335
+sa 163 fnv1a64 12717c0af96b1677
+sa 164 fnv1a64 e737032965c8717c
+sa 165 fnv1a64 2611c52ca6e4608b
+sa 166 fnv1a64 e3856e992a94b164
+sa 167 fnv1a64 a5358f03e5811dc1
+sa 168 fnv1a64 6c055065b86e15e3
+sa 169 fnv1a64 d41f75ec326d94d3
+sa 170 fnv1a64 f7f245995c8962cb
+sa 171 fnv1a64 60db806409e93b09
+sa 172 fnv1a64 2b6f4efb51d8b750
+sa 173 fnv1a64 08a1c158edcb82a6
+sa 174 fnv1a64 6f9a52a368870e38
+sa 175 fnv1a64 b348356cc5d54d69
+sa 176 fnv1a64 e0c7428d90583016
+sa 177 fnv1a64 946ecdf3bbd2af1c
+sa 178 fnv1a64 abb3de00cebb20a2
+sa 179 fnv1a64 89519c90b864572e
+sa 180 fnv1a64 a74a0de782b4b315
+sa 181 fnv1a64 9645adde5b57914f
+sa 182 fnv1a64 65b44ca4da407fc5
+sa 183 fnv1a64 2d2a9fef964e256c
+sa 184 fnv1a64 286af71a5a5b47c0
+sa 185 fnv1a64 5902cce3c65451e7
+sa 186 fnv1a64 cccf073b92ed6ae7
+sa 187 fnv1a64 7b9959783c962548
+sa 188 fnv1a64 48dfb8766ae32743
+sa 189 fnv1a64 d518f8da743f9432
+sa 190 fnv1a64 ede60ce625294ce4
+sa 191 fnv1a64 c77c0d563b660eae
+sa 192 fnv1a64 5c5de6264d70f185
+sa 193 fnv1a64 3d4a502dadf46554
+sa 194 fnv1a64 5f6dd0fcae210e53
+sa 195 fnv1a64 e0071bd02afdfcd8
+sa 196 fnv1a64 9172ff18a47bff2a
+sa 197 fnv1a64 6ae51f6ecec0a6f6
+sa 198 fnv1a64 c5a5a4d694ff096a
+sa 199 fnv1a64 3de1e54549fa5047
+sa 200 fnv1a64 e725242b9306a381
+sa 201 fnv1a64 544a02fffd804b33
+sa 202 fnv1a64 d64204ec9f248991
+sa 203 fnv1a64 07453ccd6f0b6760
+sa 204 fnv1a64 cc321eae52c47313
+sa 205 fnv1a64 4e0672bf5ce51aa2
+sa 206 fnv1a64 9641954338b10a94
+sa 207 fnv1a64 951256dc6a2424c8
+sa 208 fnv1a64 e8e26d8259a35dce
+sa 209 fnv1a64 a47b327846c15d4e
+sa 210 fnv1a64 1275e88ab26d5b24
+sa 211 fnv1a64 0daf9b661ac7a80a
+sa 212 fnv1a64 c71347db20e1b006
+sa 213 fnv1a64 ec3203d3e9036d28
+sa 214 fnv1a64 0b1cb35e6c1ecfa8
+sa 215 fnv1a64 390b7daa10b3edb5
+sa 216 fnv1a64 7dfc08b8d0861cf2
+sa 217 fnv1a64 ac6e250619f953c2
+sa 218 fnv1a64 e4799d87f58b9de5
+sa 219 fnv1a64 1742a9fb3cc9d69a
+sa 220 fnv1a64 c5ec9432281ffb00
+sa 221 fnv1a64 67e5fa737aff70a7
+sa 222 fnv1a64 0b99217bf57bdbf7
+sa 223 fnv1a64 d12ff93704e56e21
+sa 224 fnv1a64 28de8d3f621abbe5
+sa 225 fnv1a64 f7aaafafe0b2f4a8
+sa 226 fnv1a64 84b2b0b9677185cf
+sa 227 fnv1a64 edf52e4a257dbc2c
+sa 228 fnv1a64 74dd2a85bcfa199b
+sa 229 fnv1a64 d2ca175d6bbb3751
+sa 230 fnv1a64 24b0ec82fec8137d
+sa 231 fnv1a64 8de43718e37b3273
+sa 232 fnv1a64 55abef0ef15e3032
+sa 233 fnv1a64 8becd6243ba77b0a
+sa 234 fnv1a64 8c52477efa91da08
+sa 235 fnv1a64 926286fb324964e5
+sa 236 fnv1a64 54c55aee425fb30e
+sa 237 fnv1a64 4900676b64a7ac0f
+sa 238 fnv1a64 da4b6c50766fbf4d
+sa 239 fnv1a64 237c91fcd8c2f42e
+sa 240 fnv1a64 4835cc1e9cff7be5
+sa 241 fnv1a64 a8209d66394c5866
+sa 242 fnv1a64 3dc96342e61d8923
+sa 243 fnv1a64 8d93188c042601df
+sa 244 fnv1a64 f2e39bd47bf94796
+sa 245 fnv1a64 ee46db34336e0c52
+sa 246 fnv1a64 8620eeea52faf32b
+sa 247 fnv1a64 b4ed51e853ddbb03
+sa 248 fnv1a64 f88e7dccaccda3a5
+sa 249 fnv1a64 c72c43ce6412c22b
+sa 250 fnv1a64 fdcea734a9c5aec4
+sa 251 fnv1a64 6c9f69c641d74226
+sa 252 fnv1a64 f728466ce47ae825
+sa 253 fnv1a64 7dcdcbf25081dcea
+sa 254 fnv1a64 d667579a5cc51f25
+sa 255 fnv1a64 c70fa8f7aa3d8325

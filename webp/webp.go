@@ -22,11 +22,19 @@
 // Package webp encodes and decodes WebP images with a pure Go implementation
 // of libwebp's codecs (no cgo). Importing it registers the "webp" format with
 // the standard image package.
+//
+// A program that also links in golang.org/x/image/webp, imported anywhere in
+// it, gets that package's decoder from image.Decode and image.DecodeConfig
+// instead: both register "webp" with the same magic string, the image
+// package uses the first registered format that matches, and Go initializes
+// golang.org/x/image/webp first. The order of initialization follows from
+// the import paths and the imports of the packages, not from the order or
+// the place of the import declarations. Call Decode directly to decode with
+// this package in such a program.
 package webp
 
 import (
 	"context"
-	"errors"
 	"image"
 	"image/color"
 	"io"
@@ -56,6 +64,18 @@ func quickDecodeConfig(r io.Reader) (image.Config, error) {
 // image for all of them: the output is nearly all of a decode's memory (4
 // bytes per pixel), and reusing it removes most of the garbage collector's
 // work.
+//
+// Decode fails with an error that wraps a *decoder.LimitError, before
+// allocating pixels, when the area of the input (the frame of a still
+// picture, the canvas of an animation) exceeds options.Limits.MaxPixels;
+// DecodeConfig still reports that size. image.Decode, when it calls Decode
+// (see the package documentation), always uses the default limits.
+//
+// For an animated file Decode (and so image.Decode, when it calls Decode)
+// returns the poster (since v2.3.0; up to v2.2.x it failed with
+// VP8_STATUS_UNSUPPORTED_FEATURE): the first frame on a transparent image of
+// the canvas size (see decoder.Decoder.Decode). GetFeatures().HasAnimation
+// tells animated files apart; decoder.AnimationDecoder decodes every frame.
 func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 	dec, err := decoder.NewDecoder(r, options)
 	if err != nil {
@@ -66,7 +86,11 @@ func Decode(r io.Reader, options *decoder.Options) (image.Image, error) {
 
 // DecodeConfig returns the dimensions of a WebP picture without decoding its
 // pixels. Only the headers up to the VP8/VP8L frame header are read from r;
-// they are validated like decoder.NewDecoder does.
+// they are validated like decoder.NewDecoder does. options are checked
+// first (a field of Limits negative other than decoder.NoLimit is
+// VP8_STATUS_INVALID_PARAM), but the limits do not apply: DecodeConfig
+// reports the size of an input that Decode refuses with an error that
+// wraps a *decoder.LimitError.
 //
 // For compatibility with v1 the reported ColorModel is color.RGBAModel,
 // although Decode returns an *image.NRGBA.
@@ -102,14 +126,16 @@ func GetFeatures(r io.Reader) (utils.BitstreamFeatures, error) {
 }
 
 // featuresError formats like decoder.NewDecoder's errors and unwraps to the
-// underlying *status.Error.
+// underlying *status.Error. Its StatusCode is the code its text shows.
 type featuresError struct{ err error }
 
 func (e *featuresError) Error() string {
-	return "cannot fetch features: " + status.CodeOf(e.err).String()
+	return "cannot fetch features: " + e.StatusCode().String()
 }
 
 func (e *featuresError) Unwrap() error { return e.err }
+
+func (e *featuresError) StatusCode() utils.VP8StatusCode { return status.CodeOf(e.err) }
 
 // readFeatures reads a growing prefix of r until the WebP headers up to the
 // VP8/VP8L frame header can be parsed (or r ends), and returns the same
@@ -129,7 +155,7 @@ func readFeatures(r io.Reader) (container.Features, error) {
 			}
 		}
 		if len(buf) == 0 {
-			return container.Features{}, errors.New("data is empty")
+			return container.Features{}, decoder.ErrEmptyInput
 		}
 		f, done, err := container.GetFeaturesPrefix(buf)
 		if !done && eof {

@@ -29,6 +29,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // Operations of FuzzEncoderLifecycle: each byte of its ops argument is
@@ -56,6 +58,9 @@ const slot1 = lifecycleOps
 // one Encoder but handed to the other (recycled too early, or put into the
 // pool twice) changes the bytes of an encode.
 //
+// With flags bit 3, each Encoder also has its own Metadata, whose copy
+// lives in the snapshot, also for the sources that are not copied.
+//
 // Before Release every encode gives the bytes of a fresh Encoder; after
 // Release Encode fails with ErrReleased; a canceled context wins over
 // everything. Release hands the snapshot back to the pools at once and
@@ -71,6 +76,8 @@ func FuzzEncoderLifecycle(f *testing.F) {
 	f.Add(uint8(17), uint8(9), uint8(2), uint8(0x30), int64(7), []byte{opRelease, opGC, opGC, opDrop, opDrop + slot1, opEncode})
 	f.Add(uint8(17), uint8(9), uint8(2), uint8(0x30), int64(8), []byte{opEncode, opScribble, opEncode, opEncode + slot1})
 	f.Add(uint8(17), uint8(9), uint8(1), uint8(0x31), int64(9), []byte{opEncode, opDrop + slot1, opEncode, opRelease, opGC, opGC, opDrop, opDrop + slot1, opScribble, opEncode})
+	f.Add(uint8(17), uint8(9), uint8(0), uint8(0x38), int64(10), []byte{opEncode, opDrop + slot1, opGC, opEncode + slot1, opRelease, opEncode, opDrop, opEncodeContext})
+	f.Add(uint8(30), uint8(2), uint8(4), uint8(0x19), int64(11), []byte{opEncode + slot1, opRelease + slot1, opGC, opEncode, opDrop + slot1, opEncodeContext + slot1})
 	f.Fuzz(func(t *testing.T, w, h, kind, flags uint8, seed int64, ops []byte) {
 		if len(ops) > 24 {
 			ops = ops[:24]
@@ -93,10 +100,18 @@ func FuzzEncoderLifecycle(f *testing.F) {
 		if flags&4 != 0 {
 			o.Exact = 1
 		}
+		opts := [2]*Options{o, o}
+		if flags&8 != 0 {
+			for i := range opts {
+				om := *o
+				om.Metadata = &utils.Metadata{EXIF: []byte{byte(i), byte(seed)}, XMP: []byte{byte(seed >> 8)}}
+				opts[i] = &om
+			}
+		}
 
 		var want [2][]byte
 		for i := range want {
-			if want[i], err = encodeOnce(srcs[i], o); err != nil {
+			if want[i], err = encodeOnce(srcs[i], opts[i]); err != nil {
 				t.Fatalf("reference encode: %v", err)
 			}
 		}
@@ -111,7 +126,7 @@ func FuzzEncoderLifecycle(f *testing.F) {
 			released [2]bool
 		)
 		renew := func(i int) {
-			e, err := NewEncoder(srcs[i], o)
+			e, err := NewEncoder(srcs[i], opts[i])
 			if err != nil {
 				t.Fatalf("NewEncoder: %v", err)
 			}

@@ -152,7 +152,7 @@ func TestAlphaSetUpOnCaller(t *testing.T) {
 	}
 	frame := image.Rect(0, 0, 3000, 2000)
 
-	a := newLazyAlpha(alph, 3000, 2000, frame, &Config{UseThreads: true})
+	a := newLazyAlpha(alph, 3000, 2000, frame, &Config{UseThreads: true}, nil)
 	if !a.started {
 		t.Error("UseThreads: alpha decoder not set up by newLazyAlpha")
 	}
@@ -164,7 +164,7 @@ func TestAlphaSetUpOnCaller(t *testing.T) {
 	}
 	a.release()
 
-	a = newLazyAlpha(alph, 3000, 2000, frame, &Config{})
+	a = newLazyAlpha(alph, 3000, 2000, frame, &Config{}, nil)
 	if a.started {
 		t.Error("without UseThreads: alpha decoder set up by newLazyAlpha, want lazy")
 	}
@@ -175,7 +175,7 @@ func TestAlphaSetUpOnCaller(t *testing.T) {
 
 	// A broken header is reported by the first get, not before.
 	bad := append([]byte{0xc1}, alph[1:]...)
-	a = newLazyAlpha(bad, 3000, 2000, frame, &Config{UseThreads: true})
+	a = newLazyAlpha(bad, 3000, 2000, frame, &Config{UseThreads: true}, nil)
 	if !a.started {
 		t.Error("broken header: alpha decoder not set up by newLazyAlpha")
 	}

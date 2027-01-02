@@ -74,6 +74,9 @@ type Options struct {
 	// (VP8DecompressAlphaRows), this lets the caller decode alpha only as
 	// far as the VP8 data goes. An error it returns aborts decoding.
 	Alpha func(rowStart, rowEnd int) (plane []byte, base int, err error)
+	// State, if not nil, is the working memory of the decode, kept for
+	// the next decodes with the same State instead of the package pool.
+	State *State
 }
 
 // kFilterExtraRows is the number of rows the loop filter may still modify
@@ -183,6 +186,44 @@ type decoder struct {
 
 var decoderPool = sync.Pool{New: func() any { return new(decoder) }}
 
+// State is the working memory of the lossy decoder, kept from one decode
+// to the next by a caller that decodes a sequence of pictures (the frames
+// of an animation): the decoder with its rows (the cache of macroblock
+// rows that the loop filter works in, the contexts of the macroblock
+// columns, the rows of the upsampler) and the state of the UseThreads
+// pipeline (the batches of parsed macroblocks, the row caches of the emit
+// stage). It grows with the width alone: 0.8 MB at 16383 pixels wide, 3.7
+// MB with UseThreads. Without a State every decode takes it from a package
+// pool, which the collector empties: a frame decoded after a collection
+// then allocates it again. A State takes it from the pool at its first
+// decode and keeps it until Release, which gives it back; it holds no
+// reference to an input, an alpha plane or a sink between two decodes.
+//
+// The zero State is ready to use. It must not be used by two decodes at
+// once. A decode that panics leaves it empty.
+type State struct {
+	d *decoder
+}
+
+// Release gives the memory of s back to the package pool; s may be used
+// again.
+func (s *State) Release() {
+	if s.d != nil {
+		decoderPool.Put(s.d)
+		s.d = nil
+	}
+}
+
+// StateDecoderForTest returns an opaque value that identifies the working
+// memory that s holds (nil if none), so that a test of another package
+// can check that it is kept from one decode to the next. Tests only.
+func StateDecoderForTest(s *State) any {
+	if s.d == nil {
+		return nil
+	}
+	return s.d
+}
+
 // grow returns s resized to n bytes, reusing its storage when possible.
 func grow(s []byte, n int) []byte {
 	if cap(s) < n {
@@ -251,8 +292,29 @@ func decode(data, alpha []byte, opts *Options, crop *image.Rectangle, sink pipel
 	if opts != nil {
 		o = *opts
 	}
+	if s := o.State; s != nil {
+		// The decoder leaves s while it decodes, so that a panic does not
+		// leave it half-way through a decode in s (nor in the pool).
+		d := s.d
+		if d == nil {
+			d = decoderPool.Get().(*decoder)
+		}
+		s.d = nil
+		err := d.decode(data, alpha, &o, crop, sink)
+		d.drop()
+		s.d = d
+		return err
+	}
 	d := decoderPool.Get().(*decoder)
 	err := d.decode(data, alpha, &o, crop, sink)
+	d.drop()
+	decoderPool.Put(d)
+	return err
+}
+
+// drop clears the references of d, after a decode, to what it does not
+// own: the input, the alpha plane and the sink. Its buffers stay.
+func (d *decoder) drop() {
 	d.sink = nil
 	d.ysink = nil
 	d.alpha = nil
@@ -261,8 +323,6 @@ func decode(data, alpha []byte, opts *Options, crop *image.Rectangle, sink pipel
 	for i := range d.parts {
 		d.parts[i].buf = nil
 	}
-	decoderPool.Put(d)
-	return err
 }
 
 func (d *decoder) decode(data, alpha []byte, o *Options, crop *image.Rectangle, sink pipeline.Sink) error {

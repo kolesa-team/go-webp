@@ -47,14 +47,39 @@ const maxAllocableMemory = uint64(1<<34)*(sizeTBits/64) + uint64(1<<31-1<<16)*(1
 // checkRescalerSize). It is a variable so that tests can lower it.
 var maxOutputBytes = maxAllocableMemory
 
-// SetMaxOutputBytesForTest sets the allocation limit the sinks check (on
-// the output image and the rescalers' buffers) to n bytes and returns a
-// function restoring the previous limit. Tests only, and never alongside
-// other users of the package.
-func SetMaxOutputBytesForTest(n uint64) (restore func()) {
+// SetMaxOutputBytesForTest sets the allocation cap that CheckImageSize and
+// the sinks check, libwebp's WEBP_MAX_ALLOCABLE_MEMORY by default, to n and
+// returns the previous one, so that the tests of other packages can see on
+// 64-bit targets what only 32-bit targets and wasm refuse. Tests only, and
+// not concurrently with a decode.
+func SetMaxOutputBytesForTest(n uint64) uint64 {
 	old := maxOutputBytes
 	maxOutputBytes = n
-	return func() { maxOutputBytes = old }
+	return old
+}
+
+// addressSpaceCap is AddressSpaceCap: the allocation cap where the address
+// space is at most 4 GiB (32-bit targets and wasm), 0 on 64-bit targets.
+// It is a variable so that tests can set it.
+var addressSpaceCap = maxAllocableMemory * (1 - sizeTBits/64)
+
+// AddressSpaceCap returns the bound of the bytes that a decoder that
+// keeps several large buffers at once (the canvas of an animation, its
+// output, the working memory of the codecs) may plan to allocate in all,
+// or 0 if there is none. On 32-bit targets and wasm it is the allocation
+// cap, just under 2 GiB: two buffers that each pass the cap may not fit
+// together in an address space of 4 GiB, and Go reports that as a fatal
+// error, which no recover catches. libwebp checks each allocation alone.
+func AddressSpaceCap() uint64 { return addressSpaceCap }
+
+// SetAddressSpaceCapForTest sets the bound of AddressSpaceCap to n (0 for
+// none) and returns the previous one, so that tests can check on 64-bit
+// targets what only 32-bit targets and wasm refuse. Tests only, and not
+// concurrently with a decode.
+func SetAddressSpaceCapForTest(n uint64) uint64 {
+	old := addressSpaceCap
+	addressSpaceCap = n
+	return old
 }
 
 // Params describes the transformations applied to a decoded frame, in
@@ -124,36 +149,12 @@ func CropFromV1(r image.Rectangle) image.Rectangle {
 // NeedRows reports the crop bottom. Scaling keeps only O(width) state besides
 // the output image.
 func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
-	if p.SrcW <= 0 || p.SrcH <= 0 {
-		return nil, nil, status.InvalidParam("invalid source dimensions")
-	}
-	crop := image.Rect(0, 0, p.SrcW, p.SrcH)
-	if !p.Crop.Empty() {
-		x, y, w, h := p.Crop.Min.X, p.Crop.Min.Y, p.Crop.Dx(), p.Crop.Dy()
-		if x < 0 || y < 0 || x >= p.SrcW || w > p.SrcW-x || y >= p.SrcH || h > p.SrcH-y {
-			return nil, nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
-		crop = p.Crop
+	crop, w, h, err := p.Output()
+	if err != nil {
+		return nil, nil, err
 	}
 	cw, ch := crop.Dx(), crop.Dy()
-
-	if p.ScaleW < 0 || p.ScaleH < 0 {
-		return nil, nil, status.InvalidParam("negative scaled dimensions")
-	}
-	if p.YUVPlanes != 0 && p.YUVPlanes != 3 && p.YUVPlanes != 4 {
-		return nil, nil, status.InvalidParam("invalid number of YUV planes")
-	}
 	if p.ScaleW > 0 || p.ScaleH > 0 {
-		w, h, ok := resample.ScaledDimensions(cw, ch, p.ScaleW, p.ScaleH)
-		if !ok {
-			return nil, nil, status.InvalidParam("invalid scaled dimensions")
-		}
-		if err := checkImageSize(w, h); err != nil {
-			return nil, nil, err
-		}
-		if err := checkRescalerSize(w, p.YUVPlanes); err != nil {
-			return nil, nil, err
-		}
 		s := &scaleSink{
 			base:    newBase(p.SrcW, crop, w, h),
 			flip:    p.Flip,
@@ -167,10 +168,6 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 		}
 		return s, s.image, nil
 	}
-
-	if err := checkImageSize(cw, ch); err != nil {
-		return nil, nil, err
-	}
 	if !p.Flip && cw == p.SrcW && ch == p.SrcH {
 		d := &lazyDirect{w: cw, h: ch, reuse: p.Dst}
 		return d, d.image, nil
@@ -183,6 +180,12 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 	s.reuse = p.Dst
 	return s, s.image, nil
 }
+
+// CheckImageSize reports the VP8_STATUS_OUT_OF_MEMORY error of NewSink for
+// a w x h image that libwebp would refuse to allocate: for the canvas of an
+// animation, which libwebp's WebPAnimDecoderNew allocates whatever the
+// output is.
+func CheckImageSize(w, h int) error { return checkImageSize(w, h) }
 
 // checkImageSize reports an OutOfMemory error for output images libwebp
 // would refuse to allocate.
@@ -325,26 +328,32 @@ func (b *base) Stride() int { return b.srcStride }
 func (b *base) NeedRows() int { return b.bottom }
 
 // scratchRows returns a scratch buffer for n full-width rows.
-func (b *base) scratchRows(n int) []byte {
-	need := n * b.srcStride
-	if b.scratch == nil {
-		if v, ok := scratchPool.Get().(*[]byte); ok {
-			b.scratch = v
-		} else {
-			b.scratch = new([]byte)
-		}
-	}
-	if cap(*b.scratch) < need {
-		*b.scratch = make([]byte, need)
-	}
-	return (*b.scratch)[:need]
-}
+func (b *base) scratchRows(n int) []byte { return takeScratch(&b.scratch, n*b.srcStride) }
 
 // release returns the scratch buffer to the pool.
-func (b *base) release() {
-	if b.scratch != nil {
-		scratchPool.Put(b.scratch)
-		b.scratch = nil
+func (b *base) release() { putScratch(&b.scratch) }
+
+// takeScratch returns n bytes of the scratch buffer *p, which it takes from
+// scratchPool first when *p is nil, and grows if needed.
+func takeScratch(p **[]byte, n int) []byte {
+	if *p == nil {
+		if v, ok := scratchPool.Get().(*[]byte); ok {
+			*p = v
+		} else {
+			*p = new([]byte)
+		}
+	}
+	if cap(**p) < n {
+		**p = make([]byte, n)
+	}
+	return (**p)[:n]
+}
+
+// putScratch gives the scratch buffer *p, if any, back to scratchPool.
+func putScratch(p **[]byte) {
+	if *p != nil {
+		scratchPool.Put(*p)
+		*p = nil
 	}
 }
 
@@ -394,10 +403,15 @@ func (s *cropSink) Commit(y, n int) error {
 	}
 	if !s.done && y+n >= s.bottom {
 		s.done = true
-		s.release()
 		if s.flip && s.fullWidth {
 			flipRows(s.out())
 		}
+	}
+	if s.done {
+		// Also after rows past the bottom, which a lossy decoder may
+		// deliver (it stops at a macroblock row): they took a scratch
+		// buffer again.
+		s.release()
 	}
 	return nil
 }
@@ -450,7 +464,12 @@ func (s *scaleSink) Buffer(y, n int) []byte { return s.scratchRows(n) }
 
 // Commit implements Sink.
 func (s *scaleSink) Commit(y, n int) error {
-	if s.scratch == nil || s.done {
+	if s.done {
+		// Rows past the bottom (see cropSink.Commit).
+		s.release()
+		return nil
+	}
+	if s.scratch == nil {
 		return nil
 	}
 	src := *s.scratch

@@ -33,7 +33,10 @@ import (
 
 	"github.com/kolesa-team/go-webp/v2/internal/alpha"
 	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/internal/vp8enc"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // The v1 tests compared the output byte for byte with files produced by
@@ -162,6 +165,35 @@ func TestEncoder_BadDimensions(t *testing.T) {
 		}
 		if errors.Unwrap(err) == nil {
 			t.Fatalf("Encode(%v): errors.Unwrap(err) = nil, want the detailed cause wrapped", r)
+		}
+	}
+}
+
+// TestEncodeErrorStatusCode checks that a failed encode keeps v1's text,
+// which shows no code, whatever its cause, and that the status code is
+// that of the cause: VP8_STATUS_OUT_OF_MEMORY for vp8enc.ErrTooManyTokens,
+// none for a cause without a code. (internal/vp8enc's
+// TestEncodeTooManyTokensStatusCode gets ErrTooManyTokens through the
+// public API.)
+func TestEncodeErrorStatusCode(t *testing.T) {
+	for _, c := range []struct {
+		cause error
+		code  utils.VP8StatusCode
+		ok    bool
+	}{
+		{vp8enc.ErrTooManyTokens, utils.Vp8StatusOutOfMemory, true},
+		{status.InvalidParam("vp8enc: bad picture stride"), utils.Vp8StatusInvalidParam, true},
+		{errors.New("bad dimension 16384x1"), utils.Vp8StatusOk, false},
+	} {
+		err := error(&encodeError{c.cause})
+		if got, want := err.Error(), "cannot encode webppicture"; got != want {
+			t.Errorf("%v: text %q, want %q", c.cause, got, want)
+		}
+		if !errors.Is(err, c.cause) {
+			t.Errorf("%v: errors.Is(err, cause) = false", c.cause)
+		}
+		if code, ok := status.Lookup(err); code != c.code || ok != c.ok {
+			t.Errorf("%v: status.Lookup = %v, %v; want %v, %v", c.cause, code, ok, c.code, c.ok)
 		}
 	}
 }

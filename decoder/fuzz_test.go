@@ -23,6 +23,7 @@ package decoder
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"io"
 	"math/rand/v2"
@@ -31,13 +32,27 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/kolesa-team/go-webp/v2/internal/container"
+	"github.com/kolesa-team/go-webp/v2/internal/status"
+	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // FuzzDecode feeds arbitrary files and options through the public decoder:
-// it must never panic or hang, whatever the input.
+// it must never panic or hang, whatever the input. Without Crop and Scale,
+// a decoded picture has the size GetFeatures (and so DecodeConfig) reports
+// (K4), and the poster of an animation is refused exactly when libwebp's
+// demuxer refuses the file (with its code) or frame 1 alone fails to
+// decode. A large canvas, like a large still picture, must cost little
+// through a 16x16 crop.
 func FuzzDecode(f *testing.F) {
 	files, _ := filepath.Glob("../test_data/images/*.webp")
 	files = append(files, "testdata/alpha_bomb_vp8_truncated.webp", "testdata/alpha_truncated_both.webp")
+	anim, _ := filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(anim) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
+	files = append(append(files, anim...), "../internal/container/testdata/anim.webp")
 	for _, name := range files {
 		data, err := os.ReadFile(name)
 		if err != nil || len(data) > 100<<10 {
@@ -46,6 +61,18 @@ func FuzzDecode(f *testing.F) {
 		f.Add(data, uint8(0), uint16(0), uint16(0))
 		f.Add(data, uint8(0xff), uint16(0x1234), uint16(0x0505))
 	}
+	// Animations that container.Parse refuses after VP8X: the canvas
+	// limit must come first.
+	for _, a := range animParseRefused(3, 2) {
+		f.Add(a.data, uint8(0), uint16(0), uint16(0))
+	}
+	for _, v := range posterVariants(f) {
+		f.Add(v.data, uint8(0), uint16(0), uint16(0))
+	}
+	// Large canvases with a small frame 1, at the origin and far from it.
+	tiny := riffChunk("VP8L", vp8lSolid(3, 2))
+	f.Add(animFile(4096, 2048, animFrame{0, 0, 3, 2, tiny}), uint8(0), uint16(0), uint16(0))
+	f.Add(animFile(8192, 8192, animFrame{8000, 6000, 3, 2, tiny}, animFrame{0, 0, 3, 2, tiny}), uint8(8), uint16(0), uint16(0))
 	f.Fuzz(func(t *testing.T, data []byte, flags uint8, crop, scale uint16) {
 		o := &Options{
 			BypassFiltering:        flags&1 != 0,
@@ -105,6 +132,37 @@ func FuzzDecode(f *testing.F) {
 		if err == nil && img.Bounds().Empty() {
 			t.Fatal("empty image without error")
 		}
+		if crop == 0 && scale == 0 {
+			if err == nil && img.Bounds() != image.Rect(0, 0, feat.Width, feat.Height) {
+				t.Fatalf("Decode bounds %v, GetFeatures %dx%d", img.Bounds(), feat.Width, feat.Height)
+			}
+			if feat.HasAnimation {
+				checkPosterVerdict(t, data, o, img, err)
+			}
+		}
+
+		// MaxPixels at the area of the input changes nothing; one pixel
+		// lower gives a *LimitError (K4). The one exception is a truncated
+		// still picture: its headers, checked before the limit, keep
+		// VP8_STATUS_NOT_ENOUGH_DATA. The canvas of an animation is
+		// checked before the rest of the file is parsed.
+		if area := int64(feat.Width) * int64(feat.Height); area > 1 {
+			lo := *o
+			lo.Limits = Limits{MaxPixels: area}
+			img2, err2 := newDec(t, data, &lo).Decode()
+			if errText(err) != errText(err2) || err == nil && !bytes.Equal(img.(*image.NRGBA).Pix, img2.(*image.NRGBA).Pix) {
+				t.Fatalf("MaxPixels at the area: %v, without limit: %v", err2, err)
+			}
+			lo.Limits.MaxPixels = area - 1
+			_, err2 = newDec(t, data, &lo).Decode()
+			if le, ok := errors.AsType[*LimitError](err2); ok {
+				if *le != (LimitError{LimitPixels, area, area - 1}) {
+					t.Fatalf("MaxPixels below the area: %+v", *le)
+				}
+			} else if code, _ := StatusCode(err2); feat.HasAnimation || code != utils.Vp8StatusNotEnoughData || errText(err) != errText(err2) {
+				t.Fatalf("MaxPixels below the area: %v, without limit: %v", err2, err)
+			}
+		}
 
 		// DecodeInto a dirty buffer that is just large enough must give the
 		// same pixels (every output byte is written) and the same error.
@@ -130,6 +188,40 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
+// checkPosterVerdict checks the poster img, err of the animation data,
+// decoded with o (without Crop and Scale) under the default limits: it is
+// refused exactly when libwebp's demuxer refuses data, with the same code,
+// or when frame 1, decoded as a still picture with the codec options of o,
+// fails.
+func checkPosterVerdict(t *testing.T, data []byte, o *Options, img image.Image, err error) {
+	t.Helper()
+	dm, derr := container.DemuxFirst(data, nil)
+	if derr != nil {
+		if code, _ := StatusCode(err); code != status.CodeOf(derr) {
+			t.Fatalf("the demuxer refuses the file (%v), the poster: %v", derr, err)
+		}
+		return
+	}
+	fd, ferr := NewDecoderBytes(dm.First.Fragment, &Options{NoFancyUpsampling: o.NoFancyUpsampling, BypassFiltering: o.BypassFiltering})
+	if ferr == nil {
+		_, ferr = fd.Decode()
+	}
+	switch {
+	case ferr != nil && err == nil:
+		t.Fatalf("frame 1 fails alone (%v), the poster does not (%v)", ferr, img.Bounds())
+	case ferr == nil && err != nil:
+		t.Fatalf("frame 1 decodes alone, the poster fails: %v", err)
+	}
+}
+
+// errText is the text of err, "" for nil.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 // FuzzNewDecoderStream reads arbitrary inputs as streams of pieces of
 // arbitrary sizes, which end with io.EOF or io.ErrUnexpectedEOF: NewDecoder,
 // which stops reading at a broken header, must return what reading all of
@@ -138,11 +230,17 @@ func FuzzDecode(f *testing.F) {
 // so the seeds are the first 2 KiB of the files: the fuzzer minimizes each
 // new input for up to a minute, in a number of runs that grows with the
 // square of its length, and from whole files it ran almost nothing else.
-// TestNewDecoderStopsEarly reads the files whole.
+// TestNewDecoderStopsEarly reads the files whole. The animated fixtures
+// are seeds too, the crafted ones among them, for the headers of
+// animations: VP8X with the animation flag, ANIM and ANMF.
 func FuzzNewDecoderStream(f *testing.F) {
 	files, _ := filepath.Glob("../test_data/images/*.webp")
 	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
-	files = append(files, more...)
+	anim, _ := filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(anim) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
+	files = append(append(files, more...), anim...)
 	for _, name := range files {
 		data, err := os.ReadFile(name)
 		if err != nil {
@@ -180,7 +278,8 @@ func FuzzNewDecoderStream(f *testing.F) {
 // FuzzNewDecoderBytes decodes arbitrary inputs through NewDecoderBytes,
 // which does not copy them, and through NewDecoder: both must return the
 // same error, or the same features and then the same pixels or errors from
-// Decode, DecodeInto and DecodeNYCbCrA; and the input must be unchanged
+// Decode, DecodeInto and DecodeNYCbCrA, and from Animation the same as
+// NewAnimationDecoder over a stream; and the input must be unchanged
 // afterwards, up to its capacity. The seeds include every kind of ALPH
 // chunk (an unfiltered raw one is used in place as the alpha plane), and
 // leave out the files above 16 KiB, whose minimization would take most of
@@ -191,6 +290,11 @@ func FuzzNewDecoderBytes(f *testing.F) {
 	more, _ := filepath.Glob("../internal/container/testdata/*.webp")
 	files = append(files, more...)
 	more, _ = filepath.Glob("testdata/*.webp")
+	files = append(files, more...)
+	more, _ = filepath.Glob(filepath.Join(animDir, "*.webp"))
+	if len(more) == 0 {
+		f.Fatalf("no animated fixtures in %s", animDir)
+	}
 	files = append(files, more...)
 	for _, name := range files {
 		data, err := os.ReadFile(name)
@@ -233,6 +337,13 @@ func FuzzNewDecoderBytes(f *testing.F) {
 		}
 		if diff := decodeEach(d).diff(decodeEach(want)); diff != "" {
 			t.Fatal(diff)
+		}
+		// Animation over the borrowed input: as over a stream, for the
+		// first 64 frames of a canvas up to 1M pixels.
+		a, err := d.Animation(nil)
+		wantA, wantErr := NewAnimationDecoder(bytes.NewReader(data), o)
+		if got, want := animOutcome(a, err, 64), animOutcome(wantA, wantErr, 64); got != want {
+			t.Fatalf("Animation: %s, over a stream: %s", got, want)
 		}
 		if !bytes.Equal(in[:cap(in)], orig) {
 			t.Fatal("the decode changed its input")

@@ -20,7 +20,9 @@
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 // Package decoder decodes WebP images (lossy, lossless, with alpha) with a
-// pure Go implementation that produces the same pixels as libwebp.
+// pure Go implementation that produces the same pixels as libwebp. A
+// Decoder decodes a still picture, or the poster of an animation; an
+// AnimationDecoder decodes every frame of an animation.
 package decoder
 
 import (
@@ -28,6 +30,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/color"
 	"io"
 	"math"
 	"os"
@@ -38,21 +41,27 @@ import (
 	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
-	"github.com/kolesa-team/go-webp/v2/internal/vp8l"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
 
 // Decoder stores information to decode picture
 type Decoder struct {
-	data     []byte
-	options  *Options
+	data []byte
+	// options is a copy of the caller's Options, taken by newDecoder
+	// (the zero Options for nil).
+	options  Options
 	config   *Config
 	features container.Features
+	limits   Limits // options.Limits.Effective(), taken with config
+	// background is the ANIM colour of an animation (GetFeatures), zero
+	// for a still picture.
+	background color.NRGBA
 }
 
 // statusError formats like v1 ("<prefix>: VP8_STATUS_...") and unwraps to
-// the underlying *status.Error, which carries the libwebp status code and a
-// more detailed message.
+// the underlying error, usually a *status.Error, which carries the libwebp
+// status code and a more detailed message. Its own StatusCode is the code
+// its text shows, so that StatusCode and the text always agree.
 type statusError struct {
 	prefix string
 	err    error
@@ -64,10 +73,18 @@ func (e *statusError) Error() string {
 		// Cancelled through a context: say why.
 		return e.prefix + ": " + code.String() + ": " + e.err.Error()
 	}
+	if le, ok := errors.AsType[*LimitError](e.err); ok {
+		// A limit: name it, and the field that raises it.
+		return e.prefix + ": " + code.String() + ": " + le.Error()
+	}
 	return e.prefix + ": " + code.String()
 }
 
 func (e *statusError) Unwrap() error { return e.err }
+
+// StatusCode returns the code that Error shows: that of the wrapped error,
+// or VP8_STATUS_BITSTREAM_ERROR when it carries none (status.CodeOf).
+func (e *statusError) StatusCode() utils.VP8StatusCode { return status.CodeOf(e.err) }
 
 // NewDecoder reads the picture from r and checks its headers like
 // GetFeatures; the Decode methods decode the pixels. It reads r to EOF, so
@@ -118,14 +135,18 @@ func NewDecoder(r io.Reader, options *Options) (d *Decoder, err error) {
 //
 // The Decoder never writes to data (nor past its length), but reads it
 // again on every decode (Decode, DecodeInto, DecodeYCbCr and their
-// variants), so data must not be modified while the Decoder is in use,
-// until the last of these calls has returned; a change during a call is
-// also a data race. DecodeInto does not write to data either when its dst
-// shares memory with it: only the bytes of dst.Pix before data are used,
-// and a new buffer is allocated if they are too few. Several Decoders may read the same data at once, on any
+// variants, Metadata, Animation, and the Next and NextContext calls of the
+// AnimationDecoders that Animation makes), so data must not be modified
+// while the Decoder is in use, until the last of these calls has returned
+// (for an AnimationDecoder, until Release has returned or Next or
+// NextContext has returned io.EOF or another error that fails it, see
+// Animation); a change during a call is also a data race. DecodeInto does
+// not write to data either when its dst shares memory with it: only the
+// bytes of dst.Pix before data are used, and a new buffer is allocated if
+// they are too few. Several Decoders may read the same data at once, on any
 // goroutines. Once they are done, data may be reused, for example for the
-// next picture: decoded images never share memory with data, and nothing
-// but the Decoders refer to it.
+// next picture: decoded images and metadata never share memory with data,
+// and nothing but the Decoders and their AnimationDecoders refer to it.
 func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
 	// The full slice expression keeps the Decoder off the spare capacity
 	// of data, which the caller may be using.
@@ -137,17 +158,18 @@ func NewDecoderBytes(data []byte, options *Options) (*Decoder, error) {
 // when readAll stopped reading it early (data is then the part read).
 func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err error) {
 	if len(data) == 0 {
-		return nil, errors.New("data is empty")
+		return nil, ErrEmptyInput
 	}
 
-	if options == nil {
-		options = &Options{}
+	d = &Decoder{data: data}
+	if options != nil {
+		d.options = *options
 	}
-	d = &Decoder{data: data, options: options}
 
 	if d.config, err = d.options.GetConfig(); err != nil {
 		return nil, err
 	}
+	d.limits = d.options.Limits.Effective()
 
 	// получаем WebPBitstreamFeatures
 	if invalid == nil {
@@ -156,8 +178,21 @@ func newDecoder(data []byte, invalid error, options *Options) (d *Decoder, err e
 	if invalid != nil {
 		return nil, &statusError{prefix: "cannot fetch features", err: invalid}
 	}
+	if d.features.HasAnimation {
+		d.background = animBackground(d.data)
+	}
 
 	return d, nil
+}
+
+// animBackground returns the colour of the first ANIM chunk of data, which
+// comes after VP8X: a walk of the whole input, which neither fails nor
+// allocates. container.GetFeatures stops at VP8X on an animation, and so
+// does the prefix that NewDecoder may stop reading at, so the colour is not
+// one of its features.
+func animBackground(data []byte) color.NRGBA {
+	bg, _ := container.AnimBackground(data)
+	return color.NRGBA{R: uint8(bg >> 16), G: uint8(bg >> 8), B: uint8(bg), A: uint8(bg >> 24)}
 }
 
 // readAll reads r to EOF. When the size is known in advance (bytes.Reader,
@@ -320,6 +355,30 @@ func readFull(ctx context.Context, r io.Reader, b []byte, hint, check int) (data
 // pictures, use DecodeInto with one image for all of them: the output is
 // nearly all of a decode's memory (4 bytes per pixel), and reusing it
 // removes most of the garbage collector's work.
+//
+// Decode fails with an error that wraps a *LimitError (see LimitError),
+// before allocating pixels, when the area of the input (the frame of a
+// still picture, the canvas of an animation) exceeds
+// Options.Limits.MaxPixels; DecodeConfig still reports that size.
+//
+// For an animated file it returns the poster (since v2.3.0; up to v2.2.x it
+// failed with VP8_STATUS_UNSUPPORTED_FEATURE): the first frame placed at its
+// offset on a transparent black image of the canvas size, which is the first
+// image of libwebp's WebPAnimDecoder (MODE_RGBA). The poster fails exactly
+// when WebPAnimDecoderNew or the decoding of the first frame fails, or when
+// the canvas exceeds Options.Limits.MaxPixels; MaxFrames and MaxTotalPixels
+// do not apply to it, and its memory does not depend on the number of frames.
+// Like libwebp, it checks the chunk layout, the bitstream headers and the
+// bounds of every frame, and needs the whole file; the compressed data of
+// later frames is not read, so damage there does not matter. With Crop,
+// damage outside the cropped area may go unnoticed, as for still pictures.
+// Crop, Scale and Flip apply to the canvas, the other options to the first
+// frame. For an animated file HasAlpha is the VP8X flag only: the poster may
+// have transparent pixels around the first frame even when it is false.
+// GetFeatures().HasAnimation tells animated files apart. DecodeYCbCr and
+// DecodeNYCbCrA refuse animated files with VP8_STATUS_UNSUPPORTED_FEATURE,
+// since v2.3.0 also a truncated or damaged one, which they refused with the
+// container's status code before.
 func (d *Decoder) Decode() (image.Image, error) {
 	img, err := d.decode(call{})
 	if err != nil {
@@ -336,18 +395,35 @@ type call struct {
 	// ctx cancels the decode (DecodeContext); nil if it cannot be
 	// cancelled.
 	ctx context.Context
+	// codecs, if not nil, is the working memory of the codecs, which an
+	// AnimationDecoder keeps from frame to frame; nil to take it from
+	// the pools.
+	codecs *codecState
 }
 
 func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 	if err := canceled(c.ctx); err != nil {
 		return nil, err
 	}
+	if d.features.HasAnimation {
+		// The poster. The canvas of an animation is checked right after
+		// VP8X, before the demuxer and any allocation. container.Parse is
+		// not for animations: it walks the rest of the file and refuses
+		// some that libwebp's demuxer accepts (bytes after the RIFF
+		// chunk).
+		if err := d.checkPixels(d.features.Width, d.features.Height); err != nil {
+			return nil, err
+		}
+		return d.decodePoster(c)
+	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
 		return nil, err
 	}
-	if parsed.HasAnimation {
-		return nil, status.Unsupported("animated WebP is not supported")
+	// The frame of a still picture, once container.Parse has validated
+	// its headers: before any pixel memory.
+	if err := d.checkPixels(parsed.Width, parsed.Height); err != nil {
+		return nil, err
 	}
 	if parsed.VP8L != nil {
 		return d.decodeLossless(parsed, c)
@@ -355,7 +431,9 @@ func (d *Decoder) decode(c call) (*image.NRGBA, error) {
 	return d.decodeLossy(parsed, c)
 }
 
-// GetFeatures return information about picture: width, height ...
+// GetFeatures returns the features of the picture: its size (the canvas of
+// an animation), alpha, animation and format, and for an animation the
+// background colour of its ANIM chunk.
 func (d *Decoder) GetFeatures() utils.BitstreamFeatures {
 	return utils.BitstreamFeatures{
 		Width:        d.features.Width,
@@ -363,6 +441,7 @@ func (d *Decoder) GetFeatures() utils.BitstreamFeatures {
 		HasAlpha:     d.features.HasAlpha,
 		HasAnimation: d.features.HasAnimation,
 		Format:       d.features.Format,
+		Background:   d.background,
 	}
 }
 
@@ -385,38 +464,51 @@ func (d *Decoder) decodeLossless(parsed *container.Image, cl call) (*image.NRGBA
 	if err != nil {
 		return nil, err
 	}
-	if err := vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads}); err != nil {
+	if err := decodeFrame(parsed, sink, c, cl); err != nil {
 		return nil, err
 	}
 	return result(), nil
+}
+
+// lossyCrop returns the area of a lossy w x h still picture that the
+// options of d decode: the whole picture without Crop, or the Crop with
+// its corner rounded down to even coordinates, as libwebp rounds it,
+// which fails with VP8_STATUS_INVALID_PARAM if it is not inside the
+// picture.
+func (d *Decoder) lossyCrop(w, h int) (image.Rectangle, error) {
+	c := d.config
+	if !c.UseCropping {
+		return image.Rect(0, 0, w, h), nil
+	}
+	crop := pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
+	if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
+		return image.Rectangle{}, status.InvalidParam("crop rectangle outside of the frame")
+	}
+	return crop, nil
+}
+
+// scaledPlanes returns the pipeline.Params.YUVPlanes of a lossy picture
+// that decodeLossy scales: the VP8 decoder hands it 3 planes, Y'CbCr, or
+// 4 with an ALPH chunk.
+func scaledPlanes(parsed *container.Image) int {
+	if parsed.ALPH != nil {
+		return 4
+	}
+	return 3
 }
 
 func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, error) {
 	c := d.config
 	w, h := parsed.Width, parsed.Height
 
-	crop := image.Rect(0, 0, w, h)
-	if c.UseCropping {
-		crop = pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
-		if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
-			return nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
+	crop, err := d.lossyCrop(w, h)
+	if err != nil {
+		return nil, err
 	}
 	cw, ch := crop.Dx(), crop.Dy()
 
-	opts := vp8.Options{
-		BypassFiltering:   c.BypassFiltering,
-		NoFancyUpsampling: c.NoFancyUpsampling,
-		DitheringStrength: c.DitheringStrength,
-		UseThreads:        c.UseThreads,
-	}
-
-	var (
-		sw, sh int
-		sink   pipeline.Sink
-		result func() *image.NRGBA
-		err    error
-	)
+	var sw, sh int
+	bypass := c.BypassFiltering
 	if c.UseScaling {
 		var ok bool
 		if sw, sh, ok = resample.ScaledDimensions(cw, ch, c.ScaledWidth, c.ScaledHeight); !ok {
@@ -425,34 +517,45 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		// libwebp (WebPIoInitFromOptions) skips the loop filter for large
 		// downscaling ratios.
 		if sw < w*3/4 && sh < h*3/4 {
-			opts.BypassFiltering = true
+			bypass = true
 		}
 	}
 	p := pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst}
 	if c.UseScaling {
 		// The rows go to CommitYUV (below), so NewSink can refuse the
 		// plane rescalers before it allocates anything.
-		p.YUVPlanes = 3
-		if parsed.ALPH != nil {
-			p.YUVPlanes = 4
-		}
+		p.YUVPlanes = scaledPlanes(parsed)
 	}
-	if sink, result, err = pipeline.NewSink(p); err != nil {
+	sink, result, err := pipeline.NewSink(p)
+	if err != nil {
 		return nil, err
 	}
 
-	// The alpha plane is decoded incrementally, as the VP8 decoder emits
-	// rows (like libwebp's VP8DecompressAlphaRows), so that a truncated or
-	// broken VP8 stream never pays for a full-frame alpha decode.
+	if !c.UseScaling && cw == w && ch == h {
+		// The whole frame, as for the frames of an animation.
+		if err := decodeFrame(parsed, sink, c, cl); err != nil {
+			return nil, err
+		}
+		return result(), nil
+	}
+
+	// A crop or a scaled output: only the macroblocks of the crop are
+	// decoded, and scaling resamples the Y'CbCr planes, like libwebp.
+	opts := vp8.Options{
+		BypassFiltering:   bypass,
+		NoFancyUpsampling: c.NoFancyUpsampling,
+		DitheringStrength: c.DitheringStrength,
+		UseThreads:        c.UseThreads,
+	}
+	// The alpha plane is decoded incrementally, as in decodeFrame.
 	var la *lazyAlpha
 	if parsed.ALPH != nil {
-		la = newLazyAlpha(parsed.ALPH, w, h, crop, c)
+		la = newLazyAlpha(parsed.ALPH, w, h, crop, c, nil)
 		defer la.release()
 		opts.Alpha = la.get
 	}
 
-	switch {
-	case c.UseScaling:
+	if c.UseScaling {
 		ys, ok := sink.(pipeline.YUVSink)
 		if !ok {
 			return nil, status.InvalidParam("scaling sink does not accept YUV")
@@ -460,9 +563,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		ad := &yuvAdapter{sink: ys, alpha: la, top: crop.Min.Y, left: crop.Min.X, alphaStride: w, ctx: cl.ctx}
 		opts.Alpha = nil
 		err = vp8.DecodeYUV(parsed.VP8, &opts, &crop, ad)
-	case cw == w && ch == h:
-		err = vp8.Decode(parsed.VP8, nil, &opts, cl.wrap(sink))
-	default:
+	} else {
 		err = vp8.DecodeRegion(parsed.VP8, nil, &opts, crop, cl.wrap(sink))
 	}
 	if err != nil {

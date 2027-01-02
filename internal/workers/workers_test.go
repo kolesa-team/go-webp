@@ -31,9 +31,13 @@ import (
 func TestSpawnRunsAndReturnsError(t *testing.T) {
 	defer SetLimitForTest(SetLimitForTest(4))
 	want := errors.New("boom")
+	before := Started()
 	task := Spawn(func() error { return want })
 	if task == nil {
 		t.Fatal("Spawn returned nil with free budget")
+	}
+	if n := Started() - before; n != 1 {
+		t.Errorf("Started grew by %d, want 1", n)
 	}
 	if err := task.Wait(); err != want {
 		t.Fatalf("Wait = %v, want %v", err, want)

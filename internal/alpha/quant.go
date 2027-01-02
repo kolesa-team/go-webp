@@ -141,6 +141,37 @@ var smootherPool = sync.Pool{New: func() any { return new(smoother) }}
 // decoder's alpha_dithering_strength, 0..100). It should only be applied to
 // planes whose ALPH header has PreProcessing == 1.
 func Dequantize(plane []byte, width, height, stride, strength int) error {
+	return dequantize(plane, width, height, stride, strength, nil)
+}
+
+// Dequantizer is Dequantize with scratch memory (rows of the width of the
+// plane and a correction table, about 20 bytes per pixel of width) that
+// the caller keeps from one plane to the next, such as the alpha planes of
+// the frames of an animation, instead of a package pool that the
+// collector empties: it takes the memory from the pool at its first call
+// and keeps it until Release, which gives it back. The zero Dequantizer
+// is ready to use; it must not be used by two calls at once.
+type Dequantizer struct {
+	sm *smoother
+}
+
+// Dequantize is the package's Dequantize with the memory of q.
+func (q *Dequantizer) Dequantize(plane []byte, width, height, stride, strength int) error {
+	return dequantize(plane, width, height, stride, strength, q)
+}
+
+// Release gives the memory of q back to the package pool; q may be used
+// again.
+func (q *Dequantizer) Release() {
+	if q.sm != nil {
+		smootherPool.Put(q.sm)
+		q.sm = nil
+	}
+}
+
+// dequantize is Dequantize with the memory of q, or with nil of
+// smootherPool.
+func dequantize(plane []byte, width, height, stride, strength int, q *Dequantizer) error {
 	if strength < 0 || strength > 100 || width <= 0 || height <= 0 || stride < width {
 		return status.InvalidParam("alpha: invalid Dequantize arguments")
 	}
@@ -188,8 +219,16 @@ func Dequantize(plane []byte, width, height, stride, strength int) error {
 		}
 	}
 
-	sm := smootherPool.Get().(*smoother)
-	defer smootherPool.Put(sm)
+	var sm *smoother
+	if q != nil {
+		if q.sm == nil {
+			q.sm = smootherPool.Get().(*smoother)
+		}
+		sm = q.sm
+	} else {
+		sm = smootherPool.Get().(*smoother)
+		defer smootherPool.Put(sm)
+	}
 	r := 2*radius + 1
 	need := (r + 1) * width
 	if cap(sm.scratch) < need {

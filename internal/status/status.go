@@ -33,18 +33,37 @@ import (
 type Error struct {
 	Code utils.VP8StatusCode
 	Msg  string
+	// Err is the cause, if any: Error appends its text, Unwrap returns it.
+	Err error
 }
 
 func (e *Error) Error() string {
-	if e.Msg == "" {
-		return e.Code.String()
+	s := e.Code.String()
+	if e.Msg != "" {
+		s += ": " + e.Msg
 	}
-	return e.Code.String() + ": " + e.Msg
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+	return s
 }
+
+// StatusCode returns e.Code: *Error implements Coder.
+func (e *Error) StatusCode() utils.VP8StatusCode { return e.Code }
+
+// Unwrap returns the cause, e.Err.
+func (e *Error) Unwrap() error { return e.Err }
 
 // New returns an *Error with the given code and message.
 func New(code utils.VP8StatusCode, msg string) error {
 	return &Error{Code: code, Msg: msg}
+}
+
+// Wrap returns an *Error with the given code and message whose cause is
+// err: its text is "<code>: <msg>: <err>", and errors.Is and errors.As see
+// err through it.
+func Wrap(code utils.VP8StatusCode, msg string, err error) error {
+	return &Error{Code: code, Msg: msg, Err: err}
 }
 
 // Bitstream is shorthand for New(utils.Vp8StatusBitstreamError, msg).
@@ -59,15 +78,37 @@ func Unsupported(msg string) error { return New(utils.Vp8StatusUnsupportedFeatur
 // InvalidParam is shorthand for New(utils.Vp8StatusInvalidParam, msg).
 func InvalidParam(msg string) error { return New(utils.Vp8StatusInvalidParam, msg) }
 
-// CodeOf returns the status code of err: Vp8StatusOk for nil, the tagged code
-// for *Error (also when wrapped), and Vp8StatusBitstreamError otherwise.
+// Coder is implemented by the errors that carry a libwebp status code:
+// *Error, the decoder's errors that wrap one, and public errors such as
+// decoder.ErrEmptyInput. The method set is all that matters: an error of
+// another package, a caller's own included, carries a code when it has a
+// StatusCode method of this signature.
+type Coder interface {
+	error
+	StatusCode() utils.VP8StatusCode
+}
+
+// Lookup returns the status code of the first error in err's tree (err
+// itself, then what it wraps, depth first, as errors.As walks it) that
+// implements Coder, and whether there is one. Errors without a code, such
+// as the errors of a reader, give false.
+func Lookup(err error) (code utils.VP8StatusCode, ok bool) {
+	c, ok := errors.AsType[Coder](err)
+	if !ok {
+		return utils.Vp8StatusOk, false
+	}
+	return c.StatusCode(), true
+}
+
+// CodeOf returns the status code of err: Vp8StatusOk for nil, the code
+// Lookup finds (also when wrapped), and Vp8StatusBitstreamError for an error
+// without a code.
 func CodeOf(err error) utils.VP8StatusCode {
 	if err == nil {
 		return utils.Vp8StatusOk
 	}
-	var e *Error
-	if errors.As(err, &e) {
-		return e.Code
+	if code, ok := Lookup(err); ok {
+		return code
 	}
 	return utils.Vp8StatusBitstreamError
 }

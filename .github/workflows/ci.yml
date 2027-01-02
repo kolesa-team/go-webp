@@ -288,13 +288,62 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/libwebp.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/libwebp.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
+          echo "LIBWEBP_DIR=$RUNNER_TEMP/$LIBWEBP" >> "$GITHUB_ENV"
       - run: dwebp -version && cwebp -version
+      # The oracle of the animated fixtures (decoder/testdata/anim):
+      # libwebp's WebPAnimDecoder, dumped by anim_raw, built against the
+      # tarball's static libraries. With ANIM_RAW set,
+      # TestInteropAnimManifest fails rather than skips without it.
+      - name: Build anim_raw
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" decoder/testdata/anim/anim_raw.c \
+            "$LIBWEBP_DIR/lib/libwebpdemux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
+          "$RUNNER_TEMP/anim_raw" -version
+          echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
+      # The oracle of the change rectangles of AnimationEncoder:
+      # libwebp's WebPAnimEncoderRefineRect, run by refine_rect on the
+      # cases of TestInteropRefineRect. With REFINE_RECT set, the test
+      # fails rather than skips without it.
+      - name: Build refine_rect
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" encoder/testdata/anim/refine_rect.c \
+            "$LIBWEBP_DIR/lib/libwebpmux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/refine_rect"
+          "$RUNNER_TEMP/refine_rect" -version
+          "$RUNNER_TEMP/refine_rect" -selftest
+          echo "REFINE_RECT=$RUNNER_TEMP/refine_rect" >> "$GITHUB_ENV"
       # Same scope as "make interop": the internal packages have interop
       # tests too.
       - run: go test -tags interop -run Interop ./...
       # And the pure Go code, which the other tests compare each kernel
       # with.
       - run: go test -tags interop,purego -run Interop ./...
+      # The scaled poster and the scaled frames of the animations must
+      # equal dwebp's byte for byte; the steps above allow 1 after
+      # premultiplication in 1 scaled set in 100. The tests run dwebp with
+      # -noasm, and with it the tarball's dwebp runs libwebp's portable C
+      # rescaler on x86-64 (the SSE2 one is chosen through VP8GetCPUInfo,
+      # which -noasm clears). With this runner's SIMD kernels and with the
+      # pure Go code. So must the pictures and posters where the
+      # rescaler's 32-bit arithmetic overflows (TestInteropScaleWrap,
+      # which skips on a dwebp with another rescaler unless the variable
+      # is set). Only these tests: internal/pipeline's interop tests read
+      # the same variable but run dwebp without -noasm. Not on arm64:
+      # there libwebp always uses its NEON rescaler.
+      - name: Scale the poster and the frames exactly as libwebp's C rescaler
+        env:
+          INTEROP_EXACT_RESCALE: "1"
+        run: |
+          go test -count=1 -tags interop -run '^(TestInteropPosterTransforms|TestInteropScaleWrap|TestInteropAnimationTransforms)$' ./decoder
+          go test -count=1 -tags interop,purego -run '^(TestInteropPosterTransforms|TestInteropScaleWrap|TestInteropAnimationTransforms)$' ./decoder
+      # gen.sh rebuilds the animated fixtures with the tarball's tools.
+      # Informational: the committed fixtures and the manifest are the
+      # reference, and another runner image or Go release may change
+      # gen.sh's bytes without changing them.
+      - name: Regenerate the animated fixtures (informational)
+        continue-on-error: true
+        run: go test -tags interop -run '^TestAnimFixturesRegen$' -v ./decoder
 
   interop-arm64:
     # The same conformance tests on native linux/arm64, where the NEON
@@ -319,8 +368,39 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/libwebp.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/libwebp.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LIBWEBP/bin" >> "$GITHUB_PATH"
+          echo "LIBWEBP_DIR=$RUNNER_TEMP/$LIBWEBP" >> "$GITHUB_ENV"
       - run: dwebp -version && cwebp -version
+      # The oracle of the animated fixtures (decoder/testdata/anim):
+      # libwebp's WebPAnimDecoder, dumped by anim_raw, built against the
+      # tarball's static libraries. With ANIM_RAW set,
+      # TestInteropAnimManifest fails rather than skips without it.
+      - name: Build anim_raw
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" decoder/testdata/anim/anim_raw.c \
+            "$LIBWEBP_DIR/lib/libwebpdemux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/anim_raw"
+          "$RUNNER_TEMP/anim_raw" -version
+          echo "ANIM_RAW=$RUNNER_TEMP/anim_raw" >> "$GITHUB_ENV"
+      # The oracle of the change rectangles of AnimationEncoder:
+      # libwebp's WebPAnimEncoderRefineRect, run by refine_rect on the
+      # cases of TestInteropRefineRect. With REFINE_RECT set, the test
+      # fails rather than skips without it.
+      - name: Build refine_rect
+        run: |
+          cc -O2 -I"$LIBWEBP_DIR/include" encoder/testdata/anim/refine_rect.c \
+            "$LIBWEBP_DIR/lib/libwebpmux.a" "$LIBWEBP_DIR/lib/libwebp.a" \
+            "$LIBWEBP_DIR/lib/libsharpyuv.a" -lm -o "$RUNNER_TEMP/refine_rect"
+          "$RUNNER_TEMP/refine_rect" -version
+          "$RUNNER_TEMP/refine_rect" -selftest
+          echo "REFINE_RECT=$RUNNER_TEMP/refine_rect" >> "$GITHUB_ENV"
       - run: go test -tags interop -run Interop ./...
       # And the pure Go code, which the other tests compare each kernel
       # with.
       - run: go test -tags interop,purego -run Interop ./...
+      # gen.sh rebuilds the animated fixtures with the tarball's tools.
+      # Informational: the committed fixtures and the manifest are the
+      # reference, and another runner image or Go release may change
+      # gen.sh's bytes without changing them.
+      - name: Regenerate the animated fixtures (informational)
+        continue-on-error: true
+        run: go test -tags interop -run '^TestAnimFixturesRegen$' -v ./decoder

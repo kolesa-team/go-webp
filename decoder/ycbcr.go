@@ -25,7 +25,6 @@ import (
 	"image"
 
 	"github.com/kolesa-team/go-webp/v2/internal/container"
-	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/internal/vp8"
 )
@@ -46,8 +45,11 @@ import (
 // supported (VP8_STATUS_INVALID_PARAM).
 //
 // Pictures with alpha (use DecodeNYCbCrA), lossless pictures (they have no
-// Y'CbCr form; use Decode) and animations are refused with
-// VP8_STATUS_UNSUPPORTED_FEATURE: check GetFeatures first.
+// Y'CbCr form; use Decode) and animations, since v2.3.0 also a truncated or
+// damaged one, are refused with VP8_STATUS_UNSUPPORTED_FEATURE: check
+// GetFeatures first. Then, like Decode, DecodeYCbCr fails with an error that
+// wraps a *LimitError, before allocating the planes, when the area of the
+// picture exceeds Options.Limits.MaxPixels.
 func (d *Decoder) DecodeYCbCr() (*image.YCbCr, error) {
 	s, err := d.decodeYUV(false)
 	if err != nil {
@@ -70,29 +72,33 @@ func (d *Decoder) DecodeNYCbCrA() (*image.NYCbCrA, error) {
 }
 
 func (d *Decoder) decodeYUV(withAlpha bool) (*ycbcrSink, error) {
+	if d.features.HasAnimation {
+		// Before container.Parse, which refuses some animations that
+		// libwebp's demuxer accepts (bytes after the RIFF chunk): an
+		// animation, as GetFeatures reports it, has no Y'CbCr form.
+		return nil, status.Unsupported("animated WebP has no Y'CbCr form: Decode returns its poster")
+	}
 	parsed, err := container.Parse(d.data)
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case parsed.HasAnimation:
-		return nil, status.Unsupported("animated WebP is not supported")
 	case parsed.VP8L != nil:
 		return nil, status.Unsupported("lossless pictures have no Y'CbCr form")
 	case parsed.ALPH != nil && !withAlpha:
 		return nil, status.Unsupported("the picture has alpha: decode it with DecodeNYCbCrA")
+	}
+	if err := d.checkPixels(parsed.Width, parsed.Height); err != nil {
+		return nil, err
 	}
 	c := d.config
 	if c.UseScaling {
 		return nil, status.InvalidParam("scaling is not supported for Y'CbCr output")
 	}
 	w, h := parsed.Width, parsed.Height
-	crop := image.Rect(0, 0, w, h)
-	if c.UseCropping {
-		crop = pipeline.SnapCropForYUV(image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight))
-		if crop.Empty() || crop.Min.X < 0 || crop.Min.Y < 0 || crop.Max.X > w || crop.Max.Y > h {
-			return nil, status.InvalidParam("crop rectangle outside of the frame")
-		}
+	crop, err := d.lossyCrop(w, h)
+	if err != nil {
+		return nil, err
 	}
 	s := &ycbcrSink{
 		w: crop.Dx(), h: crop.Dy(),
@@ -101,7 +107,7 @@ func (d *Decoder) decodeYUV(withAlpha bool) (*ycbcrSink, error) {
 		top:       crop.Min.Y, left: crop.Min.X, alphaStride: w,
 	}
 	if parsed.ALPH != nil {
-		s.alpha = newLazyAlpha(parsed.ALPH, w, h, crop, c)
+		s.alpha = newLazyAlpha(parsed.ALPH, w, h, crop, c, nil)
 		defer s.alpha.release()
 	}
 	opts := vp8.Options{

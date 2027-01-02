@@ -305,7 +305,8 @@ func TestDecodeContextRead(t *testing.T) {
 }
 
 // decodeCorpus returns the test pictures, small synthetic ones (lossy,
-// lossy with alpha, lossless), truncated and corrupted copies of them, and
+// lossy with alpha, lossless), animations (frame 1 on the whole canvas or
+// not, lossy and lossless), truncated and corrupted copies of them, and
 // inputs that are not WebP, by name. derived reports the copies.
 func decodeCorpus(t *testing.T) (in map[string][]byte, derived map[string]bool) {
 	t.Helper()
@@ -314,6 +315,9 @@ func decodeCorpus(t *testing.T) (in map[string][]byte, derived map[string]bool) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	files = append(files, "../internal/container/testdata/anim.webp",
+		"../decoder/testdata/anim/mux_wide_lossy.webp", "../decoder/testdata/anim/seq_lossless_exact.webp",
+		"../decoder/testdata/anim/mux_keyframe_full.webp", "../decoder/testdata/anim/mux_odd_offsets.webp")
 	for _, name := range files {
 		data, err := os.ReadFile(name)
 		if err != nil {

@@ -32,9 +32,13 @@ import "image"
 // Stride and Rect) is never modified; the decoder copies the result into it
 // only once decoding has succeeded.
 func newOutput(w, h int, reuse *image.NRGBA) *image.NRGBA {
-	n := 4 * w * h
-	if reuse != nil && cap(reuse.Pix) >= n {
-		return &image.NRGBA{Pix: reuse.Pix[:n], Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
+	if reuses(w, h, reuse) {
+		return &image.NRGBA{Pix: reuse.Pix[:4*w*h], Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
 	}
 	return image.NewNRGBA(image.Rect(0, 0, w, h))
+}
+
+// reuses reports whether newOutput(w, h, reuse) is the memory of reuse.
+func reuses(w, h int, reuse *image.NRGBA) bool {
+	return reuse != nil && cap(reuse.Pix) >= 4*w*h
 }

@@ -66,10 +66,7 @@ func WriteLossy(w io.Writer, width, height int, vp8, alph []byte) error {
 	var hdr [riffHeaderSize + chunkHeaderSize + vp8xChunkSize + chunkHeaderSize]byte
 	putRIFF(hdr[:], uint32(riff))
 	b := hdr[riffHeaderSize:]
-	putChunkHeader(b, "VP8X", vp8xChunkSize)
-	b[8] = alphaFlag
-	putLE24(b[12:], uint32(width-1))
-	putLE24(b[15:], uint32(height-1))
+	putVP8X(b, alphaFlag, width, height)
 	putChunkHeader(b[chunkHeaderSize+vp8xChunkSize:], "ALPH", len(alph))
 
 	// The padding byte of ALPH (if any) and the "VP8 " chunk header go in a

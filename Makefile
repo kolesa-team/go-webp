@@ -1,4 +1,4 @@
-.PHONY: test race vet cover bench bench-compare interop fuzz
+.PHONY: test race vet cover bench bench-compare interop anim-fixtures fuzz
 
 GO ?= go
 
@@ -27,9 +27,19 @@ bench:
 bench-compare:
 	./benchmarks/run.sh
 
-# Conformance tests against libwebp's cwebp/dwebp (must be in PATH).
+# Conformance tests against libwebp's cwebp/dwebp (must be in PATH) and,
+# for the animated fixtures, anim_raw (ANIM_RAW or PATH; see
+# decoder/testdata/anim/gen.sh), and, for the rectangles of
+# AnimationEncoder, refine_rect (REFINE_RECT or PATH; see
+# encoder/testdata/anim/refine_rect.c).
 interop:
 	$(GO) test -tags interop -run Interop ./...
+
+# Regenerates the animated fixtures with decoder/testdata/anim/gen.sh
+# (libwebp 1.6.0's cwebp, webpmux, img2webp and gif2webp in PATH) and
+# compares them with the committed ones. Skipped with other tools.
+anim-fixtures:
+	$(GO) test -tags interop -run '^TestAnimFixturesRegen$$' -v ./decoder
 
 fuzz:
 	$(GO) test -run '^$$' -fuzz FuzzDecode -fuzztime 60s ./decoder
