@@ -91,10 +91,26 @@ var ErrInvalid = errors.New("resample: invalid dimensions")
 func WorkSize(dstWidth, numChannels int) int { return 2 * dstWidth * numChannels }
 
 // BufferSize returns the number of uint32 cells Init uses from its work
-// buffer: the WorkSize row cells plus the column tables. A work buffer of
-// that capacity spares Init any allocation.
+// buffer: the WorkSize row cells plus the column tables (the column table
+// and the record tables of the SIMD kernels Init picks at the current
+// level). A work buffer of that capacity spares Init any allocation.
 func BufferSize(dstWidth, numChannels int) int {
-	return WorkSize(dstWidth, numChannels) + 2*dstWidth + archTableSize(dstWidth, numChannels)
+	return int(bufferCells(uint64(dstWidth), uint64(numChannels)))
+}
+
+// BufferBytes returns the size in bytes of a work buffer of
+// BufferSize(dstWidth, numChannels) cells, which is all Init allocates
+// when it is given a smaller one. It is computed in uint64, so it holds
+// for every dstWidth Init accepts, also where BufferSize overflows int (on
+// 32-bit targets, from about 2^27 pixels).
+func BufferBytes(dstWidth, numChannels int) uint64 {
+	return 4 * bufferCells(uint64(dstWidth), uint64(numChannels))
+}
+
+// bufferCells is BufferSize in uint64: the 2 rows of accumulators, the
+// column table (2 cells per destination pixel) and the record tables.
+func bufferCells(dstWidth, numChannels uint64) uint64 {
+	return 2*dstWidth*numChannels + 2*dstWidth + archTableSize(dstWidth, numChannels)
 }
 
 // New returns a rescaler with a freshly allocated work buffer.

@@ -41,10 +41,21 @@ import (
 // of VP8_STATUS_OUT_OF_MEMORY.
 const maxAllocableMemory = uint64(1<<34)*(sizeTBits/64) + uint64(1<<31-1<<16)*(1-sizeTBits/64)
 
-// maxOutputBytes bounds the output image allocation: libwebp's
+// maxOutputBytes bounds the output image allocation (libwebp's
 // WebPAllocateDecBuffer reports VP8_STATUS_OUT_OF_MEMORY above
-// WEBP_MAX_ALLOCABLE_MEMORY. It is a variable so that tests can lower it.
+// WEBP_MAX_ALLOCABLE_MEMORY) and the rescalers' buffers (see
+// checkRescalerSize). It is a variable so that tests can lower it.
 var maxOutputBytes = maxAllocableMemory
+
+// SetMaxOutputBytesForTest sets the allocation limit the sinks check (on
+// the output image and the rescalers' buffers) to n bytes and returns a
+// function restoring the previous limit. Tests only, and never alongside
+// other users of the package.
+func SetMaxOutputBytesForTest(n uint64) (restore func()) {
+	old := maxOutputBytes
+	maxOutputBytes = n
+	return func() { maxOutputBytes = old }
+}
 
 // Params describes the transformations applied to a decoded frame, in
 // libwebp's order: crop, then scale, then vertical flip.
@@ -74,6 +85,14 @@ type Params struct {
 	// newOutput): no allocation when cap(Dst.Pix) is large enough. Dst
 	// itself is never modified.
 	Dst *image.NRGBA
+	// YUVPlanes announces that the rows of a scaled frame will come
+	// through CommitYUV (see YUVSink) in 3 planes, Y'CbCr, or 4, Y'CbCr
+	// and alpha, rather than through Buffer and Commit (0). Their
+	// rescalers then count towards the allocation limit already in
+	// NewSink, which refuses them before allocating anything; CommitYUV
+	// refuses unannounced ones too, but only once the RGBA rescaler is
+	// allocated. Other values are an InvalidParam error.
+	YUVPlanes int
 }
 
 // SnapCropForYUV returns r with its top-left corner rounded down to even
@@ -121,6 +140,9 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 	if p.ScaleW < 0 || p.ScaleH < 0 {
 		return nil, nil, status.InvalidParam("negative scaled dimensions")
 	}
+	if p.YUVPlanes != 0 && p.YUVPlanes != 3 && p.YUVPlanes != 4 {
+		return nil, nil, status.InvalidParam("invalid number of YUV planes")
+	}
 	if p.ScaleW > 0 || p.ScaleH > 0 {
 		w, h, ok := resample.ScaledDimensions(cw, ch, p.ScaleW, p.ScaleH)
 		if !ok {
@@ -129,7 +151,7 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 		if err := checkImageSize(w, h); err != nil {
 			return nil, nil, err
 		}
-		if err := checkRescalerSize(w); err != nil {
+		if err := checkRescalerSize(w, p.YUVPlanes); err != nil {
 			return nil, nil, err
 		}
 		s := &scaleSink{
@@ -171,16 +193,43 @@ func checkImageSize(w, h int) error {
 	return nil
 }
 
-// checkRescalerSize reports an OutOfMemory error when the rescaler state
-// for an output w pixels wide exceeds maxOutputBytes: libwebp allocates it
-// with WebPSafeMalloc (2 * 4 channels * w uint32 work cells, plus a row of
-// w RGBA pixels), which fails above WEBP_MAX_ALLOCABLE_MEMORY. Both the RGBA
-// and the Y'CbCr(A) rescalers below need that much.
-func checkRescalerSize(w int) error {
-	if uint64(w)*(4*uint64(resample.WorkSize(1, 4))+4) > maxOutputBytes {
+// checkRescalerSize reports an OutOfMemory error when the buffers of the
+// rescalers of an output w pixels wide, fed RGBA rows (yuvPlanes 0) or
+// Y'CbCr(A) planes, exceed maxOutputBytes (see rescalerBytes). libwebp
+// allocates its rescaler state with WebPSafeMalloc, which fails above
+// WEBP_MAX_ALLOCABLE_MEMORY; besides the rescaler structs it counts at
+// most 36 bytes per output column (2 * 4 channels * w uint32 work cells
+// and a row of w RGBA pixels, or per plane 2 * w cells and w bytes). The
+// Go buffers take more, so at libwebp's limits this refuses every width
+// libwebp refuses, and also the widths whose Go buffers alone would pass
+// the limit: on 32-bit targets and wasm, allocating those could end in a
+// fatal out of memory instead of an error.
+func checkRescalerSize(w, yuvPlanes int) error {
+	if rescalerBytes(w, yuvPlanes) > maxOutputBytes {
 		return status.New(utils.Vp8StatusOutOfMemory, "rescaler too large")
 	}
 	return nil
+}
+
+// rescalerBytes returns the size of the buffers a scaling sink allocates
+// for an output w pixels wide besides the output image: the work buffer of
+// the RGBA rescaler (in NewSink) and, when the rows come as yuvPlanes
+// planes (3, or 4 with alpha; 0 for RGBA rows), the work buffer of the
+// plane rescalers and their 4 output rows of w bytes (in initYUV),
+// allocated while the first one is still held. A work buffer holds the
+// rows of accumulators, the column table and the record tables of the
+// SIMD kernels its rescaler picks, so its size depends on the kernel
+// level (see resample.BufferBytes): 40 bytes per column for 4 channels
+// (48 with the AVX-512 VBMI shrink), 16 for 1 channel without record
+// tables (32-bit targets, wasm, purego) and about 40 with them (arm64,
+// amd64). With alpha that makes 108 bytes per column on 32-bit targets and
+// wasm, and about 204 on arm64 and amd64 (212 with VBMI).
+func rescalerBytes(w, yuvPlanes int) uint64 {
+	n := resample.BufferBytes(w, 4)
+	if yuvPlanes > 0 {
+		n += uint64(yuvPlanes)*resample.BufferBytes(w, 1) + 4*uint64(w)
+	}
+	return n
 }
 
 // lazyDirect is a Direct sink whose image is allocated on the first Buffer

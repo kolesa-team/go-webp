@@ -27,8 +27,11 @@ import (
 	"image"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"testing"
 
+	"github.com/kolesa-team/go-webp/v2/internal/pipeline"
+	"github.com/kolesa-team/go-webp/v2/internal/resample"
 	"github.com/kolesa-team/go-webp/v2/internal/status"
 	"github.com/kolesa-team/go-webp/v2/utils"
 )
@@ -167,19 +170,107 @@ func TestAlphaDecodedWithVP8Rows(t *testing.T) {
 // TestHugeScaleOutOfMemory checks that a Scale whose output (or rescaler
 // state) exceeds libwebp's WEBP_MAX_ALLOCABLE_MEMORY fails with
 // VP8_STATUS_OUT_OF_MEMORY before allocating anything, on 64-bit and on
-// 32-bit targets (where it used to overflow an int and panic).
+// 32-bit targets (where it used to overflow an int and panic). The last
+// scale of each file fits the limit by libwebp's count of the rescaler
+// state (36 bytes per column), but not by the Go buffers' (at least 40
+// bytes per column for RGBA rows, 92 for Y'CbCr planes, 108 with alpha):
+// it is refused before the buffers are allocated too, on 32-bit targets
+// as well as on 64-bit ones, where they would take 18 to 57 GB.
 func TestHugeScaleOutOfMemory(t *testing.T) {
-	for _, file := range []string{"100x150_lossy.webp", "100x150_lossless.webp"} {
-		data := readFile(t, file)
-		for _, scale := range []image.Point{{1 << 29, 1}, {1 << 20, 1 << 20}, {1<<30 - 1, 1}} {
+	for _, tc := range []struct {
+		file string
+		last image.Point
+	}{
+		{"100x150_lossy.webp", image.Pt(1<<28, 1)}, // Y'CbCr and alpha
+		{"m4_q75.webp", image.Pt(1<<28, 1)},        // Y'CbCr
+		{"100x150_lossless.webp", image.Pt(450_000_000, 1)},
+	} {
+		data := readFile(t, tc.file)
+		for _, scale := range []image.Point{{1 << 29, 1}, {1 << 20, 1 << 20}, {1<<30 - 1, 1}, tc.last} {
 			d, err := NewDecoder(bytes.NewReader(data), &Options{Scale: image.Rectangle{Max: scale}})
 			if err != nil {
 				t.Fatal(err)
 			}
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
 			_, err = d.Decode()
+			runtime.ReadMemStats(&m1)
 			if status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
-				t.Errorf("%s scale %v: got %v, want VP8_STATUS_OUT_OF_MEMORY", file, scale, err)
+				t.Errorf("%s scale %v: got %v, want VP8_STATUS_OUT_OF_MEMORY", tc.file, scale, err)
+			}
+			if a := m1.TotalAlloc - m0.TotalAlloc; a > 1<<20 {
+				t.Errorf("%s scale %v: %d bytes allocated before the refusal", tc.file, scale, a)
 			}
 		}
 	}
+}
+
+// TestScaleCountsTheDecodedPlanes checks that a Scale counts against the
+// allocation limit the rescalers of the rows the picture is decoded to:
+// RGBA rows for a lossless picture; for a lossy one, besides the RGBA
+// rescaler, 3 Y'CbCr planes when it is opaque and 4 when it has an ALPH
+// chunk. With the limit at exactly those buffers the picture decodes;
+// one byte below, it is refused with VP8_STATUS_OUT_OF_MEMORY before the
+// RGBA rescaler (at least 40 bytes per column) is allocated, so the
+// decoder announces the right number of planes to NewSink.
+func TestScaleCountsTheDecodedPlanes(t *testing.T) {
+	const w = 1 << 17
+	for _, tc := range []struct {
+		file   string
+		planes int
+	}{
+		{"100x150_lossless.webp", 0},
+		{"m4_q75.webp", 3},
+		{"100x150_lossy.webp", 4},
+	} {
+		// As internal/pipeline counts them (rescalerBytes): the RGBA
+		// rescaler's work buffer and, for planes, their rescalers' work
+		// buffer and 4 output rows.
+		need := resample.BufferBytes(w, 4)
+		if tc.planes > 0 {
+			need += uint64(tc.planes)*resample.BufferBytes(w, 1) + 4*w
+		}
+		data := readFile(t, tc.file)
+		for _, limit := range []uint64{need - 1, need} {
+			d, err := NewDecoder(bytes.NewReader(data), &Options{Scale: image.Rect(0, 0, w, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var img image.Image
+			// Two collections empty the pool of rescaler work buffers,
+			// which could otherwise hold the RGBA one.
+			runtime.GC()
+			runtime.GC()
+			a := allocatedBytes(func() {
+				defer pipeline.SetMaxOutputBytesForTest(limit)()
+				img, err = d.Decode()
+			})
+			if limit == need {
+				if err != nil {
+					t.Errorf("%s scale %dx1, limit %d (the rescalers' buffers): %v", tc.file, w, limit, err)
+				} else if img.Bounds() != image.Rect(0, 0, w, 1) {
+					t.Errorf("%s scale %dx1: got a %v image", tc.file, w, img.Bounds())
+				}
+				continue
+			}
+			if status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+				t.Errorf("%s scale %dx1, limit %d (one byte below the rescalers' buffers): got %v, want VP8_STATUS_OUT_OF_MEMORY", tc.file, w, limit, err)
+			}
+			if a > 1<<20 {
+				t.Errorf("%s scale %dx1, limit %d: %d bytes allocated before the refusal", tc.file, w, limit, a)
+			}
+		}
+	}
+}
+
+// allocatedBytes returns the bytes the runtime counts as allocated while
+// f runs, with the garbage collector off: a collection started by large
+// buffers could allocate on its own.
+func allocatedBytes(f func()) uint64 {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	f()
+	runtime.ReadMemStats(&m1)
+	return m1.TotalAlloc - m0.TotalAlloc
 }

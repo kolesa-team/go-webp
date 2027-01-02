@@ -256,6 +256,9 @@ func TestInvalidParams(t *testing.T) {
 		{SrcW: 10, SrcH: 10, Crop: image.Rect(10, 0, 12, 5)},
 		{SrcW: 10, SrcH: 10, ScaleW: -1, ScaleH: 5},
 		{SrcW: 10, SrcH: 10, ScaleW: 1 << 30, ScaleH: 1},
+		{SrcW: 10, SrcH: 10, ScaleW: 5, ScaleH: 5, YUVPlanes: 1},
+		{SrcW: 10, SrcH: 10, YUVPlanes: -3},
+		{SrcW: 10, SrcH: 10, ScaleW: 5, YUVPlanes: 5},
 	} {
 		_, _, err := NewSink(p)
 		if got := status.CodeOf(err); utils.Vp8StatusInvalidParam != got {
@@ -291,9 +294,12 @@ func TestAllocationLimit(t *testing.T) {
 		{SrcW: 100, SrcH: 100, Crop: image.Rect(0, 0, 41, 30)},
 		{SrcW: 10, SrcH: 10, ScaleW: 40, ScaleH: 31},
 		{SrcW: 10, SrcH: 10, ScaleW: 41, ScaleH: 0}, // height derived: 41
-		// The rescaler state (36 bytes per output column) is too large,
-		// although the 4 bytes/pixel output fits.
-		{SrcW: 10, SrcH: 10, ScaleW: 134, ScaleH: 1},
+		// The rescaler state (at least 40 bytes per output column) is
+		// too large, although the 4 bytes/pixel output fits.
+		{SrcW: 10, SrcH: 10, ScaleW: 121, ScaleH: 1},
+		{SrcW: 10, SrcH: 10, ScaleW: 1200, ScaleH: 1},
+		// So are the plane rescalers of a lossy Scale, announced.
+		{SrcW: 10, SrcH: 10, ScaleW: 60, ScaleH: 1, YUVPlanes: 3},
 	} {
 		_, _, err := NewSink(p)
 		if got := status.CodeOf(err); utils.Vp8StatusOutOfMemory != got {
@@ -304,7 +310,7 @@ func TestAllocationLimit(t *testing.T) {
 		{SrcW: 40, SrcH: 30},
 		{SrcW: 100, SrcH: 100, Crop: image.Rect(10, 10, 50, 40), Flip: true},
 		{SrcW: 10, SrcH: 10, ScaleW: 40, ScaleH: 30},
-		{SrcW: 10, SrcH: 10, ScaleW: 133, ScaleH: 1},
+		{SrcW: 10, SrcH: 10, ScaleW: 20, ScaleH: 1, YUVPlanes: 4},
 	} {
 		sink, result, err := NewSink(p)
 		if err != nil {
@@ -319,13 +325,15 @@ func TestAllocationLimit(t *testing.T) {
 	}
 
 	// Both limits are inclusive: a rescaler state of exactly the limit
-	// (36 bytes per output column) is accepted, one more column is not.
-	maxOutputBytes = 3600
-	if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 100, ScaleH: 1}); err != nil {
-		t.Errorf("rescaler of exactly the limit: %v", err)
-	}
-	if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 101, ScaleH: 1}); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
-		t.Errorf("rescaler one column above the limit: %v, want %v", err, utils.Vp8StatusOutOfMemory)
+	// (rescalerBytes) is accepted, one more column is not.
+	for _, planes := range []int{0, 3, 4} {
+		maxOutputBytes = rescalerBytes(100, planes)
+		if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 100, ScaleH: 1, YUVPlanes: planes}); err != nil {
+			t.Errorf("%d planes: rescaler of exactly the limit: %v", planes, err)
+		}
+		if _, _, err := NewSink(Params{SrcW: 10, SrcH: 10, ScaleW: 101, ScaleH: 1, YUVPlanes: planes}); status.CodeOf(err) != utils.Vp8StatusOutOfMemory {
+			t.Errorf("%d planes: rescaler one column above the limit: %v, want %v", planes, err, utils.Vp8StatusOutOfMemory)
+		}
 	}
 }
 

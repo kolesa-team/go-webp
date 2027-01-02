@@ -55,6 +55,9 @@ type YUVSink interface {
 	// without alpha, which then yields opaque output). Batches must arrive
 	// in order; a chroma row already passed with the previous batch (odd y)
 	// is ignored. The buffers are not retained after the call returns.
+	// The first call sets up the plane rescalers, or fails with
+	// VP8_STATUS_OUT_OF_MEMORY when they exceed the allocation limit
+	// (see Params.YUVPlanes).
 	CommitYUV(y, n int, yp []byte, yStride int, u, v []byte, uvStride int, a []byte, aStride int) error
 }
 
@@ -78,10 +81,19 @@ type yuvScaler struct {
 
 func (s *scaleSink) initYUV(hasAlpha bool) error {
 	q := &s.yuv
+	dw, dh := s.dstW, s.dstH
+	planes := 3
+	if hasAlpha {
+		planes = 4
+	}
+	// NewSink checked only the RGBA rescaler unless the planes were
+	// announced (Params.YUVPlanes).
+	if err := checkRescalerSize(dw, planes); err != nil {
+		return err
+	}
 	q.init = true
 	q.hasAlpha = hasAlpha
 	cw, ch := s.w4/4, s.bottom-s.top
-	dw, dh := s.dstW, s.dstH
 	q.cw = cw
 	q.cuw = (cw + 1) >> 1
 	q.uvLeft = (s.left4 / 4) >> 1
@@ -91,10 +103,6 @@ func (s *scaleSink) initYUV(hasAlpha bool) error {
 	// Rescaler does nothing) and reuse its work buffer for the planes.
 	s.rs = resample.Rescaler{}
 	ws := resample.BufferSize(dw, 1)
-	planes := 3
-	if hasAlpha {
-		planes = 4
-	}
 	if s.work == nil {
 		s.work = getWork(0)
 	}
