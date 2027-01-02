@@ -529,6 +529,10 @@ or encodes untrusted pictures:
   a process confined to one L3 domain (cpuset, `taskset`); see
   [Threads](#threads).
 
+If an input makes the decoder panic, hang, or use memory out of proportion
+to the picture it declares, please report it privately: see
+[SECURITY.md](SECURITY.md).
+
 ## Assembly and the `purego` tag
 
 On arm64 (Linux, macOS, Windows) and amd64 (every operating system) the
@@ -1040,7 +1044,7 @@ benchmarks.
 go test ./...                              # unit, round-trip and conformance tests
 go test -tags purego ./...                 # the same on the pure Go code path
 go test -tags interop ./...                # also compare with cwebp/dwebp (libwebp tools in PATH)
-go test -run '^$' -fuzz FuzzDecode ./decoder
+go test -run '^$' -fuzz FuzzDecode -fuzztime 20s ./decoder
 make cover                                 # coverage of the whole module, as CI reports it
 go tool cover -html=coverage.txt           # browse that coverage report
 ```
@@ -1049,6 +1053,23 @@ CI measures the coverage of its linux/amd64 run (the Coverage badge at the
 top) and fails when the total drops below 95%. The report of master, the
 same as `go tool cover -html` shows, is at
 [kolesa-team.github.io/go-webp](https://kolesa-team.github.io/go-webp/).
+
+Before a release, one fuzz campaign of 21 to 24 hours runs every fuzz
+target that builds on a dedicated machine, under Linux, macOS or Windows
+(in Git Bash): [campaign.sh](.github/fuzz/campaign.sh) (the comment at
+its top says how; `campaign_test.sh` next to it checks the script with a
+fake `go`). A target that does not build there is fuzzed by a manual run
+of the Fuzz workflow. With a Windows/amd64 machine those are
+`FuzzKernelsGuarded` (Linux and macOS only) and `FuzzEncodeNEONMatchesGo`
+(arm64 only): tier `all`, targets
+`^internal/(resample\.FuzzKernelsGuarded|vp8enc\.FuzzEncodeNEONMatchesGo)$`,
+arch `both`, minutes `30`.
+The release ships only if these runs find no new failure. CI fuzzes only
+on demand, with no schedule: Actions > Fuzz > Run workflow
+([fuzz.yml](.github/workflows/fuzz.yml)) fuzzes a branch for a few
+minutes per target on linux/amd64 or linux/arm64, and opens an issue for
+each target that fails. `go run ./internal/cmd/fuzzraw` turns a fuzz
+corpus into raw files for other tools.
 
 ## License
 MIT licensed. See the LICENSE file for details.

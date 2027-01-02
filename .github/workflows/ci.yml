@@ -49,6 +49,14 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "gofmt needed on:"; echo "$unformatted"; exit 1
           fi
+      # campaign.sh, the fuzz campaign of the release gate, with a fake go:
+      # its plans and limits, on the bash of each system (3.2 on macOS, Git
+      # Bash on Windows). Without -q it also runs short campaigns that stop
+      # and resume (a few minutes): run it so on a campaign's machine.
+      - name: Test the fuzz campaign script
+        if: matrix.go == 'stable'
+        shell: bash
+        run: bash .github/fuzz/campaign_test.sh -q
       - name: Build without cgo
         env:
           CGO_ENABLED: "0"
