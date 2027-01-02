@@ -569,3 +569,63 @@ func TestGetFeaturesPrefixRawVP8(t *testing.T) {
 		t.Errorf("GetFeaturesPrefix(invalid header): status = %v, want %v (err: %v)", got, utils.Vp8StatusBitstreamError, err)
 	}
 }
+
+// The incremental parser must agree with the stateless parser at every
+// prefix, even when appending moves the backing array.
+func TestFeaturesPrefixParser(t *testing.T) {
+	files, err := filepath.Glob("testdata/*.webp")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("fixtures: %v", err)
+	}
+	check := func(t *testing.T, data []byte) {
+		t.Helper()
+		var parser FeaturesPrefixParser
+		var prefix []byte
+		for n := 0; n <= len(data); n++ {
+			if n > 0 {
+				prefix = append(prefix, data[n-1])
+			}
+			want, wantDone, wantErr := GetFeaturesPrefix(data[:n])
+			got, done, err := parser.Parse(prefix)
+			if got != want || done != wantDone || status.CodeOf(err) != status.CodeOf(wantErr) ||
+				(err != nil && (wantErr == nil || err.Error() != wantErr.Error())) {
+				t.Fatalf("prefix %d: got (%+v, %v, %v), want (%+v, %v, %v)", n, got, done, err, want, wantDone, wantErr)
+			}
+		}
+	}
+	for _, file := range files {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			check(t, readFixture(t, filepath.Base(file)))
+		})
+	}
+	t.Run("raw VP8", func(t *testing.T) {
+		check(t, readFixture(t, "grad_17x33_q70.webp")[20:])
+	})
+	t.Run("raw VP8L", func(t *testing.T) {
+		check(t, readFixture(t, "grada_17x33_ll.webp")[20:])
+	})
+	t.Run("raw ALPH and VP8", func(t *testing.T) {
+		check(t, readFixture(t, "grada_17x33_q70.webp")[30:])
+	})
+}
+
+// The existing alpha fixture includes an odd-sized, padded optional chunk.
+func TestFeaturesPrefixParserRetainsProgress(t *testing.T) {
+	data := readFixture(t, "grada_17x33_q70.webp")
+	var parser FeaturesPrefixParser
+	const optionalOffset = 30
+	const frameOffset = 166
+	parser.Parse(data[:frameOffset-1])
+	if parser.nextOffset != 0 {
+		t.Fatal("incomplete optional chunk advanced the parser")
+	}
+	parser.Parse(data[:frameOffset])
+	if parser.nextOffset != frameOffset-optionalOffset || parser.alphaStart != 8 || parser.alphaEnd != 135 {
+		t.Fatalf("incorrect saved optional-chunk progress: %+v", parser)
+	}
+	saved := parser
+	parser.Parse(data[:frameOffset+1])
+	if parser != saved {
+		t.Fatal("partial frame header changed the saved optional-chunk progress")
+	}
+}

@@ -117,34 +117,47 @@ func (e *featuresError) Unwrap() error { return e.err }
 // what decoder.NewDecoder (and libwebp's WebPGetFeatures) report.
 func readFeatures(r io.Reader) (container.Features, error) {
 	buf := make([]byte, 0, 64)
-	eof := false
+	var readErr error
+	var parser container.FeaturesPrefixParser
+	emptyReads := 0
 	for {
-		for !eof && len(buf) < cap(buf) {
-			n, err := r.Read(buf[len(buf):cap(buf)])
-			buf = buf[:len(buf)+n]
-			if err == io.EOF {
-				eof = true
-			} else if err != nil {
-				return container.Features{}, err
+		if len(buf) > 0 {
+			f, done, err := parser.Parse(buf)
+			if !done && readErr == io.EOF {
+				f, err = container.GetFeatures(buf)
+				done = true
+			}
+			if done {
+				if err != nil {
+					return container.Features{}, &featuresError{err: err}
+				}
+				return f, nil
 			}
 		}
-		if len(buf) == 0 {
-			return container.Features{}, errors.New("data is empty")
-		}
-		f, done, err := container.GetFeaturesPrefix(buf)
-		if !done && eof {
-			f, err = container.GetFeatures(buf)
-			done = true
-		}
-		if done {
-			if err != nil {
-				return container.Features{}, &featuresError{err: err}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return container.Features{}, errors.New("data is empty")
 			}
-			return f, nil
+			return container.Features{}, readErr
 		}
-		nb := make([]byte, len(buf), 2*cap(buf))
-		copy(nb, buf)
-		buf = nb
+		if len(buf) == cap(buf) {
+			nb := make([]byte, len(buf), 2*cap(buf))
+			copy(nb, buf)
+			buf = nb
+		}
+		// Parse after each read, including short reads. A stream may have
+		// supplied the complete header without the rest of the image yet.
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		readErr = err
+		if n == 0 && err == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return container.Features{}, io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
+		}
 	}
 }
 
