@@ -1602,6 +1602,31 @@ where the test reads them anyway. Corpus files without a `[]byte` or
 counted, so `$C` itself also works, though it replays the byte inputs of
 every other target too.
 
+For a replay of the corpora that fuzzing leaves, in the cache or after a
+campaign, build `anim_raw` against libwebp without its SIMD code. A
+default build of libwebp 1.6.0 (a prebuilt tarball, Homebrew's, or one
+built as in [Reproducing the measurements](#reproducing-the-measurements))
+runs SSE2 or NEON inverse DCTs. They work in 16-bit lanes and give the
+pixels of libwebp's C code for the coefficients an encoder produces, but
+fuzzed inputs can have much larger ones, and on some of those the C,
+SSE2 and NEON code give three different pictures. This package decodes
+as the C code does on every input, so against a SIMD build
+`TestInteropReplayCorpus` fails on such inputs with "the poster differs
+from libwebp's first canvas". The other interop tests, and this one on
+the seeds and committed corpora alone, pass against a default build: CI
+runs them against the linux-x86-64 and linux-aarch64 tarballs. To build
+libwebp 1.6.0 without SIMD, in the directory where its release tarball
+is unpacked:
+
+```bash
+cmake -S libwebp-1.6.0 -B /tmp/webp-build -DWEBP_ENABLE_SIMD=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/libwebp-c \
+  -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build /tmp/webp-build && cmake --install /tmp/webp-build
+```
+
+Then build `anim_raw` as `gen.sh` shows, with `LIBWEBP_DIR=/tmp/libwebp-c`.
+
 `TestInteropXImage` builds a program that also links in
 `golang.org/x/image/webp` (fetched through `GOPROXY` unless the module
 cache holds it) and checks what [Decode](#decode) and the tables say of
